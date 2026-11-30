@@ -16,13 +16,13 @@ MyPurePlayer 是一个只做视频播放的 Android 客户端，使用 Kotlin + 
 
 ## 界面预览
 
-| 本地视频                                   | 网络视频                                     | 播放列表                                      |
-|:------------------------------------------:|:--------------------------------------------:|:---------------------------------------------:|
-| ![本地视频](docs/screenshots/01-local.jpg) | ![网络视频](docs/screenshots/02-network.jpg) | ![播放列表](docs/screenshots/03-playlist.jpg) |
+| 本地视频 | 网络视频 | 播放列表 |
+|:--------:|:--------:|:--------:|
+| <img src="docs/screenshots/01-local.jpg" width="240" alt="本地视频"> | <img src="docs/screenshots/02-network.jpg" width="240" alt="网络视频"> | <img src="docs/screenshots/03-playlist.jpg" width="240" alt="播放列表"> |
 
-| 更多                                  | 设置                                      | 备份                                        |
-|:-------------------------------------:|:-----------------------------------------:|:-------------------------------------------:|
-| ![更多](docs/screenshots/04-more.jpg) | ![设置](docs/screenshots/05-settings.jpg) | ![配置备份](docs/screenshots/06-backup.jpg) |
+| 更多 | 设置 | 备份 |
+|:----:|:----:|:----:|
+| <img src="docs/screenshots/04-more.jpg" width="240" alt="更多"> | <img src="docs/screenshots/05-settings.jpg" width="240" alt="设置"> | <img src="docs/screenshots/06-backup.jpg" width="240" alt="配置备份"> |
 
 ---
 
