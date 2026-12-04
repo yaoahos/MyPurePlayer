@@ -50,3 +50,7 @@ motion-prompt.md
 *.orig
 *.rej
 *~
+
+# ---- 工具本地状态（.agents 是指向 .workbuddy/memory 的软链，含本机与设备信息）----
+.agents/
+.dsh-project-memory/

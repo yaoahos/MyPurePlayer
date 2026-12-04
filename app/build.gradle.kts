@@ -22,7 +22,7 @@ val keystoreProperties = Properties().apply {
 
 // 产物命名与版本号共用同一份常量：AGP 9 移除了旧 Variant API，
 // 拿不到 variant.versionName，这里自己持有一份，避免两处不同步。
-val appVersionName = "1.0.7"
+val appVersionName = "1.0.8"
 
 android {
     namespace = "com.yaoahos.mypureplayer"
@@ -36,10 +36,10 @@ android {
         applicationId = "com.yaoahos.mypureplayer"
         minSdk = 24
         targetSdk = 36
-        // 正式版本号与 versionName 对齐（1.0.0 = 1，1.0.1 = 2，1.0.2 = 3，1.0.3 = 4，1.0.4 = 5，1.0.5 = 6，1.0.6 = 7，1.0.7 = 8）。
+        // 正式版本号与 versionName 对齐（1.0.0 = 1，1.0.1 = 2，1.0.2 = 3，1.0.3 = 4，1.0.4 = 5，1.0.5 = 6，1.0.6 = 7，1.0.7 = 8，1.0.8 = 9）。
         // 调试包是独立包名（.debug 后缀）、独立的应用，不需要抬高版本号来覆盖；
         // 需要拿真机验证新改动时直接 assembleDebug 即可，与正式版并存。
-        versionCode = 8
+        versionCode = 9
         versionName = appVersionName
         // 桌面名称：正式版用 app_name，debug 构建在 buildTypes 里换成「调试版」
         manifestPlaceholders["appLabel"] = "@string/app_name"
@@ -138,6 +138,15 @@ android {
                 "META-INF/notice.txt",
                 "META-INF/ASL2.0",
                 "META-INF/INDEX.LIST",
+                // 依赖库里几乎每个 androidx 库都带一份 10KB 的 LICENSE.txt，
+                // 实测 101 个条目、未压缩合计 73KB，内容全是同一份 Apache-2.0。
+                // 开源许可以 assets/licenses/ 下的全文为准，这些重复副本不进包。
+                "META-INF/**/LICENSE.txt",
+                "META-INF/**/LICENSE",
+                "META-INF/**/NOTICE.txt",
+                "META-INF/**/NOTICE",
+                "META-INF/**/*.version",
+                "META-INF/com/**",
                 "META-INF/versions/9/module-info.class",
                 "module-info.class",
                 "META-INF/*.kotlin_module",
@@ -209,10 +218,19 @@ dependencies {
     // ---- Jetpack Media3 播放内核 ----
     val media3Version = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
+    // MkvExtractor：网络视频缩略图要从「头部 + 关键帧 Cluster」的小片段里取一帧，
+    // 系统 MediaExtractor 会在这种半截容器上建巨型索引表后卡死，改用 Media3 的纯 Java
+    // 解复用器（见 media/MkvClipDecoder.kt）。它不在 exoplayer 的公开依赖里。
+    implementation("androidx.media3:media3-extractor:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-exoplayer-rtsp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
+    // 画面镜像（MQ 里的「镜像画面」）：给 ExoPlayer 挂一条 GL 矩阵变换把 x 轴取反。
+    // 必须走视频后处理而不是改 View 的 scaleX —— SurfaceView 的画面是 SurfaceFlinger
+    // 单独合成的一层，View 变换对它无效（详见 playback/MirrorEffect.kt 注释）。
+    // 只在用户开启镜像时插入效果，关闭时置空，正常播放仍是 SurfaceView 直通。
+    implementation("androidx.media3:media3-effect:$media3Version")
     // 媒体会话与前台播放服务：通知、媒体键、锁屏与车机控件由库维护
     implementation("androidx.media3:media3-session:$media3Version")
     // 不引入 media3-cast：投屏走项目内独立的 SSDP/SOAP（DLNA）实现，源码里没有任何
