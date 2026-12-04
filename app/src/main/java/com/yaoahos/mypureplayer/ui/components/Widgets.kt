@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -68,6 +69,7 @@ import com.yaoahos.mypureplayer.R
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.NewBadge
 import com.yaoahos.mypureplayer.data.VideoItem
 import kotlinx.coroutines.flow.first
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -366,20 +368,44 @@ fun SelectionBadge(
 }
 
 /**
- * 缩略图左上角的文字角标（回收站里显示保留天数）。
+ * 缩略图左上角的文字角标（回收站里显示保留天数、「新」标记等）。
  *
- * 不加底色，只靠白字 + 一层暗色投影压在画面上。缩略图内容不可控，纯白字遇到亮画面会糊掉，
- * 投影是让它在任何画面上都能读出来的最小手段 —— 比半透明底板轻，也不挡画面。
+ * 不加底色，只靠彩色字 + 一层暗色投影压在画面上。缩略图内容不可控，纯白字遇到亮画面
+ * 会糊掉，投影是让它在任何画面上都能读出来的最小手段 —— 比半透明底板轻，也不挡画面。
+ *
+ * [accent] 是「新」标记用的主题强调色：纯白在浅色缩略图上几乎看不见（用户反馈过），
+ * 强调色带色相，压在亮画面上还认得出来，也和全站的选中态是同一个颜色。
+ * [warn] 留给回收站保留天数那种需要警示的场景（琥珀色）。
  */
 @Composable
 fun MediaCornerBadge(
     text: String,
     warn: Boolean = false,
+    accent: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    // Shadow 的 blurRadius / offset 是**像素**，不是 dp：写死 3f 在 3x 屏上只有 1dp 模糊，
-    // 投影贴得死死的，亮画面上糊不开。按密度换算成 2dp 模糊 + 0.5dp 下移，
-    // 各密度下都是同一层柔光。
+    // 「新」改成主色实底的小胶囊：缩略图有亮有暗，只用主题色文字 + 投影时，
+    // 压在雪景、白墙这类亮画面上几乎看不清（用户反馈「有阴影，看不清」）。
+    // 实底之后不再需要阴影，对比度由底与字自己保证。
+    if (accent) {
+        androidx.compose.material3.Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+        ) {
+            Text(
+                text,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+        return
+    }
+    // 其余角标（字幕 / 回收站天数）仍是描边文字：它们在缩略图角上是次要信息，
+    // 加底会让每张卡都多一块色块。保留阴影保证在画面内容上有边界。
     val density = androidx.compose.ui.platform.LocalDensity.current
     val blur = with(density) { 2.dp.toPx() }
     val lift = with(density) { 0.5.dp.toPx() }
@@ -437,7 +463,15 @@ fun Modifier.selectionCardOutline(
         shape = shape,
     )
     if (!marked) return outlined
-    return outlined.drawBehind { drawRect(accent.copy(alpha = 0.10f)) }
+    // 薄纱必须跟着卡片圆角走。原来是 drawRect（直角铺满），圆角外侧会多出
+    // 四个小直角 —— 深色主题下是一圈明显的方角，用户原话「圆角边框之外会漏出直角」。
+    return outlined.drawBehind {
+        val r = PageMetrics.CardRadius.toPx()
+        drawRoundRect(
+            color = accent.copy(alpha = 0.10f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+        )
+    }
 }
 
 /**
@@ -469,7 +503,11 @@ fun Modifier.mediaCardOutline(
     ).glassPressOverlay(pressed, shape, foreground = true)
     if (!selected) return base
     return base.drawBehind {
-        drawRect(accent.copy(alpha = 0.10f))
+        val r = PageMetrics.CardRadius.toPx()
+        drawRoundRect(
+            color = accent.copy(alpha = 0.10f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+        )
         val w = 3.5.dp.toPx()
         val inset = 9.dp.toPx()
         drawRoundRect(
@@ -620,6 +658,14 @@ fun VideoGridCard(
     /** 缩略图左上角的角标（回收站：剩余保留天数）；为 null 时不绘制。 */
     badgeText: String? = null,
     badgeWarn: Boolean = false,
+    /**
+     * 最近播放的那一条：标题着色，便于在一屏里一眼找到上次看到哪儿。
+     *
+     * 本地与网络用**同一种颜色**（主题主色）。以前两类各用一个色相区分来源，
+     * 结果同一屏里出现两种高亮，反而要读者记「哪个颜色代表哪一类」；
+     * 主色在这套浅底上对比已经够（浅色下按 4.5:1 定档），一色到底更好认。
+     */
+    lastPlayed: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -645,15 +691,24 @@ fun VideoGridCard(
         ) {
             // 缩略图左右不再内缩：直接铺满卡片宽度，由卡片自身的圆角裁切，
             // 一格里能看到的画面更大，一行也就能多放一格。
+            // 进度条比例提前算：角标要据此判断"看过的就不再算新片"
+            val watch = rememberWatchMeta(item)
+            val ratio = if (progress != null) progress else watchProgress(item, watch)
             Box(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f),
             ) {
                 VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = 0.dp, roundedTop = true)
-                badgeText?.let {
+                // 外部指定的角标（回收站剩余天数）优先；没有时用「新 / 字幕」自动角标
+                (badgeText ?: autoCornerBadge(item, watch))?.let {
                     // 8dp：缩略图上沿是圆角，贴 6dp 时角标右下角会压到圆弧外的空白
-                    MediaCornerBadge(it, badgeWarn, Modifier.align(Alignment.TopStart).padding(8.dp))
+                    MediaCornerBadge(
+                        it,
+                        warn = badgeWarn,
+                        accent = badgeText == null && it == "新",
+                        modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                    )
                 }
                 SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(6.dp))
             }
@@ -671,6 +726,14 @@ fun VideoGridCard(
                     } else {
                         MaterialTheme.typography.titleSmall
                     },
+                    color = if (lastPlayed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        androidx.compose.ui.graphics.Color.Unspecified
+                    },
+                    // 必须显式居中：Text 一旦 fillMaxWidth，文字默认从行首排，
+                    // 父级 Column 的 horizontalAlignment 管不到行内文本。
+                    // 缺这一条的表现是「标题贴左、下面的时长居中」，同一张卡片两条基线对不齐。
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().height(18.dp),
                     maxLines = 1,
@@ -686,7 +749,6 @@ fun VideoGridCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 // 外部传入的固定进度优先；否则订阅历史，删记录后进度条自己会消失
-                val ratio = if (progress != null) progress else watchProgress(item)
                 if (ratio > 0f) {
                     Spacer(Modifier.height(3.dp))
                     WatchProgressBar(
@@ -729,6 +791,14 @@ fun VideoListRow(
     /** 缩略图左上角的角标（回收站：剩余保留天数）；为 null 时不绘制。 */
     badgeText: String? = null,
     badgeWarn: Boolean = false,
+    /**
+     * 最近播放的那一条：标题着色，便于在一屏里一眼找到上次看到哪儿。
+     *
+     * 本地与网络用**同一种颜色**（主题主色）。以前两类各用一个色相区分来源，
+     * 结果同一屏里出现两种高亮，反而要读者记「哪个颜色代表哪一类」；
+     * 主色在这套浅底上对比已经够（浅色下按 4.5:1 定档），一色到底更好认。
+     */
+    lastPlayed: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -749,11 +819,19 @@ fun VideoListRow(
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // 进度先算：角标据此判断"看过的就不再算新片"
+        val watch = rememberWatchMeta(item)
+        val ratio = watchProgress(item, watch)
         Box(Modifier.size(width = 132.dp, height = 76.dp)) {
             VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = 14.dp)
-            badgeText?.let {
+            (badgeText ?: autoCornerBadge(item, watch))?.let {
                 // 行内缩略图是 14dp 圆角，4dp 会落到圆弧上；8dp 才落在直角区
-                MediaCornerBadge(it, badgeWarn, Modifier.align(Alignment.TopStart).padding(8.dp))
+                MediaCornerBadge(
+                    it,
+                    warn = badgeWarn,
+                    accent = badgeText == null && it == "新",
+                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                )
             }
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
         }
@@ -765,7 +843,11 @@ fun VideoListRow(
             Text(
                 text = item.title,
                 style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
+                color = if (lastPlayed) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    androidx.compose.ui.graphics.Color.Unspecified
+                },
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(3.dp))
@@ -776,7 +858,6 @@ fun VideoListRow(
                 maxLines = metaMaxLines,
                 overflow = TextOverflow.Ellipsis,
             )
-            val ratio = watchProgress(item)
             if (ratio > 0f) {
                 Spacer(Modifier.height(4.dp))
                 WatchProgressBar(
@@ -849,12 +930,81 @@ fun rememberResumePosition(item: VideoItem): Long {
     }
 }
 
+/**
+ * 一条视频的观看元信息。
+ *
+ * [updatedAt] 是历史记录最后一次写入的时刻 —— 「新」角标要判断「这条是不是在
+ * 用户点过『全部恢复』之后才看的」，光有进度比例不够：恢复那一刻所有视频的进度都
+ * 还在，分不出「恢复后看过」和「恢复前看过」。
+ */
+private data class WatchMeta(val positionMs: Long, val updatedAt: Long)
+
+/** 订阅历史表拿这一条的观看信息；没有记录时两项都为 0。 */
+@Composable
+private fun rememberWatchMeta(item: VideoItem): WatchMeta {
+    val entries by Graph.history.history.collectAsStateWithLifecycle()
+    return remember(entries, item.id, item.source) {
+        entries.firstOrNull { it.videoId == item.id && it.source == item.source }
+            ?.let { WatchMeta(it.positionMs, it.updatedAt) }
+            ?: WatchMeta(0L, 0L)
+    }
+}
+
 /** 卡片进度条比例：位置与总时长都走可订阅的来源，历史增删后立即跟着变。 */
 @Composable
-private fun watchProgress(item: VideoItem): Float {
-    val position = rememberResumePosition(item)
+private fun watchProgress(item: VideoItem, meta: WatchMeta): Float {
     val total = rememberMediaDuration(item)
-    return if (total > 0L && position > 0L) (position.toFloat() / total).coerceIn(0f, 1f) else 0f
+    return if (total > 0L && meta.positionMs > 0L) {
+        (meta.positionMs.toFloat() / total).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+}
+
+/**
+ * 列表缩略图的自动角标：7 天内新增且没看过的标「新」，其次标「字幕」。
+ *
+ * 「已看」不在这里表达 —— 卡片底部的进度条已经说明了看到哪儿，
+ * 再加一个「已看」角标是同一件事说两遍。
+ *
+ * 关于「新」的判断口径（用户问过三次）：
+ * - 基础是「文件修改时间在 7 天内」**且**「没看过」（只要出过画面就算看过）；
+ * - 用户在设置里做过「重置」之后，按那一项的结果走：
+ *   全部恢复 → [NewBadge.ALL_NEW] 所有视频先都带角标，**之后再播过的逐个摘掉**
+ *   （按 [com.yaoahos.mypureplayer.data.AppSettings.newBadgeResetAt] 这个时刻区分）；
+ *   全部清除 → [NewBadge.NONE] 所有都不带；
+ *   普通时间戳基线 → 只有比基线更新的文件才算新。
+ *
+ * 这里直接读设置快照（[com.yaoahos.mypureplayer.data.SettingsRepo.currentOrNull]），
+ * 不订阅 flow：一屏二十张卡各挂一套设置订阅，滚动会明显变重。
+ * 重置动作发生在设置页，回到列表时列表本来就会重建，读到的自然是最新基线。
+ */
+private fun autoCornerBadge(item: VideoItem, meta: WatchMeta): String? {
+    val settings = Graph.settings.currentOrNull()
+    val baseline = settings?.newBadgeSince ?: 0L
+    val resetAt = settings?.newBadgeResetAt ?: 0L
+    // 「全部恢复」是一个**时刻**，不是永久标签：那一刻起全部按未读算，
+    // 之后真的播过的（历史更新时间晚于恢复时刻）才逐个摘掉。
+    // 以前这里是直接 return "新"，点过一次「全部恢复」就再也摘不下来 ——
+    // 用户看到的就是「播放视频后新标识不消失」。
+    if (baseline == NewBadge.ALL_NEW) {
+        val readAfterReset = meta.updatedAt > 0L && meta.updatedAt > resetAt
+        return if (readAfterReset) null else "新"
+    }
+    // 看过就摘：原来要求进度超过片长 1%，两小时的片子得播满一分多钟才摘得掉，
+    // 看几秒退出来标识还挂着。按「出过画面」算（300ms，与历史写入的门槛一致）。
+    if (meta.positionMs > 300L) return null
+    // 网络视频没有「文件修改时间」：SMB 的 mtime 要与服务器时区对齐才可信，
+    // 部分固件直接给 0，按时间判断会让它们永远不新。
+    val isNew = if (baseline == NewBadge.NONE) {
+        false
+    } else {
+        val weekAgo = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+        item.dateModified > maxOf(weekAgo, baseline)
+    }
+    if (isNew) return "新"
+    if (item.hasSubtitle) return "字幕"
+    return null
 }
 
 /**
@@ -974,6 +1124,9 @@ fun MediaFolderGridCard(
     onLongClick: (() -> Unit)? = null,
     selected: Boolean = false,
     selecting: Boolean = false,
+    /** 这个目录里装着最近播放过的那一条：标题跟着上色，逐级退出去也能顺着找到 */
+    lastPlayed: Boolean = false,
+
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -1044,6 +1197,11 @@ fun MediaFolderGridCard(
                 } else {
                     MaterialTheme.typography.titleSmall
                 }).copy(lineHeight = 17.sp),
+                color = if (lastPlayed) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    androidx.compose.ui.graphics.Color.Unspecified
+                },
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().height(17.dp),
                 maxLines = 1,
@@ -1076,6 +1234,9 @@ fun MediaFolderRow(
     selected: Boolean = false,
     selecting: Boolean = false,
     showSubtitle: Boolean = false,
+    /** 这个目录里装着最近播放过的那一条：标题跟着上色 */
+    lastPlayed: Boolean = false,
+
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -1111,6 +1272,11 @@ fun MediaFolderRow(
             Text(
                 name,
                 style = MaterialTheme.typography.titleSmall,
+                color = if (lastPlayed) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    androidx.compose.ui.graphics.Color.Unspecified
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

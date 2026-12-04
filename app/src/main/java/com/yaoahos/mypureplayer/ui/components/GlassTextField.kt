@@ -25,8 +25,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -112,14 +114,16 @@ fun GlassTextField(
     } else {
         Brush.verticalGradient(listOf(edgeTop, edgeBottom))
     }
-    // 上檐投在下方的影：贴着槽口、向下三成高度内衰减到透明。
-    // 只画等宽的一条线仍会读成"描边"；有了这道衰减的影，槽口才有体积。
-    // 聚焦时用主题色的一点点雾替代（焦点本身要显眼，不再压暗）。
+    // 上亮下暗：与卡片同一方向。
+    //
+    // 原来是「上檐投影」——顶部压一层暗，读起来是凹槽，方向和卡片的受光相反，
+    // 同一屏里像两种材质。现在顶部改为提亮，向下衰减到面色，底部自然更深。
+    // 聚焦/错误态仍用主题色的一点点雾（状态提示优先于明暗）。
     val shadeTop = when {
         isError -> cs.error.copy(alpha = 0.10f)
         focused -> cs.primary.copy(alpha = 0.06f)
-        glass.isDark -> Color.Black.copy(alpha = 0.16f)
-        else -> cs.onSurface.copy(alpha = 0.045f)
+        glass.isDark -> Color.White.copy(alpha = 0.12f)
+        else -> Color.White.copy(alpha = 0.20f)
     }
 
     Column(modifier) {
@@ -151,8 +155,8 @@ fun GlassTextField(
                     Modifier
                         .fillMaxWidth()
                         // 「凹进去」：在玻璃卡上压一层极淡的暗色，而不是再叠一块更白的玻璃，
-                        // 否则输入框与卡片同亮度，只剩一圈描边可看
-                        .clip(shape)
+                        // 否则输入框与卡片同亮度，只剩一圈描边可看。
+                        // 填充与内部渐变都按 shape 画，不用 clip —— clip 的图层边界是方的。
                         .background(
                             when {
                                 // 错误态整块都归到红色系：只把框和标签染红、填充还是灰的，
@@ -161,18 +165,20 @@ fun GlassTextField(
                                 focused -> glass.tintSoft
                                 else -> cs.onSurface.copy(alpha = glass.fieldAlpha())
                             },
+                            shape,
                         )
-                        // 画在填充之上、文字之下：形状已被 clip，渐变不会越出圆角
+                        // 画在填充之上、文字之下：直接按圆角轮廓铺渐变，不会越出圆角。
+                        // 只压顶部：上亮下暗，方向和卡片一致（0 → 30% 衰减到面色）。
                         .drawBehind {
                             val h = size.height
                             if (h > 0f) {
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        colors = listOf(shadeTop, Color.Transparent),
-                                        startY = 0f,
-                                        endY = h * 0.34f,
+                                val outline = shape.createOutline(size, layoutDirection, this)
+                                drawPath(
+                                    Path().apply { addOutline(outline) },
+                                    Brush.verticalGradient(
+                                        0f to shadeTop,
+                                        0.30f to Color.Transparent,
                                     ),
-                                    size = size,
                                 )
                             }
                         }

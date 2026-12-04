@@ -80,6 +80,7 @@ class LocalVideoRepo(private val context: Context) {
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DATE_ADDED,
             MediaStore.Video.Media.BUCKET_ID,
             MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
             MediaStore.Video.Media.WIDTH,
@@ -104,6 +105,7 @@ class LocalVideoRepo(private val context: Context) {
             val durIdx = c.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
             val sizeIdx = c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
             val dateIdx = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+            val addedIdx = c.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
             val bucketIdIdx = c.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
             val bucketNameIdx = c.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
             val wIdx = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
@@ -140,6 +142,8 @@ class LocalVideoRepo(private val context: Context) {
                         durationMs = if (durIdx >= 0) c.getLong(durIdx) else 0L,
                         sizeBytes = size,
                         dateModified = if (dateIdx >= 0) c.getLong(dateIdx) * 1000L else 0L,
+                        // DATE_ADDED 也是秒级时间戳；作为「创建时间」展示
+                        dateAdded = if (addedIdx >= 0) c.getLong(addedIdx) * 1000L else 0L,
                         folderName = folderName,
                         folderKey = folderKey,
                         width = if (wIdx >= 0) c.getInt(wIdx) else 0,
@@ -147,6 +151,28 @@ class LocalVideoRepo(private val context: Context) {
                         localPath = data,
                     ),
                 )
+            }
+        }
+
+        // 同目录字幕：每个目录只 list 一次，按文件名词干建索引再匹配。
+        // 不能放到卡片里逐条查 —— 滚动时每帧 open 一次目录会把列表拖垮。
+        // 目录数通常几十个，一次扫描多花一两百毫秒，换来列表上直接看出哪一集有字幕。
+        val subtitleStems = HashMap<String, Set<String>>()
+        for (i in result.indices) {
+            val item = result[i]
+            val dir = item.localPath?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() } ?: continue
+            val stems = subtitleStems.getOrPut(dir) {
+                runCatching {
+                    File(dir).listFiles()
+                        ?.asSequence()
+                        ?.filter { it.isFile && Formats.isSubtitle(it.name) }
+                        ?.map { it.name.substringBeforeLast('.').lowercase() }
+                        ?.toSet()
+                        ?: emptySet()
+                }.getOrDefault(emptySet())
+            }
+            if (stems.isNotEmpty() && stems.contains(item.fileName.substringBeforeLast('.').lowercase())) {
+                result[i] = item.copy(hasSubtitle = true)
             }
         }
 
@@ -187,7 +213,7 @@ class LocalVideoRepo(private val context: Context) {
     fun videosInFolder(folderKey: String): List<VideoItem> =
         _videos.value
             .filter { it.folderKey == folderKey }
-            .sortedWith(compareBy({ it.fileName.lowercase(Locale.getDefault()) }))
+            .sortedWith(compareBy(NaturalOrder) { it.fileName })
 
     /**
      * 按 MediaStore id 取最新的条目。
@@ -241,7 +267,7 @@ class LocalVideoRepo(private val context: Context) {
                 FolderGroup(
                     key = key,
                     name = list.firstOrNull()?.folderName?.takeIf { it.isNotBlank() } ?: "其它",
-                    videos = list.sortedWith(compareBy { it.fileName.lowercase(Locale.getDefault()) }),
+                    videos = list.sortedWith(compareBy(NaturalOrder) { it.fileName }),
                 )
             }
             .sortedBy { it.name.lowercase(Locale.getDefault()) }

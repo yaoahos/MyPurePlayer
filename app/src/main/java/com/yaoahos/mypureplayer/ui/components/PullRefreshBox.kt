@@ -60,7 +60,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 拉多少画多少，松手后转圈。位置也自己按下拉比例往下带，不再依赖官方内部偏移。
  *
  * 这里额外补三件事（M3 不管这些）：
- *  - 最短展示 [MIN_VISIBLE_MS]：本地目录几十毫秒就扫完，不补时长转圈会闪一下；
+ *  - 延迟展示：低于 [BUSY_SHOW_DELAY_MS] 的刷新（本地目录常见几十毫秒）不显示转圈，
+ *    只出「已刷新」；慢操作才出现指示器，避免「圈刚冒头就收」的急促观感；
  *  - 收圈与「已刷新」同帧提交，不出现「提示已出、图标还在转」；
  *  - 看门狗：外部状态卡住不回落时到点强制收圈，并降级为「刷新超时」。
  */
@@ -82,9 +83,11 @@ fun PullRefreshBox(
     val state = rememberPullToRefreshState()
     val scope = rememberCoroutineScope()
 
-    // 本轮刷新（由本组件发起）还在跑：负责最短展示时长与收圈提示，也用来顶住转圈
+    // roundRunning 只表示「有活儿在跑」，不直接驱动转圈：低于门槛的活儿不该露头。
     var roundRunning by remember { mutableStateOf(false) }
-    val spinning = isRefreshing || roundRunning
+    val working = isRefreshing || roundRunning
+    var spinnerVisible by remember { mutableStateOf(false) }
+    val spinning = spinnerVisible
 
     val currentRefreshing by rememberUpdatedState(isRefreshing)
     val currentOnRefresh by rememberUpdatedState(onRefresh)
@@ -93,6 +96,15 @@ fun PullRefreshBox(
     // 外部驱动的刷新（例如进页面自动扫描）结束时，M3 不会自己把指示器收回去：
     // 它只在「调用方走 onRefresh → state 进入 refreshing → 再结束」这条路上负责收起。
     // 结果是一个空圆环停在列表上方。这里补一条：只要不在转圈，就把指示器收干净。
+    androidx.compose.runtime.LaunchedEffect(working) {
+        if (!working) {
+            spinnerVisible = false
+        } else {
+            delay(BUSY_SHOW_DELAY_MS)
+            if (working) spinnerVisible = true
+        }
+    }
+
     androidx.compose.runtime.LaunchedEffect(spinning) {
         if (!spinning) settleIndicator(state)
     }
@@ -100,28 +112,34 @@ fun PullRefreshBox(
     val startRound: () -> Unit = {
         if (!roundRunning) {
             roundRunning = true
-            val started = System.currentTimeMillis()
             scope.launch {
                 currentOnRefresh()
-                // 1) 补足最短展示时长（本地扫描常常几十毫秒就结束）
-                val remain = MIN_VISIBLE_MS - (System.currentTimeMillis() - started)
-                if (remain > 0L) delay(remain)
-                // 2) 等外部状态真正落下，最多等 WATCHDOG_MS
+                // 1) 外部状态可能要在下一个重组才看到（扫描在 IO 上置位），
+                //    先短等它亮起；没亮说明这一轮本就没有外部状态（例如静默刷新）。
+                val hasExternal = withTimeoutOrNull(120L) {
+                    snapshotFlow { currentRefreshing }.first { it }
+                    true
+                } == true
                 var timedOut = false
-                if (currentRefreshing) {
+                if (hasExternal) {
                     val done = withTimeoutOrNull(WATCHDOG_MS) {
                         snapshotFlow { currentRefreshing }.first { !it }
                         true
                     }
                     timedOut = done == null
                 }
-                // 3) 收圈与提示同一帧提交
+                // 2) 先把圈收干净再提示。
+                // 以前是「同一帧提交」，但指示器收起走动画：本地扫描几十毫秒就完成，
+                // 提示条已经出现在屏幕顶上，转圈还在列表上方转，用户看到的就是
+                // 「提示已经出现但是刷新按钮还没消失」。等收圈动画落位再发提示。
                 roundRunning = false
+                spinnerVisible = false
+                settleIndicator(state)
+                kotlinx.coroutines.android.awaitFrame()
                 val text = currentDoneText()
                 if (text != null) {
                     if (timedOut) Notice.warn("刷新超时，请稍后再试") else Notice.success(text)
                 }
-                settleIndicator(state)
             }
         }
     }
@@ -272,5 +290,4 @@ private suspend fun settleIndicator(state: PullToRefreshState) {
     }
 }
 
-private const val MIN_VISIBLE_MS = 450L
 private const val WATCHDOG_MS = 8_000L

@@ -237,14 +237,14 @@ fun VaultSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "隐藏的视频会被加密存放在应用私有目录，媒体库与文件管理器都不会显示。",
+                    "隐藏的视频会加密存放在私有目录，媒体库与文件管理器都看不到。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 // 长度规则写在输入框上方，而不是塞进 label：
                 // label 里带一长串括号，输入时会被浮到框上方挤成一团，也像校验报错。
                 Text(
-                    "密码 4-20 位，可用字母和数字（4 位数字也可以）",
+                    "密码 4-20 位字母或数字",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -373,7 +373,9 @@ fun VaultUnlockPanel(
         val host = activity ?: return
         val cipher = Graph.vault.bioCipher()
         if (cipher == null) {
-            reportFailure("指纹密钥不可用，请改用密码")
+            // 生物密钥被系统作废（常见于新增/删除指纹，或设备安全设置被重置）时，
+            // 旧的指纹密文已经解不开，只能先密码进、再重新开启指纹。
+            reportFailure("指纹已失效，请用密码解锁后重新开启")
             return
         }
         VaultBiometric.prompt(
@@ -411,8 +413,7 @@ fun VaultUnlockPanel(
         Box(
             Modifier
                 .size(84.dp)
-                .clip(RoundedCornerShape(PageMetrics.PanelRadius))
-                .background(MaterialTheme.colorScheme.primaryContainer),
+                .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(PageMetrics.PanelRadius)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -436,6 +437,18 @@ fun VaultUnlockPanel(
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(22.dp))
+
+        // 配置还在、但设备上的安全密钥已经没了：此时密码和指纹都不可能成功。
+        // 提前说清楚，省得用户反复试到锁定，还以为是密码记错了。
+        if (remember(config) { Graph.vault.sealKeyLost() }) {
+            Text(
+                "安全密钥已失效，保险箱里的视频无法解密。请在下方「更多」里清除保险箱后重新设置。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(bottom = 12.dp),
+            )
+        }
 
         val fingerprintSlot: (@Composable () -> Unit)? =
             if (config.biometric && activity != null && VaultBiometric.available(context)) {
@@ -497,7 +510,16 @@ fun VaultUnlockPanel(
                         pin = ""
                         onUnlocked()
                     } else {
-                        reportFailure("密码不正确")
+                        // 区分「密码真的不对」和「设备上的安全密钥已经没了」：
+                        // 后者（重装/清除数据/恢复出厂后）输入任何密码都不可能通过，
+                        // 只报「密码错误」会让用户反复试到锁定，还以为是记错了。
+                        reportFailure(
+                            if (Graph.vault.sealKeyLost()) {
+                                "安全密钥已失效，请清除保险箱后重新设置"
+                            } else {
+                                "密码错误"
+                            },
+                        )
                     }
                 }
             },

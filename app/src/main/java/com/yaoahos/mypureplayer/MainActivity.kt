@@ -27,20 +27,25 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.SmbInput
+import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.R
 import com.yaoahos.mypureplayer.ui.AppRoot
+import com.yaoahos.mypureplayer.ui.components.AlertHost
 import com.yaoahos.mypureplayer.ui.components.NoticeOverlay
 import com.yaoahos.mypureplayer.ui.components.UpdatePromptHost
 import com.yaoahos.mypureplayer.ui.theme.MyPurePlayerTheme
 import com.yaoahos.mypureplayer.ui.theme.ThemePalette
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -81,6 +86,8 @@ class MainActivity : FragmentActivity() {
                         UpdatePromptHost()
                         // 全局提示浮层：叠在所有页面之上，不占位、不打断操作
                         NoticeOverlay()
+                        // 错误弹窗：操作被拒绝时就地弹出，不依赖用户恰好看到顶部提示条
+                        AlertHost()
                     }
                 }
             }
@@ -101,6 +108,15 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(pipReceiver) }
+        // 小窗被划掉时系统直接销毁 Activity，onStop 里那段「稍后再确认」的检查
+        // 会随 decorView 一起被丢掉；这里是最后一道兜底。
+        // 旋转等配置变化不算离场（播放页本来就在转方向），靠 isChangingConfigurations 排除。
+        // 退出应用（返回键退出 / 从最近任务划掉）就把播放停掉并收起系统播放栏：
+        // 只暂停的话，通知会挂在系统里继续显示一个已经没人看的视频。
+        if (isFinishing && !isChangingConfigurations) {
+            Playback.stopAfterExit()
+            Playback.onScreenLeave()
+        }
         super.onDestroy()
     }
 
@@ -193,6 +209,16 @@ class MainActivity : FragmentActivity() {
         const val EXTRA_OPEN_PLAYER = "com.yaoahos.mypureplayer.extra.OPEN_PLAYER"
         private const val REQ_PERMISSION = 1001
         private const val PIP_TOGGLE = "com.yaoahos.mypureplayer.pip.TOGGLE"
+
+        /**
+         * onStop 之后等这么久再判定「是否真的离场」。
+         *
+         * 取值只覆盖一个目的：给 onPictureInPictureModeChanged 留出到达时间。
+         * 实测部分机型（MIUI）这个回调比 onStop 晚 100~300ms；400ms 足够，
+         * 又不会让「按 Home 后音频还在响」拖得太久。
+         */
+        private const val PIP_SETTLE_MS = 400L
+
         /** 保护 PIP 广播的自定义签名权限（见 AndroidManifest.xml） */
         private const val PIP_PERMISSION = "${BuildConfig.APPLICATION_ID}.permission.PIP_CONTROL"
         private var permissionCallback: ((Boolean) -> Unit)? = null
@@ -282,10 +308,20 @@ class MainActivity : FragmentActivity() {
         // 切到后台就把保险箱收回：从最近任务切回来不该直接看到隐藏内容。
         // 旋转屏幕（isChangingConfigurations）不算离场，否则转一下屏就要重输密码。
         if (!isChangingConfigurations) Graph.vault.lock()
-        // 进入小窗时部分机型会先回调 onStop，再回调 onPictureInPictureModeChanged；
-        // 若此刻立刻按「离开播放页」暂停，小窗里就是一张定格画面。延后一小段，
-        // 等 PiP 状态稳定后再判断（onScreenLeave 内部已对 PiP/后台音频做了保护）。
-        window.decorView.postDelayed({ Playback.onScreenLeave() }, 150L)
+        // 进小窗、出小窗、真正切后台都会走到 onStop，但只有最后一种该暂停播放。
+        //
+        // 原先这里是「等 150ms 后直接 onScreenLeave」，靠 onScreenLeave 内部读 PiP 标志兜底。
+        // 但标志由 onPictureInPictureModeChanged 写入，部分机型（MIUI 尤其明显）这个回调
+        // 会晚于 onStop 几百毫秒才到：150ms 到点时标志还是 false，于是刚进小窗就被暂停，
+        // 用户再把小窗展开回全屏，播放仍然停着 —— 就是「切回应用只会停止播放」。
+        //
+        // 现在到点后不改播放状态，只核对两个权威值：是否真在小窗、Activity 是否已回前台。
+        // 两者任一成立都不算离场；只有都不成立（屏幕确实被别的东西盖住）才暂停。
+        window.decorView.postDelayed({
+            if (isInPictureInPictureMode) return@postDelayed
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@postDelayed
+            Playback.onScreenLeave()
+        }, PIP_SETTLE_MS)
     }
 
     /**
@@ -318,6 +354,34 @@ class MainActivity : FragmentActivity() {
         // 退出小窗的时序因系统而异：onStop 可能先于本回调到达。先把状态置好，
         // 避免 onScreenLeave 在小窗里误判为「离开播放页」而暂停视频。
         Playback.setPictureInPicture(isInPictureInPictureMode)
+        if (isInPictureInPictureMode) {
+            // 进小窗：窗口从整屏一下缩到几百像素，而画面层的 SurfaceControl 还按
+            // 「进小窗前那一份窗口」在合成 —— 真机上表现为小窗里整块纯黑、只有标题条，
+            // 声音正常。这里等小窗布局稳定后强制按新尺寸重建一次画面层。
+            window.decorView.postDelayed({
+                if (isInPictureInPictureMode) Playback.forceVideoRelayout()
+            }, 300L)
+            // 小窗入场动画比 300ms 长：动画结束时窗口还会再报一次尺寸。
+            // 再来一次，避免停在「300ms 那一版矩形」上。
+            window.decorView.postDelayed({
+                if (isInPictureInPictureMode) Playback.forceVideoRelayout()
+            }, 900L)
+            return
+        }
+        if (!isInPictureInPictureMode) {
+            // 退出小窗有两种去向：展开回全屏、或把小窗划掉。
+            // 前者 Activity 马上回到前台，播放应当原样继续；后者不会回前台，要按离场暂停。
+            // 不能在这里立刻判断（状态还没转换完），推到下一轮消息再做。
+            window.decorView.post {
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    Playback.onScreenLeave()
+                } else {
+                    // 展回全屏：画面层可能还按小窗那几百像素的矩形合成，
+                    // 表现出来就是「画面缩在左上角、右下大片黑」。
+                    Playback.forceVideoRelayout()
+                }
+            }
+        }
     }
 
     /** 从文件管理器「用其它应用打开」进来的视频 */
@@ -325,19 +389,89 @@ class MainActivity : FragmentActivity() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_VIEW) return
         val data: Uri = intent.data ?: return
-        val name = queryName(data) ?: data.lastPathSegment ?: "视频"
+        val scheme = data.scheme?.lowercase().orEmpty()
+        val name = when (scheme) {
+            // smb:// 不能走 ContentResolver.query（没有 content provider），
+            // 直接取路径最后一段并解码，否则中文/空格文件名会变成 %xx。
+            "smb", "cifs" -> Uri.decode(data.lastPathSegment.orEmpty()).ifBlank { "视频" }
+            else -> queryName(data) ?: Uri.decode(data.lastPathSegment.orEmpty()).ifBlank { "视频" }
+        }
         lifecycleScope.launch {
-            val item = VideoItem(
-                id = data.toString(),
-                title = Formats.stripExtension(name),
-                fileName = name,
-                uri = data.toString(),
-                source = MediaSource.LOCAL,
-                // file:// 入口必须带真实路径，否则同目录外挂字幕探测会落空
-                localPath = if (data.scheme == "file") data.path else null,
-            )
+            val item = when (scheme) {
+                "smb", "cifs" -> buildSmbIntentItem(data, name)
+                "http", "https", "ftp" -> VideoItem(
+                    id = data.toString(),
+                    title = Formats.stripExtension(name),
+                    fileName = name,
+                    uri = data.toString(),
+                    source = MediaSource.STREAM,
+                )
+                else -> VideoItem(
+                    id = data.toString(),
+                    title = Formats.stripExtension(name),
+                    fileName = name,
+                    uri = data.toString(),
+                    source = MediaSource.LOCAL,
+                    // file:// 入口必须带真实路径，否则同目录外挂字幕探测会落空
+                    localPath = if (scheme == "file") data.path else null,
+                )
+            }
             Playback.playChecked(listOf(item), 0)
         }
+    }
+
+    /**
+     * 外部 smb:// 链接还原成可播条目。
+     *
+     * 两个关键点：
+     * 1. 必须标成 [MediaSource.SMB]，否则 Playback 的本地预检会把 smb:// 判成「视频文件不存在」；
+     * 2. 必须找到服务器凭据（已保存的配置，或 URL 里 user:pass@ 带来的临时配置），否则
+     *    SmbDataSource 起播时会报「SMB 会话已失效」。
+     *
+     * folderKey 填服务器自己的 rootPath：文件管理器看到的是整个共享，不受应用内网络页
+     * 设置的根目录限制；归属校验仍由 host/share 保证，不会连到别的机器。
+     */
+    private suspend fun buildSmbIntentItem(data: Uri, name: String): VideoItem {
+        val raw = data.toString()
+        // 服务器列表由 Graph.init 异步读盘，刚冷启动就收到 VIEW 时可能还没回来。
+        withTimeoutOrNull(2_000L) { Graph.servers.servers.first { it.isNotEmpty() } }
+
+        val authority = data.authority.orEmpty()
+        val hostPart = if ('@' in authority) authority.substringAfterLast('@') else authority
+        val clean = data.buildUpon().encodedAuthority(hostPart).build().toString()
+        val parsed = SmbInput.parse(clean)
+        var server = Graph.servers.forSmbItem(0L, clean)
+
+        // smb://user:pass@host/share/x.mkv —— MX 与部分文件管理器会带这种 URL。
+        // 没有已保存配置时，把凭据落进服务器库；下次同一个共享就不用再带口令。
+        if (server == null && '@' in authority) {
+            val userinfo = authority.substringBeforeLast('@')
+            val user = Uri.decode(userinfo.substringBefore(':'))
+            val pass = Uri.decode(userinfo.substringAfter(':', ""))
+            if (user.isNotBlank()) {
+                server = Graph.servers.upsert(
+                    SmbServer(
+                        id = System.currentTimeMillis(),
+                        name = parsed.host,
+                        host = parsed.host,
+                        username = user,
+                        password = pass,
+                        share = parsed.share.substringBefore('/'),
+                    ),
+                )
+            }
+        }
+        val folder = server?.rootPath ?: parsed.share.substringBeforeLast('/', "")
+        return VideoItem(
+            id = clean,
+            title = Formats.stripExtension(name),
+            fileName = name,
+            uri = clean,
+            source = MediaSource.SMB,
+            serverId = server?.id ?: 0L,
+            folderKey = folder,
+            folderName = parsed.share.substringAfterLast('/', parsed.share),
+        )
     }
 
     private fun queryName(uri: Uri): String? = runCatching {

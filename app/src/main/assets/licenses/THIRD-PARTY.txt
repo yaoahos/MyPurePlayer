@@ -1,0 +1,54 @@
+MyPurePlayer 第三方组件声明
+
+本应用以 MIT 协议开源（见项目仓库 LICENSE）。以下第三方组件随应用一起分发，
+各自遵循其许可协议。
+
+--------------------------------------------------------------------------------
+1. AndroidX / Jetpack Compose / Media3 (ExoPlayer, Media3 UI, Media3 Session …)
+   版本：随 Gradle 依赖锁定（见 app/build.gradle.kts）
+   许可：Apache License 2.0
+   版权：Copyright (C) The Android Open Source Project
+   文本：Apache-2.0.txt
+
+2. smbj（SMB2/SMB3 客户端）
+   版本：0.15.0
+   许可：Apache License 2.0
+   版权：Copyright (C) 2016 Hierynomus
+   文本：Apache-2.0.txt
+
+3. slf4j-nop
+   版本：2.0.18
+   许可：MIT License
+   版权：Copyright (C) 2004-2022 QOS.ch
+
+4. libass（通过 io.github.peerless2012:ass-media 0.6.0-beta01 引入）
+   许可：ISC License
+   版权：Copyright (C) 2006-2016 libass contributors
+   文本：libass-ISC.txt
+
+5. FFmpeg
+   版本：6.1.1
+   许可：GNU Lesser General Public License v2.1 or later（LGPL-2.1+）
+   文本：LGPL-2.1.txt
+   使用方式与合规说明：
+
+   - 仅使用 FFmpeg 的解码器：aac / ac3 / eac3 / dca / truehd / mlp / flac，
+     用于系统 MediaCodec 没有对应解码器时（主要是 DTS、DTS-HD、TrueHD 音轨）兜底。
+   - 编译时未开启 --enable-gpl、--enable-nonfree，也未启用任何 GPL 组件，
+     因此整体按 LGPL-2.1+ 分发。
+   - 未修改 FFmpeg 源码。JNI 胶水取自 AndroidX Media3 的 ffmpeg_jni.cc（Apache-2.0）。
+   - 编译参数（与本应用二进制一致）：
+       --disable-everything --disable-network --disable-avformat
+       --disable-avdevice --disable-swresample --disable-postproc
+       --disable-programs --disable-doc --disable-debug
+       --enable-decoder=aac,ac3,eac3,dca,truehd,mlp,flac
+       CFLAGS="-Oz"
+   - 源码获取：https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
+   - 重新链接：LGPL-2.1 第 6 条要求用户能够修改该库并重新链接本应用。
+     本应用以静态库方式把 FFmpeg 链入 libffmpegJNI.so，因此在此提供
+     完整的源码地址、上述编译参数与 JNI 胶水来源；按同样参数可重新生成
+     同名 .so 并替换安装包内的 lib/arm64-v8a/libffmpegJNI.so。
+     项目仓库同时保留了生成该 .so 的构建说明。
+
+--------------------------------------------------------------------------------
+本声明随应用版本更新。若发现遗漏或归属错误，请通过项目仓库的 Issue 反馈。

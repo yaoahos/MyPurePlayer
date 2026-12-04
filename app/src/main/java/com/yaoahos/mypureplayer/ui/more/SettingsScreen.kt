@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,10 +57,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppSettings
+import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.PlayModes
-import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.glassToggleable
@@ -75,7 +77,6 @@ import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.theme.DynamicColorStatus
 import com.yaoahos.mypureplayer.ui.theme.ThemeRuntime
-import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,18 +90,26 @@ fun SettingsScreen(navController: NavHostController) {
         initialValue = Graph.settings.currentOrNull(),
     )
     val settings = settingsState ?: AppSettings()
-    // 缓存目录里可能几万个缩略图文件，listFiles + 逐项 length() 全是系统调用。
+    // 存储占用只看总量：明细与逐类清理在独立页面里做。
+    // 目录里可能几万个缩略图文件，listFiles + 逐项 length() 全是系统调用，
     // 不能在 remember 初值里同步做（那是组合期、主线程），否则每次进设置页都先卡一下；
     // 放到 IO 里算完再填。
     var cacheSize by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) {
         cacheSize = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            Thumbnails.diskUsage(context)
+            AppStorage.measure(
+                context = context,
+                trashSize = Graph.trash.totalSize(),
+                trashCount = Graph.trash.entries.value.size,
+                vaultSize = Graph.vault.totalSize(),
+                vaultCount = Graph.vault.entries.value.size,
+            ).total
         }
     }
-    var confirmClearCache by remember { mutableStateOf(false) }
+    val storageText = if (cacheSize > 0) Formats.formatSize(cacheSize) else "暂无缓存"
     var playModeDialog by remember { mutableStateOf(false) }
     var trashDaysDialog by remember { mutableStateOf(false) }
+    var newBadgeDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         // 透明容器：背景由根部的常驻玻璃层统一绘制，内部页面与底栏页共用同一张底
@@ -112,7 +121,7 @@ fun SettingsScreen(navController: NavHostController) {
             // 否则从「更多」点进来时标题会从 16dp 跳到 64dp、高度也矮一截
             PageTopBar(
                 title = "设置",
-                subtitle = "外观、播放、缓存",
+                subtitle = "外观、播放、存储",
                 onBack = { navController.popBackStack() },
             )
         },
@@ -190,7 +199,7 @@ fun SettingsScreen(navController: NavHostController) {
                 )
                 SettingsSwitchRow(
                     title = "动态取色",
-                    subtitle = "跟随壁纸取色（Android 12 及以上）。开启后会覆盖上面的主题色",
+                    subtitle = "跟随壁纸取色，会覆盖上面的主题色",
                     checked = settings.dynamicColor,
                     onCheckedChange = { scope.launchUi { Graph.settings.setDynamicColor(it) } },
                 )
@@ -203,9 +212,9 @@ fun SettingsScreen(navController: NavHostController) {
                         DynamicColorHint(
                             text = when (status) {
                                 DynamicColorStatus.UNSUPPORTED ->
-                                    "当前系统不支持动态取色（需要 Android 12 及以上），已沿用「$paletteLabel」主题色。"
+                                    "系统不支持取色（需 Android 12），已沿用「$paletteLabel」。"
                                 else ->
-                                    "这张壁纸的颜色太少，取出的主色接近灰色，界面会变得寡淡。已沿用「$paletteLabel」主题色 —— 换一张有颜色的壁纸即可生效。"
+                                    "这张壁纸取不出主色，已沿用「$paletteLabel」。换张有颜色的壁纸即可。"
                             },
                         )
                     }
@@ -275,12 +284,20 @@ fun SettingsScreen(navController: NavHostController) {
                     checked = settings.pipOnHome,
                     onCheckedChange = { scope.launchUi { Graph.settings.setPipOnHome(it) } },
                 )
+                // 横屏视频默认允许 180° 翻转：手机倒过来画面跟着转正，躺床上看不用把手机翻回去。
+                // 少数场景（比如固定在支架上）不希望它自己转，可以在这里关掉。
+                SettingsSwitchRow(
+                    title = "横屏时允许翻转",
+                    subtitle = "关闭后只保留一个横屏方向",
+                    checked = settings.landscapeFlip,
+                    onCheckedChange = { scope.launchUi { Graph.settings.setLandscapeFlip(it) } },
+                )
             }
 
             SettingsGroup("存储") {
                 SettingsSwitchRow(
                     title = "回收站自动清理",
-                    subtitle = "超过保留天数、且回收站占用超过 2GB 时，从最旧的开始清理",
+                    subtitle = "超过保留天数就从最旧的开始清理",
                     checked = settings.trashAutoClean,
                     onCheckedChange = { scope.launchUi { Graph.settings.setTrashAutoClean(it) } },
                 )
@@ -314,18 +331,43 @@ fun SettingsScreen(navController: NavHostController) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .glassPressable(onClick = { confirmClearCache = true })
+                        .glassPressable(onClick = { navController.navigateOnce(Routes.STORAGE) })
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "视频缩略图缓存",
+                            "存储占用",
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            "点击清除；当前 ${if (cacheSize > 0) Formats.formatSize(cacheSize) else "暂无缓存"}",
+                            // 这里只报总量，明细按类放在独立页面：此前只有「缩略图缓存」
+                            // 一项，用户看着系统里几个 G 的占用找不到能清的地方
+                            "封面缓存、安装包、日志，以及回收站与保险箱；当前共 $storageText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                // 「新」是列表卡片上的标记，属于数据清理而不是播放行为，放在存储区更贴合
+                // 用户找它的路径。点进去给两个方向的选择：全部恢复 / 全部清除 ——
+                // 只给「清除」时，想重新看到角标只能删应用数据（用户明确要求过要能选）。
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .glassPressable { newBadgeDialog = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "重置标识",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            "全部标记为新，或清除全部标记",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -337,7 +379,7 @@ fun SettingsScreen(navController: NavHostController) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .glassPressable(onClick = { navController.navigate(Routes.BACKUP) })
+                        .glassPressable(onClick = { navController.navigateOnce(Routes.BACKUP) })
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -348,7 +390,7 @@ fun SettingsScreen(navController: NavHostController) {
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            "主题、选项、SMB 与串流、历史与播放列表；本地文件或 WebDAV，可按设备自动备份",
+                            "存到本机或 WebDAV，按设备自动备份",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -416,25 +458,50 @@ fun SettingsScreen(navController: NavHostController) {
         }
     }
 
-    // 清除缓存同样属于「清除」类操作，统一二次确认，避免误点后缩略图全部重建
-    if (confirmClearCache) {
-        ConfirmDialog(
-            title = "清除缩略图缓存",
-            message = buildString {
-                append("将删除全部已缓存的缩略图")
-                if (cacheSize > 0) append("（${Formats.formatSize(cacheSize)}）")
-                append("，下次浏览列表时会重新生成。")
-            },
-            confirmText = "清除",
-            destructive = true,
-            onConfirm = {
-                confirmClearCache = false
-                Thumbnails.clear(context)
-                cacheSize = 0
-                Notice.success("已清除缩略图缓存")
-            },
-            onDismiss = { confirmClearCache = false },
-        )
+    // 「新」标识的重置是**双向**的：既能全部恢复，也能全部清除。
+    // 只给「清除」时，想重新看到角标（换手机、导进一批旧片）只能清应用数据。
+    //
+    // 两个选项都是**动作**，不画选中态：原来按当前值打勾，默认是「已清除」时
+    // 「清除全部标识」就带着高亮，读起来像"默认选中了这一项"，其实是"现在就是清除状态"。
+    // 说明只留标题下一行当前状态，选项不再各带一段解释（用户要求：一行说完）。
+    if (newBadgeDialog) {
+        GlassChoiceDialog(title = "重置标识", onDismiss = { newBadgeDialog = false }) {
+            Text(
+                when (settings.newBadgeSince) {
+                    com.yaoahos.mypureplayer.data.NewBadge.ALL_NEW -> "当前：所有视频都带标记"
+                    com.yaoahos.mypureplayer.data.NewBadge.NONE -> "当前：没有标记"
+                    else -> "当前：仅新增的视频带标记"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, bottom = 10.dp),
+            )
+            GlassChoiceRow(
+                icon = Icons.Rounded.Restore,
+                title = "全部标记为新",
+                subtitle = "所有视频都带标记，看过的也会重新标上",
+                onClick = {
+                    newBadgeDialog = false
+                    scope.launchUi {
+                        Graph.settings.setNewBadgeSince(com.yaoahos.mypureplayer.data.NewBadge.ALL_NEW)
+                        Notice.success("已全部标记为新")
+                    }
+                },
+            )
+            Spacer(Modifier.height(10.dp))
+            GlassChoiceRow(
+                icon = Icons.Rounded.DeleteSweep,
+                title = "清除全部标识",
+                subtitle = "移除所有标记，之后新增的视频仍会标上",
+                onClick = {
+                    newBadgeDialog = false
+                    scope.launchUi {
+                        Graph.settings.setNewBadgeSince(com.yaoahos.mypureplayer.data.NewBadge.NONE)
+                        Notice.success("已清除全部标识")
+                    }
+                },
+            )
+        }
     }
 
 }
@@ -469,7 +536,7 @@ private fun SettingsGroup(title: String, content: @Composable () -> Unit) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius)),
+                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius), clipContent = true),
         ) { content() }
     }
 }
@@ -487,8 +554,7 @@ private fun DynamicColorHint(text: String) {
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
             .padding(bottom = 12.dp)
-            .clip(RoundedCornerShape(PageMetrics.IconTileRadius))
-            .background(appGlass().tintSoft)
+            .background(appGlass().tintSoft, RoundedCornerShape(PageMetrics.IconTileRadius))
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -591,9 +657,9 @@ private fun PalettePicker(
                 Box(
                     Modifier
                         .requiredSize(if (isSelected) 20.dp else 26.dp)
-                        .clip(CircleShape)
                         .background(
                             if (dimmed) palette.seed.copy(alpha = 0.30f) else palette.seed,
+                            CircleShape,
                         ),
                 )
             }

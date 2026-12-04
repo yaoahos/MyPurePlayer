@@ -90,6 +90,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
  * 串流地址列表。
@@ -120,8 +121,9 @@ fun StreamsScreen(navController: NavHostController) {
     BackHandler(enabled = selection.active) { selection.exit() }
 
     fun play(stream: StreamItem) {
-        Playback.playSingle(stream.toVideoItem())
-        navController.navigate(Routes.PLAYER)
+        val item = stream.toVideoItem()
+        Playback.playSingle(item)
+        navController.openPlayer(item)
     }
 
     Scaffold(
@@ -133,7 +135,7 @@ fun StreamsScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedStreams.size} 项",
-                    subtitle = "轻点勾选或取消 · 右上角可全选",
+                    subtitle = "点击勾选或取消 · 右上角可全选",
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -153,7 +155,7 @@ fun StreamsScreen(navController: NavHostController) {
             } else {
                 PageTopBar(
                     title = "串流",
-                    subtitle = "http / https / rtsp / rtsps 网络地址",
+                    subtitle = "网络视频地址",
                     onBack = { navController.popBackStack() },
                 )
             }
@@ -208,7 +210,7 @@ fun StreamsScreen(navController: NavHostController) {
                     EmptyState(
                         icon = Icons.Rounded.Podcasts,
                         title = "还没有串流地址",
-                        message = "支持 http / https / rtsp / rtsps 地址。点右下角 + 新建串流。",
+                        message = "点右下角「+」添加地址",
                     )
                 }
             } else {
@@ -275,7 +277,7 @@ fun StreamsScreen(navController: NavHostController) {
                                 folderName = "串流",
                             ),
                         )
-                        navController.navigate(Routes.PLAYER)
+                        navController.openPlayer()
                     }
                 }
             },
@@ -348,8 +350,7 @@ private fun StreamRow(
         Box(
             Modifier
                 .size(46.dp)
-                .clip(RoundedCornerShape(PageMetrics.IconTileRadius))
-                .background(appGlass().tintSoft),
+                .background(appGlass().tintSoft, RoundedCornerShape(PageMetrics.IconTileRadius)),
             contentAlignment = Alignment.Center,
         ) {
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
@@ -425,7 +426,7 @@ private fun StreamEditorDialog(
         val scheme = clean.substringBefore("://", "").lowercase()
         when {
             clean.isBlank() -> error = "请填写串流地址"
-            scheme !in SUPPORTED_SCHEMES -> error = "暂不支持该协议（支持 http/https/rtsp/rtsps）"
+            scheme !in SUPPORTED_SCHEMES -> error = "地址格式错误"
             else -> onSave(name.trim().ifBlank { clean.substringAfterLast('/') }, clean)
         }
         Unit

@@ -77,6 +77,7 @@ import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.EmptyState
 import com.yaoahos.mypureplayer.ui.components.FabInsets
@@ -110,6 +111,7 @@ import com.yaoahos.mypureplayer.ui.components.rememberMediaDuration
 import com.yaoahos.mypureplayer.ui.components.rememberResumePosition
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
 import kotlinx.coroutines.launch
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
  * 播放列表内部：既能管理自建列表，也能管理置顶的「正在播放」（[NOW_PLAYING_ID]）。
@@ -219,7 +221,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         topBar = {
             PageTopBar(
                 title = title,
-                subtitle = if (selection.active) "轻点勾选或取消" else "共 ${allMembers.size} 个视频",
+                subtitle = if (selection.active) "点击勾选或取消" else "共 ${allMembers.size} 个视频",
                 onBack = {
                     when {
                         searchOpen -> { searchOpen = false; query = "" }
@@ -265,7 +267,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 soloItem?.let { item ->
                                     val start = allMembers.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                     Playback.playChecked(allMembers, start) {
-                                        navController.navigate(Routes.PLAYER)
+                                        navController.openPlayer(item)
                                     }
                                 }
                                 selection.exit()
@@ -330,7 +332,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         message = if (isNowPlaying) {
                             "打开任意视频会自动把同目录的视频加入这里，不能手动添加。"
                         } else {
-                            "点右下角 + 把视频或整个文件夹加进来。"
+                            "点击右下角「+」添加视频或整个文件夹。"
                         },
                     )
                     members.isEmpty() -> EmptyState(
@@ -345,7 +347,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         fun playAt(item: VideoItem) {
                             val start = allMembers.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                             Playback.playChecked(allMembers, start) {
-                                navController.navigate(Routes.PLAYER)
+                                navController.openPlayer(item)
                             }
                         }
                         // 点卡片先闪一次再播放/跳页：立即跳页会让卡片当场销毁，
@@ -368,7 +370,13 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                         rememberMediaDuration(heroItem)
                                     },
                                     count = allMembers.size,
-                                    onClick = { flashClick { navController.navigate(Routes.PLAYER) } },
+                                    // 回到播放器也要先确认文件还在：直接 openPlayer 会在视频
+                                    // 已被移走时进到播放页再报错，与全站「能打开才进」不一致
+                                    onClick = {
+                                        flashClick {
+                                            Playback.ensurePlayable(heroItem) { navController.openPlayer(heroItem) }
+                                        }
+                                    },
                                 )
                             }
                         }
@@ -391,7 +399,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                     .glassPressable(role = Role.Button, radius = PageMetrics.CardRadius) {
                                         flashClick {
                                             Playback.playChecked(members, 0) {
-                                                navController.navigate(Routes.PLAYER)
+                                                navController.openPlayer()
                                             }
                                         }
                                     }
@@ -715,7 +723,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         subtitle = "${group.videos.size} 个视频",
                     ) {
                         localFoldersOpen = false
-                        navController.navigate(
+                        navController.navigateOnce(
                             Routes.picker(group.key, targetPlaylist = if (isNowPlaying) "" else playlistId)
                         )
                     }
@@ -744,7 +752,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         subtitle = server.displayHost,
                     ) {
                         serverPickerOpen = false
-                        navController.navigate(
+                        navController.navigateOnce(
                             Routes.smb(
                                 server.id,
                                 server.rootPath,
@@ -832,8 +840,7 @@ private fun NowPlayingHero(
             // 「▶ 播放页」：明确的进播放器入口，替代之前整卡点击
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(accent.copy(alpha = 0.16f))
+                    .background(accent.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
                     .glassPressable(role = Role.Button, radius = 24.dp, onClick = onClick)
                     .padding(horizontal = 12.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,

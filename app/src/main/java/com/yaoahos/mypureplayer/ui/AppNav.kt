@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,12 +18,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import com.yaoahos.mypureplayer.R
+import com.yaoahos.mypureplayer.playback.Playback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,7 +34,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
@@ -81,6 +81,7 @@ import com.yaoahos.mypureplayer.ui.more.BackupScreen
 import com.yaoahos.mypureplayer.ui.more.HistoryScreen
 import com.yaoahos.mypureplayer.ui.more.MoreScreen
 import com.yaoahos.mypureplayer.ui.more.SettingsScreen
+import com.yaoahos.mypureplayer.ui.more.StorageScreen
 import com.yaoahos.mypureplayer.ui.more.StreamsScreen
 import com.yaoahos.mypureplayer.ui.more.TrashScreen
 import com.yaoahos.mypureplayer.ui.more.VaultScreen
@@ -204,6 +205,7 @@ object Routes {
     const val STREAMS = "streams"
     const val TRASH = "trash"
     const val VAULT = "vault"
+    const val STORAGE = "storage"
     const val PLAYLIST_DETAIL = "playlist/{playlistId}"
 
     // targetPlaylist：加入的目标。空串 = 加入「正在播放」队列；否则为该自建列表 id。
@@ -267,6 +269,17 @@ enum class MainTab(
         R.string.tab_play,
     ),
     MORE(Routes.MORE, "更多", Icons.Outlined.Apps, Icons.Filled.Apps, R.string.tab_more),
+    ;
+
+    /**
+     * 图标视觉尺寸。
+     *
+     * 云朵这一枚的笔画外接框比视频库 / 条目列表 / 九宫格都小一圈，同样按 24dp 画出来
+     * 看着就是「矮一头」（用户原话：「网络共享的云图标是不是有些小了」）。
+     * 单独放大一档，四枚图标的视觉重量才一致。
+     */
+    val iconSize: androidx.compose.ui.unit.Dp
+        get() = if (this == NETWORK) 27.dp else 24.dp
 }
 
 /**
@@ -427,18 +440,9 @@ private fun AppShell(tab: MainTab) {
                         // 四边留白是"悬浮"的关键：下方和左右都露出背景，条子才像浮着而不是贴边。
                         // 上下留白对称（都是 10dp）——之前是 6/14，底部明显多一截空白。
                         .padding(horizontal = 24.dp, vertical = 10.dp)
-                        // 悬浮感的最后一块：柔和投影。只给这条胶囊加，不给全站玻璃卡加 ——
-                        // 卡片底只有 66% 不透明，shadow 画在片体下面会透上来，形成那条
-                        // 「玻璃里多出来的一块直角矩形」。胶囊用 strong 玻璃（94~96% 不透明），
-                        // 又是真的浮在内容之上，正是阴影该出现的场合（和弹窗同一个道理）。
-                        // shadow 必须放在 padding **之后**：放在前面，它会以含留白的整块区域
-                        // 为形状，投出来的就是一圈矩形的影子，而不是胶囊自己的影子。
-                        .shadow(
-                            elevation = 11.dp,
-                            shape = RoundedCornerShape(28.dp),
-                            ambientColor = Color.Black.copy(alpha = if (cs.isDarkScheme()) 0.30f else 0.16f),
-                            spotColor = Color.Black.copy(alpha = if (cs.isDarkScheme()) 0.36f else 0.22f),
-                        )
+                        // 投影已去掉：玻璃片是半透明的，shadow 画在片体**下面**，
+                        // 会从内部透上来一层灰影，看起来就像标题和图标自带了一道阴影。
+                        // 胶囊的"浮起"改由四边留白 + 上亮下暗的描边表达，不再靠投影。
                         .appGlassSurface(
                             shape = RoundedCornerShape(28.dp),
                             strong = true,
@@ -453,13 +457,9 @@ private fun AppShell(tab: MainTab) {
                     Modifier
                         .fillMaxWidth()
                         .background(barBackdrop)
-                        .shadow(
-                            elevation = 8.dp,
-                            shape = androidx.compose.ui.graphics.RectangleShape,
-                            clip = false,
-                            ambientColor = cs.primary.copy(alpha = 0.10f),
-                            spotColor = cs.primary.copy(alpha = 0.14f),
-                        )
+                        // 投影已去掉，理由同宽屏分支：玻璃条是半透明的，shadow 会从片体
+                        // 内部透出来，在标题与图标下方形成一层灰影；贴底的一条本来也不需要
+                        // 靠投影"浮起"。
                         .appGlassBar(com.yaoahos.mypureplayer.ui.components.GlassEdge.TOP)
                         // 自绘紧凑行后，手势区不再由 M3 NavigationBar 内部吸收，
                         // 这里显式补上，避免图标文字压到系统手势条。
@@ -474,7 +474,7 @@ private fun AppShell(tab: MainTab) {
 
 /** 点击底栏与左右滑动共用同一条导航路径，避免两处行为日后走偏。 */
 private fun navigateToTab(navController: NavHostController, tab: MainTab) {
-    navController.navigate(tab.route) {
+    navController.navigateOnce(tab.route) {
         popUpTo(navController.graph.findStartDestination().id) {
             saveState = true
         }
@@ -597,7 +597,7 @@ private fun MainBottomBar(
     // 因为多出来的高度在 NavigationBar 内部。自绘才能把高度与留白完全掌控。
     //
     // 现在：整行固定 56dp，上图标下文字、上下留白对称；每个 item 仍保留
-    // 选中态（图标+文字强调色、图标后一层淡胶囊）和全站统一的玻璃按压反馈。
+    // 选中态（图标+文字换成强调色，不画底板）和全站统一的玻璃按压反馈。
     // 手势区由外层容器负责（竖屏 Box 上显式 navigationBarsPadding），不再混进玻璃。
     val accent = com.yaoahos.mypureplayer.ui.components.appGlass().accent
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -616,22 +616,18 @@ private fun MainBottomBar(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // 选中时图标后面垫一层 accent 14% 胶囊（原来 M3 indicator 的效果），
-                // 没选中保持透明，占位不消失，切换时不会跳动。
+                // 选中不给底板：图标与文字换成强调色，本身就是全部提示。
+                // 那层 56x28 的圆角块在图标后面更像一块"选中方块"，压在玻璃底上尤其显眼。
+                // 尺寸仍然保留，只当占位，切换时上下不跳动。
                 Box(
-                    Modifier
-                        .size(width = 56.dp, height = 28.dp)
-                        .background(
-                            if (selected) accent.copy(alpha = 0.14f)
-                            else androidx.compose.ui.graphics.Color.Transparent,
-                            RoundedCornerShape(10.dp),
-                        ),
+                    Modifier.size(width = 56.dp, height = 28.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         if (selected) tab.iconSelected else tab.icon,
                         contentDescription = stringResource(tab.labelRes),
                         tint = if (selected) accent else muted,
+                        modifier = Modifier.size(tab.iconSize),
                     )
                 }
                 Text(
@@ -750,11 +746,22 @@ fun AppRoot() {
     // 值没变就别写：setRequestedOrientation 要走一趟 ActivityTaskManager，
     // 部分 ROM 还会顺带做一次窗口检查 —— 每返回一次都白付这个成本。
     androidx.compose.runtime.LaunchedEffect(route) {
-        if (route != Routes.PLAYER && !com.yaoahos.mypureplayer.playback.Playback.pictureInPicture) {
+        // 方向必须在「离开播放页的这一刻（转场开始）」就放开，而不是等 PlayerScreen
+        // 的 onDispose（转场结束）。否则整个退出转场里 Activity 仍锁在视频方向，
+        // 用户先看到横屏铺开的历史页，转场结束才「啪」地转成竖屏。
+        //
+        // 之前为避免转场中翻竖屏露出「首帧暂停页」，这里曾等到 playerScreenVisible=false；
+        // 但那个问题的真正修复是把 stopAfterExit 移到 onDispose、并在退场时抓帧隐藏画面层
+        // （见 PlayerScreen.exitPlayer），方向提前放开不会再看到会重排的 SurfaceView。
+        if (route != Routes.PLAYER &&
+            !com.yaoahos.mypureplayer.playback.Playback.pictureInPicture
+        ) {
             val activity = context as? Activity
             if (activity != null &&
                 activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             ) {
+                // 先告诉播放器看门狗停止校正，否则它下一秒又把方向掰回横屏
+                com.yaoahos.mypureplayer.playback.Playback.orientationReleaseRequested = true
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
@@ -767,7 +774,18 @@ fun AppRoot() {
         val shouldNavigate = route != Routes.PLAYER
         // 无论是否真的跳转，都先消费掉：信号是“一次性事件”，不是可重放的状态
         com.yaoahos.mypureplayer.playback.Playback.consumeOpenPlayer()
-        if (shouldNavigate) navController.navigate(Routes.PLAYER) { launchSingleTop = true }
+        if (shouldNavigate) {
+            // 跳转前先把方向定好。
+            //
+            // 这条路径（点列表项 → playChecked → 信号）以前是"先跳、进去再摆方向"：
+            // 转场已经按列表页的竖屏跑完，播放页发现是横屏又翻一次 —— 用户抱怨的
+            // 「打开视频转了两次」就是它。方向必须在 navigate 之前按**即将播的这条**定。
+            com.yaoahos.mypureplayer.ui.preparePlayerOrientation(
+                com.yaoahos.mypureplayer.playback.Playback.pendingItem.value
+                    ?: com.yaoahos.mypureplayer.playback.Playback.state.value.item,
+            )
+            navController.navigateOnce(Routes.PLAYER) { launchSingleTop = true }
+        }
     }
 
     // 播完退出开关：只在播放页还在前台时 pop；后台音频/小窗里也在播放时不能
@@ -876,12 +894,26 @@ private fun AppNavHost() {
         //
         // 进出用 220/200ms tween：旧的弹簧尾部拖得太长，画面像"黏"在屏幕上；
         // 早先"系统动画缩放会把 tween 压到 55ms"的判断已被慢放连拍证伪。
+        // 退出分两种：
+        //   ① 退出前抓到了最后一帧（Playback.exitSnapshotReady）——画面已换成普通位图，
+        //      整页可以缩到 92% 再淡出，观感是"画面收回列表"，也不留 SurfaceView 残影；
+        //   ② 没抓到（播完自动退出、Surface 正在重建）——保持纯淡出。缩放会把不跟变换的
+        //      SurfaceView 甩在后面，比淡出更难看。
+        fun playerExitSpec(): androidx.compose.animation.ExitTransition =
+            if (Playback.exitSnapshotReady) {
+                scaleOut(
+                    animationSpec = PageMotion.PlayerExitScaleSpec,
+                    targetScale = PageMotion.PLAYER_EXIT_SCALE,
+                ) + fadeOut(animationSpec = PageMotion.PlayerFadeOut)
+            } else {
+                fadeOut(animationSpec = PageMotion.PlayerFadeOut)
+            }
         composable(
             route = Routes.PLAYER,
             enterTransition = { fadeIn(animationSpec = PageMotion.PlayerFadeIn) },
-            exitTransition = { fadeOut(animationSpec = PageMotion.PlayerFadeOut) },
+            exitTransition = { playerExitSpec() },
             popEnterTransition = { fadeIn(animationSpec = PageMotion.PlayerFadeIn) },
-            popExitTransition = { fadeOut(animationSpec = PageMotion.PlayerFadeOut) },
+            popExitTransition = { playerExitSpec() },
         ) { PlayerScreen(navController) }
         composable(Routes.SETTINGS) { PageRoot { SettingsScreen(navController) } }
         composable(Routes.BACKUP) { PageRoot { BackupScreen(navController) } }
@@ -890,6 +922,7 @@ private fun AppNavHost() {
         composable(Routes.STREAMS) { PageRoot { StreamsScreen(navController) } }
         composable(Routes.TRASH) { PageRoot { TrashScreen(navController) } }
         composable(Routes.VAULT) { PageRoot { VaultScreen(navController) } }
+        composable(Routes.STORAGE) { PageRoot { StorageScreen(navController) } }
 
         composable(
             route = Routes.SMB_PATTERN,

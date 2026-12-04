@@ -17,11 +17,14 @@ import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.SmbMediaDataSource
 import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.data.VideoItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,14 +65,50 @@ object Thumbnails {
      *
      * v6：抽帧判据（黑场/白闪/发亮过曝/纯色）与续读时间点都改过。文件名不带版本的话，
      * 以前存下的「发亮封面」会一直被命中，用户看到的仍是旧图 —— 改算法不升版本等于没改。
+     *
+     * v7：sidecar 探测改成并发匹配群晖 @eaDir 的完整文件名 + S/M 多档；
+     * 旧版本只试不带扩展名的 M 档，绝大多数图落回灰色占位。升版本让旧图失效。
+     *
+     * v8：探针从 2MB 提到 4MB、取帧时间点越过片头（10~15s 优先），
+     * 目的是抽到正片镜头而不是灰蒙蒙的演职员表。旧图必须失效才能看到效果。
+     *
+     * v9：改用 MKV Cues 索引直接定位 20 秒正片关键帧，替换片头猜测抽帧。
+     * 保持 v9：曾短暂升 v10 想让旧白图失效重抽，但那会连带删掉所有好图；
+     * 而实测大文件（10bit x265）在弱 SMB 上抽帧普遍 15s 超时，重抽一批反而
+     * 让原本有图的目录全变空占位，体验更差。新策略（cue 多点候选、换图走 Cues）
+     * 作用于新生成的图；已缓存白图由用户「重置缩略图」按需替换，不全局失效。
      */
-    private const val CACHE_VERSION = "v6"
+    private const val CACHE_VERSION = "v9"
 
-    /** 缩略图「跑完但没图」时的自动重试次数上限 */
-    private const val MAX_QUIET_RETRIES = 3
+    /** 「播放过的网络视频」登记文件；不是缩略图，清除缓存时必须保留 */
+    private const val PLAYED_FILE = "played.txt"
+
+    /**
+     * 缩略图「跑完但没图」时的自动重试次数上限。
+     * 从 3 提到 6：视频多（一集几十集的剧集目录）时，后排卡片会因排队超时
+     * 连续几轮没轮到，3 次太快耗尽，表现就是「沉默的荣耀那种大目录总有十几张
+     * 一直是图标」。6 次配合退避（1.5s×n）足够覆盖一轮排队，又不会无限重试。
+     */
+    private const val MAX_QUIET_RETRIES = 6
 
     /** 「取不出画面」落盘标记的有效期：过期后自动重试，避免偶发网络故障让视频永久没图 */
     private const val NO_THUMB_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+    /**
+     * 判死标记的代次。抽帧策略发生实质变化时加一代，让旧的 `.nothumb3` 全部作废。
+     * d1：2026-12 换成「Cues 定位 + Media3 解复用」链路
+     * d2：2026-12 本地改为「系统图 → 自行抽帧」两条都试，且数据源 content:// 与路径互为兜底
+     */
+    private const val DEAD_MARK_EPOCH = "d2"
+
+    /**
+     * `server == null` 时的叫醒次数上限。
+     *
+     * 冷启动配置还没读完时确实需要叫醒一次；但服务器列表加载完仍解析不到
+     * （历史里的旧地址、共享名改过、服务器被删）叫多少次都不会成功，
+     * 无上限的定时叫醒会退化成每 600ms 一次的空转，白耗电还刷满日志。
+     */
+    private const val MAX_WAKE_RETRIES = 3
 
     /** 缓存命中的最小「刷新修改时间」间隔，只服务于磁盘 LRU 的淘汰顺序 */
     private const val TOUCH_MIN_GAP_MS = 12L * 60 * 60 * 1000
@@ -83,10 +122,28 @@ object Thumbnails {
     private const val JPEG_QUALITY_LOCAL = 88
     private const val JPEG_QUALITY_REMOTE = 82
 
-    /** Matroska 顶层元素 ID：Segment / Cluster */
+    /** Matroska 顶层元素 ID：Segment / Cluster / Cues（Cues 用于跳到正片关键帧） */
     private const val EBML_SEGMENT = 0x18538067L
+    private const val EBML_HEADER = 0x1A45DFA3L
     private const val EBML_CLUSTER = 0x1F43B675L
     private const val EBML_ATTACHMENTS = 0x1941A469L
+    private const val EBML_CUES = 0x1C53BB6BL
+    private const val EBML_CUE_POINT = 0xBBL
+    private const val EBML_CUE_TIME = 0xB3L
+    private const val EBML_CUE_TRACK_POSITIONS = 0xB7L
+    private const val EBML_CUE_CLUSTER_POSITION = 0xF1L
+    private const val EBML_TIMECODESCALE = 0x2AD7B1L
+    private const val EBML_INFO = 0x1549A966L
+    private const val EBML_TRACKS = 0x1654AE6BL
+    private const val EBML_DURATION = 0x4489L
+    // SeekHead（0x114D9B74）是 Segment 的第一个子元素，里面每个 Seek（0x4DBB）
+    // 用 SeekID（0x53AB，值是目标元素 ID 的原始字节）+ SeekPosition（0x53AC，
+    // 相对 Segment 数据起点的绝对偏移）直接给出 Cues 元素的位置。
+    // 读文件头几十 KB 就能拿到，不必再盲扫文件尾部 4MB 去找 Cues ID。
+    private const val EBML_SEEK_HEAD = 0x114D9B74L
+    private const val EBML_SEEK = 0x4DBBL
+    private const val EBML_SEEK_ID = 0x53ABL
+    private const val EBML_SEEK_POSITION = 0x53ACL
 
     /**
      * 位图内存缓存上限。
@@ -175,9 +232,55 @@ object Thumbnails {
     // 2.4G Wi-Fi 实测吞吐只有 ~1.8MB/s，两张并发不是「快一倍」，而是各自把对方的
     // 往返拖长：实测同时抽 4 张时会冒出 `Timed out waiting for 12000 ms`，
     // 那一批卡片就真的再也没有图了。串行虽然晚几秒，但每一张都能跑完。
-    // 网络抽帧并发：smbj 是单连接多路复用，两条并行读能把「一屏十几张排队」的时间
-    // 压掉近一半；只在浏览态生效，播放时由 remotePaused 整体挡住，不会和首帧抢带宽。
-    private val remoteSemaphore = Semaphore(2)
+    /**
+     * 网络抽帧并发。
+     *
+     * 原来只有 2：那时 `SmbClient.readRange` 用一把全局锁把「seek + 读 4MB」锁死，
+     * 开更多并发也只是排队。锁拆到每条句柄之后，多路读是真并行（实测一条 1GB
+     * 剧集读 4MB 片段约 750ms，2.5GB 的 4K 约 1.1s），4 路下一屏二十张能压到
+     * 十秒以内、而单条连接的带宽远没打满（播放时测到 17~19MB/s）。
+     * 仍然收着点：抽帧优先级低于播放，播放时由 [remotePaused] 整体挡住。
+     */
+    private val remoteSemaphore = Semaphore(4)
+
+    /**
+     * 时长探测的并发上限，与抽帧**分开**。
+     *
+     * 时长只要读 256KB 容器头，和抽帧的 4MB 片段不是一个量级；旧实现两者共用
+     * 全局读锁，于是整屏时长要等抽帧一轮轮跑完才陆续出现。拆开之后一屏二十个
+     * 256KB 能在几百毫秒内并发读完，同时最多 4 路，不会把 NAS 打满。
+     */
+    private val durationSemaphore = Semaphore(4)
+
+    /**
+     * 片段直解（Media3 解复用 + MediaCodec）的熔断开关。
+     *
+     * 这套解码一旦在某台设备上卡住，线程会永久挂在 native 调用里，`finally` 都执行不到，
+     * 每试一次就泄漏一个解码器实例 —— 试到几十次后系统 media.codec 服务整个失去响应
+     * （连 `dumpsys media.player` 都超时）。所以连续失败几次之后要停一段时间。
+     *
+     * **但绝不能一失败就永久停用**：旧实现第一次超时就把这条链路按死到进程结束，
+     * 之后每一张缩略图都退到「片头探针」那条路 —— 每张先读 4MB、再最多追加 3×2.5MB，
+     * 还取不出图时再深读 24MB。用户看到的就是「清除缩略图后一张都出不来，网速却
+     * 跑到十几兆」。现在改成「连续 3 次失败 → 冷却 2 分钟 → 自动再试」。
+     */
+    private val clipDecodeFailStreak = java.util.concurrent.atomic.AtomicInteger(0)
+
+    @Volatile
+    private var clipDecodeCooldownUntil = 0L
+
+    private fun clipDecodeAllowed(): Boolean = System.currentTimeMillis() >= clipDecodeCooldownUntil
+
+    private fun noteClipDecodeFailure() {
+        if (clipDecodeFailStreak.incrementAndGet() < 3) return
+        clipDecodeFailStreak.set(0)
+        clipDecodeCooldownUntil = System.currentTimeMillis() + 120_000L
+        Log.w("MPPthumb", "片段直解连续失败，冷却 2 分钟")
+    }
+
+    private fun noteClipDecodeSuccess() {
+        clipDecodeFailStreak.set(0)
+    }
     private val knownDurations = ConcurrentHashMap<String, Long>()
 
     /**
@@ -327,6 +430,14 @@ object Thumbnails {
     private val retryCounts = ConcurrentHashMap<String, Int>()
 
     /**
+     * `server == null` 时的叫醒计数，上限 [MAX_WAKE_RETRIES]。
+     *
+     * 只用于「配置还没加载完」这个短窗口；解析不到就是解析不到，不能靠定时
+     * 自增版本号把它变出来 —— 那会变成每秒一次的空转。
+     */
+    private val wakeCounts = ConcurrentHashMap<String, Int>()
+
+    /**
      * 已播放过的网络视频（保留 played.txt 只用于返回列表后触发一次刷新）。
      *
      * 现在的策略与主流播放器一致：网络视频和本地视频一样**按需生成**缩略图，
@@ -366,8 +477,7 @@ object Thumbnails {
     }
 
     /** 取已知分辨率：条目自带 > 内存 > 磁盘；都没有返回 null（信息页显示「未知」） */
-    fun cachedSize(context: Context, item: VideoItem): Pair<Int, Int>? {
-        if (item.width > 0 && item.height > 0) return item.width to item.height
+    fun cachedSize(context: Context, item: VideoItem): Pair<Int, Int>? {        if (item.width > 0 && item.height > 0) return item.width to item.height
         knownSizes[item.id]?.let { return it[0] to it[1] }
         val f = File(cacheDir(context), "${keyOf(item)}.wh")
         if (!f.exists()) return null
@@ -375,6 +485,47 @@ object Thumbnails {
         if (nums.size != 2 || nums[0] <= 0 || nums[1] <= 0) return null
         knownSizes[item.id] = intArrayOf(nums[0], nums[1])
         return nums[0] to nums[1]
+    }
+
+    /**
+     * 进入播放页之前，把本地视频的宽高补齐。
+     *
+     * 为什么要这一步：方向必须在**进页面之前**就定好，否则转场已经按上一条的比例跑完，
+     * 进页面才发现是竖屏、再翻一次 —— 用户看到的就是「打开视频转了两次」。
+     * MediaStore 一般带宽高，但外置存储/部分 ROM 上会是 0，这时直接读文件头补一次
+     * （本地 mp4/mkv 通常几毫秒），结果顺手落盘，下次连这一步都省了。
+     *
+     * 只处理本地：网络视频要读远端头，为一次方向判定去连服务器不值得，
+     * 那一路由「等首帧报尺寸」兜底。
+     */
+    fun probeLocalSize(context: Context, item: VideoItem): Pair<Int, Int>? {
+        cachedSize(context, item)?.let { return it }
+        if (item.source != MediaSource.LOCAL) return null
+        val path = item.localPath ?: return null
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val w = retriever
+                .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val h = retriever
+                .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever
+                .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            if (w <= 0 || h <= 0) {
+                null
+            } else {
+                val size = if (rotation == 90 || rotation == 270) h to w else w to h
+                rememberSize(context, item, size.first, size.second)
+                size
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     /**
@@ -396,6 +547,7 @@ object Thumbnails {
             if (retryCounts.remove(key) != null) had = true
             if (deepFallbackUsed.remove(item.id)) had = true
             if (durationFailed.remove(item.id)) had = true
+            if (cuesAbsCache.remove(item.uri) != null) had = true
             if (runCatching { noThumbMark(context, item).delete() }.getOrDefault(false)) had = true
             if (had) cleared = true
         }
@@ -420,7 +572,7 @@ object Thumbnails {
         return knownDuration(item.id)
     }
 
-    private fun playedFile(context: Context): File = File(cacheDir(context), "played.txt")
+    private fun playedFile(context: Context): File = File(cacheDir(context), PLAYED_FILE)
 
     private fun ensurePlayedLoaded(context: Context) {
         if (playedLoaded) return
@@ -455,32 +607,63 @@ object Thumbnails {
     }
 
     /**
-     * 把播放时截下来的画面存成缩略图。
+     * 把播放时截下来的画面存成缩略图 —— **只作为最后兜底**。
      *
      * 网络视频靠「下载片头再解码」出图，代价取决于 NAS 带宽：实测这台服务器只有
      * 约 1MB/s，而字幕组/WEB-DL 的 MKV 把字体附件堆在文件头，片头 6MB 里连一个
      * 视频块都没有 —— 一张缩略图要挖十几 MB、十几秒，几十张卡片根本抽不完。
+     * 播放时这一帧本来就已经解码上屏了，直接拷过来是零流量、零等待。
      *
-     * 播放时这一帧本来就已经解码上屏了，直接拷过来是零流量、零等待，
-     * 而且是用户真正看到的那一帧，比片头黑场/台标更合适。
+     * 但这条路径**只在列表抽帧已经确认取不到画面时才接管**：
+     *  - 已有封面：丢弃（封面是列表里的身份标识，不该随观看进度漂移，
+     *    真正要换图走「重置缩略图」）；
+     *  - 封面还在生成 / 还没轮到：丢弃。截帧发生在「首帧上屏 2.5 秒后」，取的
+     *    是当前播放位置 —— 续播一集 40 分钟的剧会截到第 40 分钟那一帧，而其它
+     *    未播放的集是片头附近的正片镜头，同一部剧里就「播过的那几集封面不一样」。
+     *    这种「还没生成就播放」是常态，交给抽帧在播放结束后补，画面来源才统一。
+     *
+     * @return [CaptureResult]：去向 + 亮度（亮度过低时调用方要重截一次）
      */
-    fun saveCaptured(context: Context, item: VideoItem, bitmap: Bitmap): Int {
+    fun saveCaptured(context: Context, item: VideoItem, bitmap: Bitmap): CaptureResult {
         val key = keyOf(item)
         val maxWidth = if (item.source == MediaSource.SMB) MAX_WIDTH_REMOTE else MAX_WIDTH_LOCAL
+        // 已有封面：直接丢弃这一帧。
+        if (memory.get(key) != null || cachedFile(context, key).let { it.exists() && it.length() > 0L }) {
+            runCatching { if (bitmap !== memory.get(key)) bitmap.recycle() }
+            Log.d(TAG, "已有封面，播放截帧不改写 ${item.title}")
+            return CaptureResult(CaptureOutcome.EXISTS)
+        }
+        // 还没生成：不拿播放位置这一帧抢在抽帧前面落盘
+        if (!confirmedMissing(context, item)) {
+            runCatching { bitmap.recycle() }
+            // 打 info 且不带片名：这一行是「这一集的封面为什么和其它集不一样」的判据，
+            // 出问题时用户导出的日志里要能看到，但不能带出文件路径
+            Log.i(TAG, "播放截帧：跳过（封面待生成）")
+            return CaptureResult(CaptureOutcome.PENDING)
+        }
         var luma = 0
         runCatching {
-            val scaled = if (bitmap.width > maxWidth) {
-                val ratio = maxWidth.toFloat() / bitmap.width
+            // 先裁掉画面四周的黑边再缩放。
+            //
+            // 截帧截的是画面层本身，而画面层的尺寸由比例框决定：遇到竖屏片源、
+            // 或者比例框量错（画面只占中间一小块）时，位图里大半是黑边 ——
+            // 直接 16:9 中心裁切，裁出来的是一张「中间一小块图 + 四周全黑」的东西，
+            // 放进卡片里就是用户说的「缩略图只占了空位中一小半」。
+            val trimmed = trimLetterbox(bitmap)
+            val scaled = if (trimmed.width > maxWidth) {
+                val ratio = maxWidth.toFloat() / trimmed.width
                 Bitmap.createScaledBitmap(
-                    bitmap,
+                    trimmed,
                     maxWidth,
-                    (bitmap.height * ratio).toInt().coerceAtLeast(1),
+                    (trimmed.height * ratio).toInt().coerceAtLeast(1),
                     true,
                 )
             } else {
-                bitmap
+                trimmed
             }
             val cropped = centerCrop16x9(scaled)
+            // 缩放中间产物在裁切链里没人持有，显式回收（原图所有权已经转给 trimmed）
+            if (trimmed !== scaled && trimmed !== cropped) runCatching { trimmed.recycle() }
             luma = averageLuma(cropped)
             memory.put(key, cropped)
             primeArtwork(context, item, cropped)
@@ -494,11 +677,57 @@ object Thumbnails {
             unsupported.remove(item.id)
             runCatching { noThumbMark(context, item).delete() }
             _thumbVersion.value = _thumbVersion.value + 1
-            Log.d(TAG, "播放截帧存为缩略图 亮度=$luma ${item.title}")
+            Log.i(TAG, "播放截帧：已存为封面 亮度=$luma")
         }.onFailure { Log.d(TAG, "播放截帧保存失败 ${it.javaClass.simpleName}") }
         if (bitmap !== memory.get(key)) runCatching { bitmap.recycle() }
-        return luma
+        return CaptureResult(CaptureOutcome.SAVED, luma)
     }
+
+    /**
+     * 是否已确认「列表抽帧取不到封面」。
+     *
+     * 只有连续失败两次、落了判死标记（[unsupported] / `.nothumb3`）才算确认。
+     * 抽帧在跑、排队没轮到、播放期间被暂停，都属于「还没生成」—— 此时截帧若
+     * 抢先落盘，取的是续播位置那一帧，与其它集不是同一类画面。
+     */
+    private fun confirmedMissing(context: Context, item: VideoItem): Boolean =
+        unsupported.contains(item.id) || thumbMarkedDead(context, item)
+
+    /**
+     * 离开播放页时补一次封面，走列表同一套抽帧策略。
+     *
+     * 网络视频播放期间抽帧会给播放器让路（[pauseRemoteThumbs]），用户「进目录就点
+     * 播放」时这一集的封面往往还在排队。以前靠播放截帧兜底，于是播过的集封面画面
+     * 与其它集不一致；现在截帧只在确认取不到时接管，正常情况下由这里在播放结束后
+     * 生成 —— 与其它集同一来源、同一个取帧时间点。
+     *
+     * 已有封面 / 正在生成 / 已判定取不到时直接返回，不重复读服务器。
+     */
+    fun ensureCoverAfterPlayback(context: Context, item: VideoItem, server: SmbServer?) {
+        if (item.source != MediaSource.SMB) return
+        val key = keyOf(item)
+        if (memory.get(key) != null) return
+        if (cachedFile(context, key).let { it.exists() && it.length() > 0L }) return
+        if (inflight.containsKey(key)) return
+        if (unsupported.contains(item.id) || thumbMarkedDead(context, item)) return
+        workScope.launch {
+            runCatching { load(context.applicationContext, item, server) }
+        }
+    }
+
+    /** 播放截帧的去向，见 [saveCaptured] */
+    enum class CaptureOutcome {
+        /** 已存为封面 */
+        SAVED,
+
+        /** 已有封面，这一帧丢弃 */
+        EXISTS,
+
+        /** 封面还没生成，这一帧丢弃，等抽帧来 */
+        PENDING,
+    }
+
+    class CaptureResult(val outcome: CaptureOutcome, val luma: Int = 0)
 
     /**
      * 只补时长，不管缩略图。
@@ -637,14 +866,18 @@ object Thumbnails {
      * 同时清掉「取不出画面」的判定与失败计数：用户明确要求重来，就不该被之前的
      * 结论挡住。
      *
-     * @return 是否成功拿到新图；取不出画面时返回 false，由调用方给出提示
+     * @return 后台生成任务。调用方**不要**在点击后等它：网络抽帧常要四五秒，
+     *   等的这段时间界面没有任何反馈，用户会以为没点上。正确用法是先提示「正在重新生成」，
+     *   再在任务完成时按 true / false 给出最终结果。
      */
     suspend fun resetThumbnail(
         context: Context,
         item: VideoItem,
         server: SmbServer? = null,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (item.source == MediaSource.STREAM) return@withContext false
+    ): Deferred<Boolean> = withContext(Dispatchers.IO) {
+        if (item.source == MediaSource.STREAM) {
+            return@withContext CompletableDeferred(false)
+        }
         val key = keyOf(item)
         variants[key] = ((variants[key] ?: 0) + 1) % VARIANT_COUNT
 
@@ -660,7 +893,23 @@ object Thumbnails {
         // 先叫醒卡片重新取值，再生成：生成完成后 thumbVersion 还会再触发一轮
         _epoch.value += 1
 
-        load(context, item, server) != null
+        // 生成放到后台，点击立即返回。load() 内置 4s 卡片预算（为列表流畅），
+        // 大文件 SMB 抽帧常要十几秒 —— 只看它的返回值会误报「取不到画面」，
+        // 而后台任务其实还在跑；这里等真正的 inflight 任务结束再给结论。
+        val appContext = context.applicationContext
+        workScope.async {
+            load(appContext, item, server)
+            val task = inflight[key]
+            val frame = if (task != null) {
+                runCatching { withTimeoutOrNull(30_000L) { task.await() } }.getOrNull()
+                    ?: memory.get(key)
+            } else {
+                memory.get(key)
+            }
+            if (frame != null && task != null && task.isCompleted) inflight.remove(key, task)
+            if (frame != null) _thumbVersion.value = _thumbVersion.value + 1
+            frame != null
+        }
     }
 
     /** 当前这一轮用第几档取帧策略（0 = 自动），只用于界面提示 */
@@ -680,18 +929,32 @@ object Thumbnails {
         // 等抽帧才显示时长的话，网络视频往往要几十秒后才出现，看着就像「没有时长」
         hydrateDuration(context, item)
 
+        // 网络视频的时长只读 256KB 容器头，和封面互不依赖：先按下去，
+        // 不要排在「侧车封面探测 → 抽帧」后面，否则一屏时长要一张张等抽帧跑完才冒出来。
+        // 这里与后面那句 ensureDuration 重复调用无副作用（durationInflight 去重）。
+        if (remote) ensureDuration(context, item, server)
+
         ensureCacheVersion(context)
         val file = File(cacheDir(context), "$key.$CACHE_VERSION.jpg")
         if (file.exists()) {
-            decodeSemaphore.withPermit { decodeSampled(file, maxWidth) }?.let {
-                memory.put(key, it)
-                primeArtwork(appContext, item, it)
-                touchIfStale(file)
-                // 旧缓存可能只有图没有时长：立即返回画面，后台补时长，列表随后自动重排
-                if (!hydrateDuration(context, item) && item.durationMs <= 0L) {
-                    workScope.launch { backfillDuration(appContext, item, server) }
+            decodeSemaphore.withPermit { decodeSampled(file, maxWidth) }?.let { cached ->
+                // 升级前可能把「白屏首帧 / 黑场」当成封面存了下来，这种缓存必须丢掉重生成，
+                // 否则卡片永远是空白、用户以为没取到图。只对本地视频做：网络重新抽帧要读 NAS，代价太大。
+                if (!remote && isNearlyBlank(cached)) {
+                    Log.d(TAG, "缓存封面是空白帧，丢弃重生成 ${item.title}")
+                    memory.remove(key)
+                    runCatching { cached.recycle() }
+                    runCatching { file.delete() }
+                } else {
+                    memory.put(key, cached)
+                    primeArtwork(appContext, item, cached)
+                    touchIfStale(file)
+                    // 旧缓存可能只有图没有时长：立即返回画面，后台补时长，列表随后自动重排
+                    if (!hydrateDuration(context, item) && item.durationMs <= 0L) {
+                        workScope.launch { backfillDuration(appContext, item, server) }
+                    }
+                    return cached
                 }
-                return it
             }
         }
 
@@ -713,14 +976,61 @@ object Thumbnails {
         // 这里不占 localSemaphore：实测系统缩略图单次只要几毫秒，它不是「进文件夹卡一下」的原因，
         // 限流反而会让一屏卡片排队更久、出图更慢。
         if (!remote) {
-            mediaStoreThumbnail(context, item, maxWidth)?.let {
-                memory.put(key, it)
-                primeArtwork(context, item, it)
+            // 先按条目里的 content:// 取；历史记录 / 播放列表里的旧条目可能还带着
+            // 早已失效的 MediaStore 行号，这时按本地路径回查一次媒体库 —— 文件没动，
+            // 行号变了而已，这条兜底能让旧记录也恢复封面。
+            val sysThumb = mediaStoreThumbnail(context, item, maxWidth)
+                ?: item.localPath
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { systemThumbnailByPath(context, it, maxWidth) }
+            // 系统图存在且不是「整张纯色」才算数。录屏的第一帧常常是白屏/黑场，
+            // 媒体库照它生成出来的就是一张白卡片，和「没有封面」看起来一样。
+            if (sysThumb != null && !isNearlyBlank(sysThumb)) {
+                memory.put(key, sysThumb)
+                primeArtwork(context, item, sysThumb)
                 // 落盘放到后台：640px JPEG 压缩单张要 8~15ms，压在返回路径上等于
                 // 每张卡都晚十几毫秒才出图；先给界面位图，写盘不参与首屏时序。
-                persistAsync(file, it, JPEG_QUALITY_LOCAL)
-                return it
+                persistAsync(file, sysThumb, JPEG_QUALITY_LOCAL)
+                return sysThumb
             }
+            val sysBlank = sysThumb != null
+            if (sysThumb != null) {
+                Log.i(TAG, "系统封面是空白帧，改为自行抽帧")
+                runCatching { sysThumb.recycle() }
+            }
+
+            // 系统图缺失（刚录完 / 刚拷进来的文件还没被媒体库出图，或者所在卷不在库里）
+            // 或整张纯色时，**自己抽一帧**。
+            //
+            // 旧实现到这里就直接给图标，理由是不想为了封面去读本地文件；代价是
+            // 「录屏、新文件永远没有缩略图」，而且同一台设备上其它视频都有图，
+            // 看起来就像功能坏了。抽帧一次几十毫秒到一两秒，结果落盘后不再重复，
+            // 比一直空着划算。并发由 localSemaphore 限住，不会把首屏拖垮。
+            var frameError: String? = null
+            var frameDiag = ""
+            val framed = runCatching {
+                localSemaphore.withPermit { localFrameFor(context, item, maxWidth) { frameDiag = it } }
+            }.onFailure { frameError = "${it.javaClass.simpleName}: ${it.message}" }.getOrNull()
+            if (framed != null) {
+                memory.put(key, framed)
+                primeArtwork(context, item, framed)
+                persistAsync(file, framed, JPEG_QUALITY_LOCAL)
+                return framed
+            }
+            Log.i(TAG, "本地封面与抽帧都失败，显示图标 ${item.title}")
+            // 走到这里说明「系统图 + 自行抽帧」两条都没成。设备各版本差异很大，
+            // 光看 logcat 没法排查，写一行到可导出的日志里（见 [[thumbDiag]]）。
+            thumbDiag(
+                context,
+                "无封面 sys=${if (sysBlank) "空白" else "缺失"} " +
+                    "src=${item.source} uri=${item.uri} path=${item.localPath ?: "-"} " +
+                    "dur=${item.durationMs}ms " +
+                    "err=${frameError ?: frameDiag.ifBlank { "抽帧无结果" }}",
+            )
+            // 媒体库可能还没给这个新文件出图（刚录完 / 刚从电脑拷进来）：
+            // 隔一会儿再试，等系统那张图生成好就能自动补上，不用用户退出重进。
+            scheduleQuietRetry(context, item)
+            return null
         }
 
         // 网络视频现在也走同一条「按需生成」通道：只有真正滚到可见的卡片才会请求，
@@ -738,6 +1048,24 @@ object Thumbnails {
         // 连续两次就落 .nothumb3 —— 之后一周这个视频只剩图标，而它本身完全没问题。
         if (remote && server == null) {
             Log.d(TAG, "服务器未就绪，暂缓网络抽帧 ${item.title}")
+            // 这里拿到 null 后卡片会一直等 thumbVersion 再重试，而冷启动首帧服务器配置
+            // 还没从 DataStore 加载完时，可能一张图都没跑完、版本号永远不动 ——
+            // 用户看到的就是「冷启动进网络目录，所有缩略图都不生成，退出再进才有」。
+            // 所以安排一次延迟叫醒，等配置加载完自然就能取到 server。
+            //
+            // **但必须限次**：服务器列表已加载完却仍解析不到（服务器被删、共享名改过、
+            // 历史里的旧地址），叫醒多少次都不会成功，无上限的定时叫醒会退化成
+            // 每 600ms 一次的空转 —— 实测日志里就是这样每秒刷一行「服务器未就绪」。
+            val tries = (wakeCounts[key] ?: 0) + 1
+            if (tries <= MAX_WAKE_RETRIES) {
+                wakeCounts[key] = tries
+                workScope.launch {
+                    kotlinx.coroutines.delay(600L * tries)
+                    _thumbVersion.value = _thumbVersion.value + 1
+                }
+            } else {
+                Log.d(TAG, "服务器始终未就绪，停止叫醒 ${item.title} uri=${item.uri}")
+            }
             return null
         }
 
@@ -745,6 +1073,12 @@ object Thumbnails {
         // 只对播过的条目做：否则每张卡片都要试 2~4 个文件名，一屏就是上百次 SMB 探测，
         // 既拖慢列表，也把连接占满（这是过去「缩略图基本没有」的主因之一）。
         if (remote && server != null) {
+            // 群晖给视频预生成的 @eaDir 缩略图只有几十 KB：先试这一条路，
+            // 命中就不用为每张卡去读几 MB 的视频数据。未播放过的条目也试 ——
+            // 之前只给播过的试，首屏一整页卡片全靠抽帧，观感上就是"半天不出图"。
+            loadRemoteSidecar(
+                context.applicationContext, item, server, key, file, maxWidth, quick = true,
+            )?.let { return it }
             ensurePlayedLoaded(context)
             if (played.contains(key)) {
                 loadRemoteSidecar(context.applicationContext, item, server, key, file, maxWidth)?.let { return it }
@@ -761,8 +1095,23 @@ object Thumbnails {
 
         Log.d(TAG, "开始抽帧 ${item.title} src=${item.source}")
 
+        // 时长与缩略图并行，不必等抽帧结束。
+        //
+        // 旧逻辑只在「抽不到图」的分支里补时长，于是**有图的条目永远没时长** ——
+        // 之前卡片上那些 41:33 全是历史缓存，清一次缩略图就永久消失。
+        // 现在时长走「读容器头部 Info>Duration」快路径（几十毫秒、256KB），
+        // 内部还有 durationInflight 去重与 durationFailed 短路，这里每次进列表调用都很便宜。
+        ensureDuration(context, item, server)
+
         val task = inflight.computeIfAbsent(key) {
-            workScope.async {
+            // 关键：任务结束时必须把自身从 inflight 移除。
+            // 原来只有 load() 在「await 返回且 task 已完成」时才 remove —— 但 4s/15s
+            // 预算先超时的情况下 load 早已返回，任务稍后跑完就永远留在 map 里。
+            // 下次同一张卡 load 时 computeIfAbsent 直接复用这个**已完成的旧 Deferred**
+            // （结果往往是 null/超时），于是再也不发起新的抽帧 —— 清空缩略图后
+            // 列表/历史/播放列表整片不出图，根因就在这里。
+            // invokeOnCompletion 无论正常完成、异常还是取消都会执行，且只移除自己这一份。
+            val deferred = workScope.async {
                 val outcome = extractOutcome(context.applicationContext, item, server)
                 val frame = outcome?.frame
                 if (frame != null) {
@@ -780,12 +1129,22 @@ object Thumbnails {
                 } else if (outcome != null) {
                     // 真的跑完却没画面：连续两次才判「取不出画面」
                     recordFailure(context.applicationContext, item)
+                    // 关键：失败后也要叫醒等待中的卡片。卡片的 4s 预算超时后会进入
+                    // while(bitmap==null) 等 thumbVersion，而 thumbVersion 原来只在
+                    // 「抽帧成功」时自增 —— 一批视频全超时（大文件 10bit x265 在弱 Wi-Fi
+                    // 下 smbj 15s 超时）时没有任何事件唤醒它们，整屏就永久停在占位图标，
+                    // 这正是「沉默的荣耀 / Long.Vacation 出图不全」的真正原因。
+                    // 走 scheduleQuietRetry（带次数上限 + 退避），不会无限重试。
+                    scheduleQuietRetry(context.applicationContext, item)
                 } else {
                     // 超时：这一轮不算数，下次滚到再试
                     Log.d(TAG, "抽帧超时，暂不记录失败 ${item.title}")
                 }
                 frame
             }
+            // 只移除「自己这一份」：清空缓存后可能已经换成新任务，不能误删别人的。
+            deferred.invokeOnCompletion { inflight.remove(key, deferred) }
+            deferred
         }
         // 再加一层等待上限：个别容器（或 ROM 的 native 播放器实现）会让抽帧长时间不返回，
         // 连 withTimeout 都打断不了。这里到点就先按「没有缩略图」处理，绝不让列表被它拖住。
@@ -832,7 +1191,7 @@ object Thumbnails {
         // 表现就是「越往后越没有缩略图」，而且一次能空掉六七张。
         val permit = if (remote) remoteSemaphore else localSemaphore
         return permit.withPermit {
-            withTimeoutOrNull(if (remote) 15_000L else 10_000L) {
+            withTimeoutOrNull(if (remote) 30_000L else 10_000L) {
                 try {
                     Outcome(extract(context, item, server))
                 } catch (io: java.io.IOException) {
@@ -874,9 +1233,154 @@ object Thumbnails {
                             //    MediaDataSource 让系统解码器自己去尾部定位，容器无关。
                             val container = Formats.extensionOf(item.fileName).lowercase()
                             val ebml = container == "mkv" || container == "webm" || container == "mka"
+
+                            // Cues 索引优先：从索引里取「片长 20 秒处」那个关键帧的字节偏移，
+                            // 只读「头部 + 该 Cluster」这几 MB 就能拿到正片画面，跨过片头
+                            // 演职员表/白闪黑场（对照 MX 的剧情画面取法）。自动档与手动换图档
+                            // 都走 Cues —— 手动档只是把目标点往后推 30s×档位。
+                            val cue = if (ebml) {
+                                runCatching {
+                                    findCueNear(srv, item.uri, item.sizeBytes, cuesTargetMs(item, variant))
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            // 诊断（release 也保留 W 级）：这一轮到底走到哪条路、读了多数
+                            Log.w(
+                                "MPPthumb",
+                                "cue=${cue?.timeMs}ms ebml=$ebml variant=$variant " +
+                                    "size=${item.sizeBytes / 1024}KB",
+                            )
+                            if (cue != null) {
+                                // 快路径：Cues 已经把「20 秒」换算成了字节偏移，于是把
+                                // 「MKV 头部（几 KB）+ 该关键帧所在 Cluster（4MB）」拼成
+                                // 一个本地小片段，再交给系统解码器解本地文件。
+                                //
+                                // 为什么不再直接把完整数据源喂给解码器：那条路（下面
+                                // retrieveViaSource）对 4K H.265 实测 7 秒只走到 1.3MB，
+                                // 随后外层 15 秒预算耗尽、整批全部超时 —— 一屏 28 集一张
+                                // 图都出不来。而同一时刻的「读 4MB 片段」只要 700ms，
+                                // 瓶颈根本不在网速，在解码器对着网络数据源反复 seek。
+                                val clip = buildProbeFile(
+                                    context, item, srv, atCluster = cue.clusterAbs,
+                                )
+                                Log.w(
+                                    "MPPthumb",
+                                    "clip=${clip?.bytes?.div(1024)}KB " +
+                                        "elapsed=${System.currentTimeMillis() - tDs}ms",
+                                )
+                                if (clip != null) {
+                                    MkvClipDecoder.diag = { line ->
+                                        Log.w("MPPclip", line)
+                                        runCatching {
+                                            synchronized(this@Thumbnails) {
+                                                File(cacheDir(context), "probe.log").appendText("$line\n")
+                                            }
+                                        }
+                                    }
+                                    try {
+                                        // 顺序很关键：**先**用系统取帧器解这个本地小片段，
+                                        // 解不出来才交给 MediaCodec 直解。
+                                        //
+                                        // 之前是反过来的（先直解）。真机日志：4K 10bit HEVC
+                                        // 片段 configure/start 都只要几十毫秒，但 3 秒内一张
+                                        // 输出帧都没有；而同一片段交给 MediaMetadataRetriever
+                                        // 只要 200~300ms 就出图。先直解等于每张缩略图白扔 4 秒，
+                                        // 一屏二十张就是一分多钟 —— 用户看到的「缩略图加载很慢」。
+                                        //
+                                        // 保留直解做兜底：个别文件的时长改写不被取帧器接受时，
+                                        // Media3 解复用 + MediaCodec 还能把它解出来。
+                                        val local = retrieveFromLocalFile(
+                                            context,
+                                            clip.file,
+                                            item,
+                                            maxWidth,
+                                            // 片段已把 Cluster 时间轴归零：按 0 秒取帧；
+                                            // 没归零成功就退回按片头区间逐个时间点试
+                                            nearStart = clip.baseTimeUs < 0L,
+                                            timeoutMs = 6_000L,
+                                            cueTimeUs = clip.baseTimeUs,
+                                            trustDuration = false,
+                                        )
+                                        val localOk = local?.takeIf { !isUnusableFrame(it) }
+                                        if (localOk != null) {
+                                            Log.w(
+                                                "MPPthumb",
+                                                "片段取帧成功 ${System.currentTimeMillis() - tDs}ms " +
+                                                    "(${cue.timeMs}ms 读≈${clip.bytes / 1024}KB)",
+                                            )
+                                            return@run localOk
+                                        }
+                                        if (local != null) runCatching { local.recycle() }
+                                        Log.w(
+                                            "MPPthumb",
+                                            "片段取帧无画面 ${System.currentTimeMillis() - tDs}ms",
+                                        )
+
+                                        // 兜底：Media3 解复用 + MediaCodec 直解片段。
+                                        // 系统 MediaExtractor 对这种「声明 41 分钟、实际几 MB」的
+                                        // 容器会先建巨型帧索引（实测申请 2.45GB 后卡死），
+                                        // 而 Media3 的 MkvExtractor 是纯 Java 逐元素读，不建表。
+                                        if (!clipDecodeAllowed()) return@run null
+                                        val direct = withTimeoutOrNull(8_000L) {
+                                            withContext(Dispatchers.IO) {
+                                                MkvClipDecoder.decodeClip(clip.file, maxWidth)
+                                            }
+                                        }
+                                        if (direct == null) {
+                                            noteClipDecodeFailure()
+                                            Log.w("MPPthumb", "直解超时 ${System.currentTimeMillis() - tDs}ms")
+                                        } else {
+                                            noteClipDecodeSuccess()
+                                        }
+                                        val directOk = direct?.takeIf { !isUnusableFrame(it) }
+                                        if (directOk != null) {
+                                            Log.w(
+                                                "MPPthumb",
+                                                "直解成功 ${System.currentTimeMillis() - tDs}ms " +
+                                                    "(${cue.timeMs}ms 读≈${clip.bytes / 1024}KB)",
+                                            )
+                                            return@run directOk
+                                        }
+                                        if (direct != null) runCatching { direct.recycle() }
+                                        Log.w(
+                                            "MPPthumb",
+                                            "直解无画面 ${System.currentTimeMillis() - tDs}ms",
+                                        )
+                                    } finally {
+                                        runCatching { clip.file.delete() }
+                                    }
+                                }
+                                // 兜底：完整数据源，让解码器自己按索引定位（慢，但容器无关）
+                                val viaCue = retrieveViaSource(
+                                    context, item, srv, maxWidth, cueTimeUs = cue.timeUs,
+                                )
+                                if (viaCue != null) {
+                                    Log.w(
+                                        "MPPthumb",
+                                        "解码器定位成功 ${System.currentTimeMillis() - tDs}ms",
+                                    )
+                                    return@run viaCue
+                                }
+                                Log.w(
+                                    "MPPthumb",
+                                    "解码器定位失败 ${System.currentTimeMillis() - tDs}ms",
+                                )
+                                Log.d(TAG, "Cues 命中但取帧失败，回退探针 ${item.title}")
+                            }
+
                             // 手动换图（variant > 0）时不走片头探针：探针只能取前十几秒，
                             // 而用户要的正是「换一帧」，必须让解码器按索引跳到片长其它位置。
-                            if (ebml && variant == 0) {
+                            //
+                            // cue != null 时也不走：Cues 已经给出正片关键帧，上面两条路
+                            // 都比「读片头猜时间点」准；再串一条 3.5s×4 的探针只会在
+                            // 外层 15s 预算里把前面刚花掉的时间挤干净。
+                            //
+                            // 注意这里**不能**再带「片段直解被熔断」这个条件：熔断期间
+                            // 每个文件都会走一遍 4MB + 3×2.5MB 的片头探针（还经常一无所获），
+                            // 整屏十几张就是十几兆流量 —— 这正是「清除缩略图后网速跑满、
+                            // 图却一张不出」的由来。熔断时下面还有按 Cues 定位的解码器路径。
+                            if (ebml && variant == 0 && cue == null) {
                                 val probe = buildProbeFile(context, item, srv)
                                 if (probe != null) {
                                     try {
@@ -887,6 +1391,7 @@ object Thumbnails {
                                             maxWidth,
                                             nearStart = true,
                                             timeoutMs = 3_500L,
+                                            trustDuration = false,
                                         )
                                         // 两种「没结果」都要继续往后补数据：
                                         //  1) 取不到帧（首个 Cluster 前几 MB 没有关键帧）；
@@ -907,6 +1412,7 @@ object Thumbnails {
                                                 timeoutMs = 3_500L,
                                                 // 每补一次数据，取帧时间点整体往后推一档
                                                 extraDepth = extra,
+                                                trustDuration = false,
                                             )
                                         }
                                         val usable = frame?.takeIf { !isUnusableFrame(it) }
@@ -956,10 +1462,9 @@ object Thumbnails {
                                 )
                                 return@run viaSource
                             }
-                            Log.d(
-                                TAG,
-                                "SMB 抽帧失败 ${System.currentTimeMillis() - tDs}ms " +
-                                    "($container) ${item.title}",
+                            Log.w(
+                                "MPPthumb",
+                                "失败 ${System.currentTimeMillis() - tDs}ms ($container) ${item.title}",
                             )
                         }
 
@@ -1037,9 +1542,71 @@ object Thumbnails {
      * 旧版本缓存里只有缩略图、没有时长文件。
      * 命中缩略图时不阻塞界面，后台补一次时长（只解元数据，不抽帧）。
      */
+    /**
+     * 记下时长：内存 + 落盘 + 通知列表刷新。
+     *
+     * 落盘是为了杀进程/重装后列表不必等探测完成就能显示时长、按时长排序。
+     */
+    private fun rememberDuration(context: Context, item: VideoItem, ms: Long) {
+        if (ms <= 0L) return
+        if (knownDurations.put(item.id, ms) == ms) return
+        _durationVersion.value += 1
+        runCatching {
+            val dur = File(cacheDir(context), "${keyOf(item)}.dur")
+            dur.parentFile?.mkdirs()
+            dur.writeText(ms.toString())
+        }
+    }
+
     private suspend fun backfillDuration(context: Context, item: VideoItem, server: SmbServer?) {
         if (knownDurations.containsKey(item.id)) return
         runCatching {
+            // 快路径：容器自带时长。MKV 的 Info>Duration 在文件头几十 KB 内，
+            // MP4/MOV 的 moov 也可能在头部（faststart）；一次 256KB 顺序读就能拿到
+            // （实测几十毫秒），比走「完整数据源 + MediaMetadataRetriever」快两个数量级
+            // —— 后者是取帧同一个瓶颈，实测几十秒都返回不了。
+            //
+            // 之前这条快路径只解析 MKV，MP4 一律掉进 60 秒慢探测：用户看到的就是
+            // 「网络视频的时长要等很久才出来」。MP4 的 moov 在文件尾部时再补读一次
+            // 尾部 2MB（moov 通常就在最后，几百 KB）。
+            val fast = runCatching {
+                withTimeoutOrNull(8_000L) {
+                    if (item.source == MediaSource.SMB && server != null) {
+                        val container = Formats.extensionOf(item.fileName).lowercase()
+                        val ebml = container == "mkv" || container == "webm" || container == "mka"
+                        val mp4 = container == "mp4" || container == "m4v" || container == "mov"
+                        durationSemaphore.withPermit {
+                            val head = withContext(Dispatchers.IO) {
+                                SmbClient.readRange(server, item.uri, 0L, 256 * 1024)
+                            }
+                            var ms = when {
+                                head == null -> 0L
+                                ebml -> readMkvDurationMs(head)
+                                mp4 -> readMp4DurationMs(head)
+                                else -> 0L
+                            }
+                            // moov 在尾部（非 faststart 的 MP4）：补读最后 2MB 再找一次
+                            if (ms <= 0L && mp4 && item.sizeBytes > 0L) {
+                                val tailLen = minOf(item.sizeBytes, 2L * 1024 * 1024)
+                                val tail = withContext(Dispatchers.IO) {
+                                    SmbClient.readRange(
+                                        server, item.uri, item.sizeBytes - tailLen, tailLen.toInt(),
+                                    )
+                                }
+                                if (tail != null) ms = readMp4DurationMs(tail)
+                            }
+                            ms
+                        }
+                    } else {
+                        0L
+                    }
+                } ?: 0L
+            }.getOrDefault(0L)
+            if (fast > 0L) {
+                rememberDuration(context, item, fast)
+                return@runCatching
+            }
+
             // SMB 打开数据源就可能要 20~30s（要定位 moov/cues），给足预算
             withTimeoutOrNull(60_000L) {
                 val retriever = MediaMetadataRetriever()
@@ -1059,12 +1626,7 @@ object Thumbnails {
                         retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
                     }.getOrNull() ?: 0L
                     if (ms > 0L) {
-                        if (knownDurations.put(item.id, ms) == null) {
-                            val dur = File(cacheDir(context), "${keyOf(item)}.dur")
-                            dur.parentFile?.mkdirs()
-                            dur.writeText(ms.toString())
-                            _durationVersion.value += 1
-                        }
+                        rememberDuration(context, item, ms)
                     } else {
                         // 探测不出来就先记着，别再让目录页每开一次就跑一遍慢探测
                         durationFailed.add(item.id)
@@ -1087,6 +1649,10 @@ object Thumbnails {
         fewProbes: Boolean = false,
         extraDepth: Int = 0,
         variant: Int = 0,
+        /** Cues 定位到的正片关键帧时间（微秒），>=0 时优先用它取帧 */
+        cueTimeUs: Long = -1L,
+        /** 见 [retrieveFromLocalFile]：片段读出的时长不是全片时长，不能写缓存 */
+        trustDuration: Boolean = true,
     ): Bitmap? {
         val durationMs = runCatching {
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
@@ -1106,7 +1672,12 @@ object Thumbnails {
         if (px > 0 && py > 0) {
             if (rotation == 90 || rotation == 270) rememberSize(context, item, py, px) else rememberSize(context, item, px, py)
         }
-        if (durationMs > 0L && knownDurations.put(item.id, durationMs) != durationMs) {
+        // 片段（[ProbeFile]）不行：它的 Duration 被我们改写成了片段自身的长度（几秒），
+        // 照它写会把卡片上正确的 41:33 覆盖成 00:05。全片时长由 [backfillDuration]
+        // 走完整数据源补。
+        if (trustDuration && durationMs > 0L &&
+            knownDurations.put(item.id, durationMs) != durationMs
+        ) {
             _durationVersion.value += 1
             // 时长同时落盘：杀进程/重装后列表不必等抽帧完成就能显示时长、按时长排序
             runCatching {
@@ -1116,7 +1687,7 @@ object Thumbnails {
             }
         }
 
-        return bitmapFromRetriever(retriever, maxWidth, nearStart, fewProbes, extraDepth, variant)
+        return bitmapFromRetriever(retriever, maxWidth, nearStart, fewProbes, extraDepth, variant, cueTimeUs)
     }
 
     /**
@@ -1136,6 +1707,8 @@ object Thumbnails {
     private class ProbeFile(
         val file: File,
         var bytes: Long,
+        /** 片段起始时刻（微秒）：Cluster 的 Timecode 被归零时为 0，否则是 -1（未知，按片头区间猜） */
+        val baseTimeUs: Long,
         val extend: suspend (Long) -> Boolean,
     )
 
@@ -1157,6 +1730,14 @@ object Thumbnails {
         context: Context,
         item: VideoItem,
         server: SmbServer,
+        /**
+         * Cues 定位到的正片关键帧 Cluster 绝对偏移。
+         *
+         * <0 表示用文件开头的第一个 Cluster（片头探针，无索引时的兜底）；
+         * >=0 时数据段从那里开始 —— 这才是「画面是剧情而不是演职员表」的来源，
+         * 而且同样只读几 MB（Cues 已经把秒数换算成字节偏移了）。
+         */
+        atCluster: Long = -1L,
     ): ProbeFile? = withContext(Dispatchers.IO) {
         runCatching {
             val total = item.sizeBytes.takeIf { it > 0L }
@@ -1170,6 +1751,11 @@ object Thumbnails {
             var clusterStart = -1L
             var pos = 0L
             var guard = 0
+            // Segment 的 size 字段位置：拼接后的片段必须把这里改成真实长度，
+            // 否则容器仍然声明着原文件的体积（比如 1.5GB），解码器会一直找不到索引。
+            var segSizeAt = -1
+            var segSizeLen = 0
+            var segDataStart = -1L
             val limit = minOf(total, 96L * 1024 * 1024)
             while (pos in 0L until limit && guard++ < 96) {
                 val head = readEbmlHead(server, item.uri, pos) ?: break
@@ -1178,7 +1764,12 @@ object Thumbnails {
                         clusterStart = pos
                         break
                     }
-                    head.id == EBML_SEGMENT -> pos = head.dataStart
+                    head.id == EBML_SEGMENT -> {
+                        segSizeAt = (pos + head.idLen).toInt()
+                        segSizeLen = head.sizeLen
+                        segDataStart = head.dataStart
+                        pos = head.dataStart
+                    }
                     head.size < 0L -> break
                     else -> {
                         elements += EbmlElement(head.id, pos, head.dataStart, head.size)
@@ -1197,31 +1788,69 @@ object Thumbnails {
             val gap = if (skip != null) clusterStart - skip.start else 0L
             val cut = if (skip != null && gap > 512L * 1024) skip.start else clusterStart
             val headLen = cut.toInt()
+            // 数据段起点：Cues 给了正片关键帧就用它，否则退回文件里的第一个 Cluster。
+            // 头部始终只到「第一个 Cluster 之前」—— Cues 与目标之间那一大段（正文数据、
+            // 附件）全都不读，这正是这条路径只要几百毫秒的原因。
+            val bodyStart = if (atCluster in 1L until total) atCluster else clusterStart
             // 首个 Cluster 未必一开头就是关键帧，更重要的是**片头通常是黑场/台标**：
             // 只读 768KB（约 1 秒）时，唯一能取到的时间点就是 0 秒，抽出来必然是一张纯黑图
             // —— 这也是「缩略图一直有，但全黑」的根因。
             //
-            // 这里取 2MB（约 4~6 秒）作为折中：够越过片头黑场，又把单张流量压到一半。
-            // 实测一屏 24 集、每张 4MB 时总量接近 100MB，2.4G 下要排一分多钟，
-            // 观感就是「缩略图半天出不来」；取不到画面时仍由 extend 续读兜底。
-            var bodyLen = minOf(2L * 1024 * 1024, total - clusterStart)
+            // v7：取 4MB（约 8~12 秒）。2MB 只能覆盖片头 4~6 秒，取到的多半是
+            // 模糊的演职员表/空镜（用户对照 MX 后明确指出「缩略图越做越不如」）。
+            // 4MB 能越过片头进入第一个正片镜头，观感接近 MX。取不到时仍由 extend 续读。
+            var bodyLen = minOf(4L * 1024 * 1024, total - bodyStart)
             if (headLen <= 0 || bodyLen <= 0) return@runCatching null
 
             val t0 = System.currentTimeMillis()
-            val head = SmbClient.readRange(server, item.uri, 0L, headLen)
-            if (head == null) {
+            val headRaw = SmbClient.readRange(server, item.uri, 0L, headLen)
+            if (headRaw == null) {
                 Log.d(TAG, "探针失败：读头部 ${headLen / 1024}KB ${item.fileName}")
                 return@runCatching null
             }
-            val body = SmbClient.readRange(server, item.uri, clusterStart, bodyLen.toInt())
+            val body = SmbClient.readRange(server, item.uri, bodyStart, bodyLen.toInt())
             if (body == null) {
                 Log.d(TAG, "探针失败：读视频块 ${bodyLen / 1024}KB ${item.fileName}")
                 return@runCatching null
             }
+            // 头部只留「EBML Header + Segment 头 + Info + Tracks」。
+            //
+            // **SeekHead 必须扔掉**：它里面记着 Cues 与各顶层元素的绝对偏移，而片段把
+            // Cues 截在了外面。解复用器照着 SeekHead 去跳，跳到片段末尾之外，于是反复
+            // 重新解析 TrackEntry（实测同一份片段被解析成 16 条轨道），最后连 video 轨的
+            // format 都拿不到。丢掉之后它只能顺序读，而 Cluster 就在紧后面，正好。
+            val head = compactProbeHead(headRaw, elements, segSizeAt, segDataStart)
+            runCatching {
+                File(cacheDir(context), "probe.log").appendText(
+                    " head压缩 ${headRaw.size}->${head.size}B segSizeAt=$segSizeAt segLen=$segSizeLen\n",
+                )
+            }
+            // 从 Cues 跳过去的片段里，Cluster 的 Timecode 是原文件的绝对时刻（如 20.3 秒），
+            // 而这个片段文件只有几 MB、总长可能还不到 20 秒。把 Timecode 原地改写成 0，
+            // 片段就成了「从 0 秒开始」的正常短片 —— 解码器按 0 秒取帧就行，不用猜时间轴。
+            // 先量片段真实时长（趁 Cluster 的 Timecode 还没被归零）
+            val clipMs = clipDurationMs(body)
+            val zeroed = bodyStart != clusterStart && zeroClusterTimecode(body)
+            var patched = false
+            // 两种模式都要改写：片头片段同样是「声明 1.29GB、实际 4MB」，
+            // 不改的话系统解码器一样会在建索引那一步卡住。
+            if (segSizeAt in 0 until head.size && segSizeLen in 1..8 && segDataStart > 0L) {
+                // 片段拼完只有几 MB，但 Segment 头里仍写着原文件的 1.5GB。
+                // 不改的话 MediaExtractor 会按声明长度去找索引，setDataSource 就一直不返回
+                // （实测 4 秒超时，正是「快路径读到了却出不了图」的原因）。
+                val segOk = patchSegmentSize(head, segSizeAt, segSizeLen, head.size + body.size - segDataStart)
+                // Duration 同理：写着整集 41 分钟时，extractor 会按它预建索引并申请 2.45GB。
+                val scaleMs = (readTimecodeScaleNs(head) / 1_000_000.0).coerceAtLeast(1.0)
+                val durOk = patchInfoDuration(head, clipMs / scaleMs)
+                patched = segOk && durOk
+            }
             val readMs = System.currentTimeMillis() - t0
 
             val ext = Formats.extensionOf(item.fileName).ifBlank { "mkv" }
-            val file = File(cacheDir(context), "probe-${keyOf(item)}.$ext")
+            // 片段与片头两种探针用不同前缀：同一个视频可能先后各生成一份，
+            // 交错时不至于互相覆盖（inflight 去重只管同一时刻）。
+            val prefix = if (bodyStart != clusterStart) "clip-" else "probe-"
+            val file = File(cacheDir(context), "$prefix${keyOf(item)}.$ext")
             file.parentFile?.mkdirs()
             // 两段紧凑拼接：头部在前，第一个 Cluster 紧接着。
             // 不按原偏移留洞（留洞要用 Void 填缺口，实测取不到画面），见 ProbeFile 注释。
@@ -1232,13 +1861,36 @@ object Thumbnails {
                 raf.write(body)
             }
             var bytes = (head.size + body.size).toLong()
+            // 诊断落盘：拼出的片段一旦解不出图，光看 logcat 分不清「结构错」还是「解码卡」。
+            // 这里把元素表、头部字节、片段本身各留一份，可以直接 pull 出来离线核对。
+            runCatching {
+                val hex = { a: ByteArray, n: Int ->
+                    a.take(n).joinToString("") { "%02x".format(it) }
+                }
+                File(cacheDir(context), "probe.log").appendText(
+                    "file=${item.fileName}\n" +
+                        " total=$total clusterStart=$clusterStart bodyStart=$bodyStart " +
+                        "headLen=$headLen bodyLen=$bodyLen clipMs=$clipMs zeroed=$zeroed patched=$patched\n" +
+                        " elems=" + elements.joinToString(" ") { "${it.id.toString(16)}@${it.start}+${it.size}" } + "\n" +
+                        " head=" + hex(head, 96) + "\n" +
+                        " body=" + hex(body, 64) + "\n\n",
+                )
+            }
             Log.d(
                 TAG,
                 "探针 ${bytes / 1024}KB（头${head.size / 1024}KB" +
                     (if (gap > 512L * 1024) "+跳过${gap / 1024}KB附件" else "") +
-                    "+块${body.size / 1024}KB）读 ${readMs}ms ${item.fileName}",
+                    "+块${body.size / 1024}KB）读 ${readMs}ms " +
+                    (if (bodyStart != clusterStart) "从$bodyStart·时长${clipMs}ms" + (if (zeroed) "·归零" else "") + (if (patched) "·改写" else "·未改写") else "片头") +
+                    " ${item.fileName}",
             )
-            ProbeFile(file, bytes) { want ->
+            if (bodyStart != clusterStart) {
+                // 片段模式不续读：Cluster 时间基准已归零，往后追加的 Cluster 仍带着原文件的
+                // 绝对时间，时间轴会跳变，解码器反而更难取帧。4MB 够一个 4K GOP（1~2MB），
+                // 真不够就让上层退到完整数据源那条路。
+                return@runCatching ProbeFile(file, bytes, if (zeroed) 0L else -1L) { false }
+            }
+            ProbeFile(file, bytes, -1L) { want ->
                 // 取不到画面：顺着文件往后补一段视频块再试（追加到探针文件尾部）
                 val more = minOf(want, total - clusterStart - bodyLen)
                 if (more <= 0L) {
@@ -1273,7 +1925,389 @@ object Thumbnails {
         val id: Long,
         val size: Long,
         val dataStart: Long,
+        /** ID 字段占几个字节（用来回推 size 字段的位置） */
+        val idLen: Int = 0,
+        /** size 字段占几个字节（改写长度时用原长度，避免整体位移） */
+        val sizeLen: Int = 0,
     )
+
+    /**
+     * 把数据段开头那个 Cluster 的 `Timecode`（EBML 0xE7）改写成 0，返回是否改成功。
+     *
+     * 为什么需要：从 Cues 跳到 20 秒处截出来的片段，头部的 `Info.Duration` 还是整集时长，
+     * 而第一个 Cluster 的时间戳是 20320ms —— 片段本身只有几 MB、时长还不到 20 秒，
+     * 解码器面对「声称 41 分钟、第一个块却在 20 秒」的容器，取帧行为极不稳定。
+     * 把 Cluster 起始时间归零后，它就是一段「从 0 秒开始」的正常短片，按 0 秒取帧即可。
+     *
+     * 只改值、不改长度：Timecode 的 size 通常写 2 字节，值域缩小到 0 是安全的，
+     * 元素头与后续 Block 的相对时间偏移都不用动。
+     */
+    /**
+     * 把 Segment 的 size 字段改写成 [newLen]，字段字节数保持不变（避免整体位移）。
+     *
+     * 拼接出来的片段只有几 MB，而原文件的 Segment 声明着整个文件的体积。解码器按声明
+     * 长度去找索引/末尾 Cues，结果永远等不到数据。这里改写成片段的真实长度；万一超出
+     * 该字节数的表示范围，就写满「未知长度」（数据位全 1），让解码器读到文件末尾为止。
+     */
+    private fun patchSegmentSize(head: ByteArray, sizeAt: Int, sizeLen: Int, newLen: Long): Boolean {
+        if (sizeAt < 0 || sizeLen !in 1..8 || sizeAt + sizeLen > head.size) return false
+        val capacity = (1L shl (7 * sizeLen)) - 1L
+        val value = if (newLen in 0L..capacity) newLen else capacity
+        var v = (1L shl (7 * sizeLen)) or value
+        for (i in sizeLen - 1 downTo 0) {
+            head[sizeAt + i] = (v and 0xFF).toByte()
+            v = v ushr 8
+        }
+        return true
+    }
+
+    /**
+     * 把 Info 里的 `Duration` 改写成片段的真实时长（单位 = TimecodeScale）。
+     *
+     * 为什么必须改：拼出来的片段只有几 MB，而 Info 里写的还是整集的 41 分钟。
+     * 系统 MediaExtractor 对没有索引的 MKV 会按声明时长预建帧索引 —— 实测它直接
+     * 去申请 2.45GB 内存（logcat 里 `malloc(2451898184) failed` 刷屏），随后
+     * `getFrameAtTime` 一直不返回。这正是「片段读到了、宽高时长也读到了，却出不了图」
+     * 的真正原因，和网速、解码能力都无关。
+     *
+     * 只写值、不改长度：EBML float 允许 4 或 8 字节，按原长度回写同类型即可。
+     */
+    /**
+     * 从容器头部直接读出全片时长（毫秒）；不是 MKV 或读不到返回 0。
+     *
+     * MKV 把 Duration 写在 `Segment > Info` 里，位置就在文件开头几十 KB 内
+     * （实测某集：EBML 头 35B、SeekHead 64B、Void 4021B、Info 在 4151 处）。
+     * 一次 256KB 顺序读就能拿到，几十毫秒。
+     *
+     * 为什么必须做这件事：之前时长全靠 `MediaMetadataRetriever` 对着 SMB 完整
+     * 数据源读，与取帧是同一个瓶颈 —— 实测几十秒都拿不到，于是「清空缩略图」
+     * 之后所有卡片的时长一起消失（之前能看到 41:33 只是因为 .dur 早就缓存着）。
+     */
+    private fun readMkvDurationMs(head: ByteArray): Long {
+        var scaleNs = 1_000_000L
+        var duration = -1.0
+        var p = 0
+        var guard = 0
+        while (p in 0 until head.size && guard++ < 64) {
+            val id = readVint(head, p, true) ?: break
+            val sz = readVint(head, p + id.second, false) ?: break
+            if (sz.first < 0L) break
+            val dataStart = p + id.second + sz.second
+            // Segment 声明的是整个文件的体积（1GB 级），必须进它的数据区继续找 Info
+            if (id.first == EBML_SEGMENT) {
+                if (dataStart <= p) break
+                p = dataStart
+                continue
+            }
+            val len = sz.first.toInt()
+            if (len < 0 || dataStart + len > head.size) break
+            if (id.first == EBML_INFO) {
+                var q = dataStart
+                val end = dataStart + len
+                var g2 = 0
+                while (q < end && g2++ < 64) {
+                    val cid = readVint(head, q, true) ?: break
+                    val csz = readVint(head, q + cid.second, false) ?: break
+                    if (csz.first < 0L) break
+                    val vs = q + cid.second + csz.second
+                    val vl = csz.first.toInt()
+                    if (vl < 0 || vs + vl > head.size) break
+                    when (cid.first) {
+                        EBML_TIMECODESCALE -> if (vl in 1..8) {
+                            var v = 0L
+                            for (i in 0 until vl) v = (v shl 8) or (head[vs + i].toLong() and 0xFF)
+                            if (v > 0L) scaleNs = v
+                        }
+                        EBML_DURATION -> when (vl) {
+                            4 -> {
+                                var bits = 0
+                                for (i in 0 until 4) {
+                                    bits = (bits shl 8) or (head[vs + i].toInt() and 0xFF)
+                                }
+                                duration = java.lang.Float.intBitsToFloat(bits).toDouble()
+                            }
+                            8 -> {
+                                var bits = 0L
+                                for (i in 0 until 8) {
+                                    bits = (bits shl 8) or (head[vs + i].toLong() and 0xFF)
+                                }
+                                duration = java.lang.Double.longBitsToDouble(bits)
+                            }
+                        }
+                    }
+                    q = vs + vl
+                }
+                break
+            }
+            p = dataStart + len
+        }
+        if (duration <= 0.0) return 0L
+        // Duration 的单位是 TimecodeScale（默认 1ms，单位纳秒）
+        val ms = (duration * scaleNs / 1_000_000.0).toLong()
+        // 超过 12 小时的值必然是坏数据，宁可当作没读到
+        return if (ms in 1..(1000L * 60 * 60 * 12)) ms else 0L
+    }
+
+    /**
+     * 从 MP4 / MOV 的字节里读 `moov → mvhd` 的时长。
+     *
+     * 不遍历整棵 box 树，只在字节里定位 `moov` / `mvhd` 再按 mvhd 的版本算偏移：
+     * 不管 moov 在文件头（faststart）还是文件尾，只要它完整落在传入的这段字节里
+     * 就能算出来 —— 头部读 256KB、尾部读 2MB，覆盖绝大多数片源。
+     *
+     * mvhd 布局：
+     *   version(1) flags(3)
+     *   v0: creation(4) modification(4) timescale(4) duration(4)
+     *   v1: creation(8) modification(8) timescale(4) duration(8)
+     */
+    private fun readMp4DurationMs(bytes: ByteArray): Long {
+        val moov = indexOfAscii(bytes, "moov", 0)
+        if (moov < 0) return 0L
+        val mvhd = indexOfAscii(bytes, "mvhd", moov)
+        if (mvhd < 0) return 0L
+        // "mvhd" 这 4 个字节是 box type，其后紧跟 version + flags
+        val d = mvhd + 4
+        if (d + 4 > bytes.size) return 0L
+        val version = bytes[d].toInt() and 0xFF
+        val timescale: Long
+        val duration: Long
+        if (version == 1) {
+            if (d + 4 + 8 + 8 + 4 + 8 > bytes.size) return 0L
+            timescale = readU32(bytes, d + 20)
+            duration = readU64(bytes, d + 24)
+        } else {
+            if (d + 4 + 4 + 4 + 4 + 4 > bytes.size) return 0L
+            timescale = readU32(bytes, d + 12)
+            duration = readU32(bytes, d + 16)
+        }
+        if (timescale <= 0L || duration <= 0L) return 0L
+        val ms = duration * 1000L / timescale
+        return if (ms in 1..(1000L * 60 * 60 * 12)) ms else 0L
+    }
+
+    private fun indexOfAscii(bytes: ByteArray, text: String, from: Int): Int {
+        val target = text.toByteArray(Charsets.US_ASCII)
+        if (target.isEmpty()) return -1
+        val last = bytes.size - target.size
+        var i = from.coerceAtLeast(0)
+        while (i <= last) {
+            var j = 0
+            while (j < target.size && bytes[i + j] == target[j]) j++
+            if (j == target.size) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun readU32(b: ByteArray, at: Int): Long {
+        if (at < 0 || at + 4 > b.size) return 0L
+        return ((b[at].toLong() and 0xFF) shl 24) or
+            ((b[at + 1].toLong() and 0xFF) shl 16) or
+            ((b[at + 2].toLong() and 0xFF) shl 8) or
+            (b[at + 3].toLong() and 0xFF)
+    }
+
+    private fun readU64(b: ByteArray, at: Int): Long {
+        if (at < 0 || at + 8 > b.size) return 0L
+        return (readU32(b, at) shl 32) or readU32(b, at + 4)
+    }
+
+    private fun patchInfoDuration(head: ByteArray, durationUnits: Double): Boolean {
+        var p = 0
+        while (p < head.size) {
+            val idInfo = readVint(head, p, true) ?: return false
+            val sizeInfo = readVint(head, p + idInfo.second, false) ?: return false
+            if (sizeInfo.first < 0L) return false
+            val dataStart = p + idInfo.second + sizeInfo.second
+            val dataLen = sizeInfo.first.toInt()
+            // Segment 的 size 是整个文件的体积（1GB 级），不能拿它和「头部这几 KB」比。
+            // 这里必须进入它的数据区继续找 Info —— 旧实现直接判越界返回，于是 Duration
+            // 永远改不到，片段始终声明着 41 分钟（extractor 据此申请 2.45GB 内存后卡死）。
+            if (idInfo.first == EBML_SEGMENT) {
+                if (dataStart <= p) return false
+                p = dataStart
+                continue
+            }
+            if (dataLen < 0 || dataStart + dataLen > head.size) return false
+            if (idInfo.first == EBML_INFO) {
+                var q = dataStart
+                val end = dataStart + dataLen
+                while (q < end) {
+                    val cid = readVint(head, q, true) ?: return false
+                    val csz = readVint(head, q + cid.second, false) ?: return false
+                    if (csz.first < 0L) return false
+                    val vs = q + cid.second + csz.second
+                    val vl = csz.first.toInt()
+                    if (vl < 0 || vs + vl > head.size) return false
+                    if (cid.first == EBML_DURATION) {
+                        return when (vl) {
+                            4 -> {
+                                val bits = java.lang.Float.floatToIntBits(durationUnits.toFloat())
+                                for (i in 0 until 4) {
+                                    head[vs + i] = ((bits ushr (24 - i * 8)) and 0xFF).toByte()
+                                }
+                                true
+                            }
+                            8 -> {
+                                val bits = java.lang.Double.doubleToLongBits(durationUnits)
+                                for (i in 0 until 8) {
+                                    head[vs + i] = ((bits ushr (56 - i * 8)) and 0xFF).toByte()
+                                }
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                    q = vs + vl
+                }
+                return false
+            }
+            p = dataStart + dataLen
+        }
+        return false
+    }
+
+    /** 读 Segment 里的 `TimecodeScale`（纳秒），没有则按默认 1ms */
+    private fun readTimecodeScaleNs(head: ByteArray): Long {
+        var p = 0
+        var guard = 0
+        while (p < head.size && guard++ < 256) {
+            val idInfo = readVint(head, p, true) ?: break
+            val sizeInfo = readVint(head, p + idInfo.second, false) ?: break
+            if (sizeInfo.first < 0L) break
+            val dataStart = p + idInfo.second + sizeInfo.second
+            val dataLen = sizeInfo.first.toInt()
+            // 同 patchInfoDuration：Segment 的 size 是整个文件，进入其数据区继续找
+            if (idInfo.first == EBML_SEGMENT) {
+                if (dataStart <= p) break
+                p = dataStart
+                continue
+            }
+            if (dataLen < 0 || dataStart + dataLen > head.size) break
+            if (idInfo.first == EBML_TIMECODESCALE && dataLen in 1..8) {
+                var v = 0L
+                for (i in 0 until dataLen) v = (v shl 8) or (head[dataStart + i].toLong() and 0xFF)
+                return if (v > 0L) v else 1_000_000L
+            }
+            p = dataStart + dataLen
+        }
+        return 1_000_000L
+    }
+
+    /**
+     * 把片段头部压缩成「EBML Header + Segment 头 + Info + Tracks」。
+     *
+     * 丢掉 SeekHead 与 Void：SeekHead 记的是原文件里的绝对偏移（尤其是指向 Cues 的那条），
+     * 而片段把 Cues 截在了外面，解复用器照它去跳必然落到片段之外，随后反复从头重解析
+     * TrackEntry —— 实测同一份片段被解析成 16 条轨道，video 轨连 format 都拿不到。
+     *
+     * 压缩后 EBML Header 与 Segment 头的位置不变，因此 [segSizeAt] 仍然有效，
+     * 后面 patchSegmentSize 照旧按同一个下标改写长度即可。
+     */
+    private fun compactProbeHead(
+        raw: ByteArray,
+        elements: List<EbmlElement>,
+        segSizeAt: Int,
+        segDataStart: Long,
+    ): ByteArray {
+        val segStart = segSizeAt - 4
+        if (segStart < 0 || segDataStart <= segStart || segDataStart > raw.size) return raw
+        val out = java.io.ByteArrayOutputStream()
+        // EBML Header（Segment 之前）+ Segment 的 ID 与 size 字段
+        out.write(raw, 0, segStart)
+        out.write(raw, segStart, (segDataStart - segStart).toInt())
+        elements.forEach { e ->
+            if (e.id != EBML_INFO && e.id != EBML_TRACKS) return@forEach
+            val s = e.start.toInt()
+            val end = (e.dataStart + e.size).toInt()
+            if (s in 0 until raw.size && end in s..raw.size) out.write(raw, s, end - s)
+        }
+        val compact = out.toByteArray()
+        return if (compact.size in 1 until raw.size) compact else raw
+    }
+
+    /**
+     * 从片段数据里量出真实时长（毫秒）：取首尾 Cluster 的 Timecode 之差。
+     * 片段是「若干个连续 Cluster」，各 Cluster 的 Timecode 仍在，相减就是覆盖到的时长。
+     */
+    private fun clipDurationMs(body: ByteArray): Long {
+        var p = 0
+        var minT = Long.MAX_VALUE
+        var maxT = Long.MIN_VALUE
+        var guard = 0
+        while (p + 4 <= body.size && guard++ < 1024) {
+            if (body[p] != 0x1F.toByte() || body[p + 1] != 0x43.toByte() ||
+                body[p + 2] != 0xB6.toByte() || body[p + 3] != 0x75.toByte()
+            ) {
+                break
+            }
+            val sizeInfo = readVint(body, p + 4, false) ?: break
+            if (sizeInfo.first < 0L) break
+            val dataStart = p + 4 + sizeInfo.second
+            val tc = clusterTimecodeAt(body, dataStart)
+            if (tc >= 0L) {
+                if (tc < minT) minT = tc
+                if (tc > maxT) maxT = tc
+            }
+            val next = dataStart + sizeInfo.first.toInt()
+            if (next <= p || next > body.size) break
+            p = next
+        }
+        if (minT == Long.MAX_VALUE) return 20_000L
+        return (maxT - minT).coerceIn(500L, 600_000L)
+    }
+
+    /** 读 Cluster 数据区开头的 `Timecode`（EBML 0xE7）值，读不到返回 -1 */
+    private fun clusterTimecodeAt(body: ByteArray, dataStart: Int): Long {
+        var q = dataStart
+        val limit = minOf(body.size, dataStart + 1024)
+        while (q < limit) {
+            val cid = readVint(body, q, true) ?: return -1L
+            val csz = readVint(body, q + cid.second, false) ?: return -1L
+            if (csz.first < 0L) return -1L
+            val vs = q + cid.second + csz.second
+            val vl = csz.first.toInt()
+            if (vl < 0 || vs + vl > body.size) return -1L
+            if (cid.first == 0xE7L) {
+                var v = 0L
+                for (i in 0 until vl) v = (v shl 8) or (body[vs + i].toLong() and 0xFF)
+                return v
+            }
+            q = vs + vl
+        }
+        return -1L
+    }
+
+    private fun zeroClusterTimecode(body: ByteArray): Boolean {        if (body.size < 8) return false
+        // Cluster ID = 0x1F 0x43 0xB6 0x75
+        if (body[0] != 0x1F.toByte() || body[1] != 0x43.toByte() ||
+            body[2] != 0xB6.toByte() || body[3] != 0x75.toByte()
+        ) {
+            return false
+        }
+        val clusterSize = readVint(body, 4, false) ?: return false
+        if (clusterSize.first < 0L) return false
+        var p = 4 + clusterSize.second
+        // Timecode 是 Cluster 的第一个子元素，但老文件可能带 Void/CRC-32，往后多找一点
+        val limit = minOf(body.size, p + 1024)
+        while (p < limit) {
+            val idInfo = readVint(body, p, true) ?: return false
+            if (idInfo.second == 1 && body[p] == 0xE7.toByte()) {
+                val sizeInfo = readVint(body, p + 1, false) ?: return false
+                val valueStart = p + 1 + sizeInfo.second
+                val valueLen = sizeInfo.first.toInt()
+                if (valueLen in 1..8 && valueStart + valueLen <= body.size) {
+                    for (i in 0 until valueLen) body[valueStart + i] = 0
+                    return true
+                }
+                return false
+            }
+            val sizeInfo = readVint(body, p + idInfo.second, false) ?: return false
+            if (sizeInfo.first < 0L || sizeInfo.first > 4L * 1024 * 1024) return false
+            p += idInfo.second + sizeInfo.second + sizeInfo.first.toInt()
+        }
+        return false
+    }
 
     private suspend fun readEbmlHead(server: SmbServer, url: String, pos: Long): EbmlHead? {
         val buf = SmbClient.readRange(server, url, pos, 16) ?: return null
@@ -1302,7 +2336,312 @@ object Thumbnails {
             id = id.first,
             size = if (unknown) -1L else sizeField.first,
             dataStart = pos + id.second + sizeField.second,
+            idLen = id.second,
+            sizeLen = sizeField.second,
         )
+    }
+
+    // ------------------------------------------------------------------
+    // MKV Cues 索引：用小流量跳到正片关键帧
+    //
+    // 背景：片头探针只读前 4MB（extend 后最多 11MB），对 4K 高码率片子
+    // 只覆盖几秒，取到的永远是片头演职员表/空镜 —— 这就是用户说的
+    // 「别人是剧情画面，你的是糊的」。加大探针会成倍增加流量（一屏十几集
+    // 就是上百 MB），不可取。
+    //
+    // Matroska 的 Cues 元素是一张「时间戳 → Cluster 文件偏移」索引表，
+    // 通常在文件尾部、只有几十 KB。读一次 Cues 就能直接跳到 20 秒处的
+    // 关键帧 Cluster，只读那一小段，流量与读片头相当，画面却是正片。
+    // ------------------------------------------------------------------
+
+    /** 读 EBML VINT；marker=true 保留标记位（元素 ID），false 去掉（size/uint） */
+    private fun readVint(buf: ByteArray, pos: Int, marker: Boolean): Pair<Long, Int>? {
+        if (pos >= buf.size) return null
+        val first = buf[pos].toInt() and 0xFF
+        if (first == 0) return null
+        var len = 1
+        var mask = 0x80
+        while (first and mask == 0) {
+            mask = mask shr 1
+            len++
+            if (len > 8) return null
+        }
+        if (pos + len > buf.size) return null
+        var value = if (marker) first.toLong() else (first and (mask - 1)).toLong()
+        for (k in 1 until len) value = (value shl 8) or (buf[pos + k].toLong() and 0xFF)
+        return value to len
+    }
+
+    /** EBML uint：按字节拼大端整数（CueTime / CueClusterPosition 都是 uint） */
+    private fun readUint(buf: ByteArray, start: Int, end: Int): Long {
+        var v = 0L
+        for (i in start until end.coerceAtMost(buf.size)) v = (v shl 8) or (buf[i].toLong() and 0xFF)
+        return v
+    }
+
+    /** 顺序遍历一段 EBML master 元素的直接子元素：(id, dataStart, dataEnd) */
+    private class EbmlIter(buf: ByteArray, start: Int, end: Int) {
+        private val buf = buf
+        private var pos = start
+        private val end = end.coerceAtMost(buf.size)
+
+        fun next(): Triple<Long, Int, Int>? {
+            if (pos >= end) return null
+            val idInfo = readVint(buf, pos, true) ?: return null
+            val sizeInfo = readVint(buf, pos + idInfo.second, false) ?: return null
+            if (sizeInfo.first < 0L || sizeInfo.first > Int.MAX_VALUE.toLong()) return null
+            val ds = pos + idInfo.second + sizeInfo.second
+            val de = ds + sizeInfo.first.toInt()
+            if (ds >= de || de > end) return null
+            pos = de
+            return Triple(idInfo.first, ds, de)
+        }
+    }
+
+    /**
+     * 一次读文件头拿到的关键信息：
+     * - [segStart]：Segment 数据起点，CueClusterPosition 相对它；
+     * - [timecodeScaleNs]：CueTime 的单位（默认 1_000_000ns = 1ms）；
+     * - [cuesAbs]：SeekHead 直接给出的 Cues 元素绝对偏移，没找到为 -1。
+     *
+     * 头只读一次（16KB），Segment dataStart、TimecodeScale、SeekHead 全部从同一块
+     * buffer 解析 —— 过去这三个信息各发一次 SMB 读（尾部 4MB + 512B），
+     * 而全局 previewLock 会把它们串行化，一屏十几集就是几十秒的来源。
+     */
+    private class MkvHeadInfo(
+        val segStart: Long,
+        val timecodeScaleNs: Long,
+        val cuesAbs: Long,
+    )
+
+    /**
+     * SeekHead 里 SeekID 的原始字节就是目标元素 ID（marker 位保留）。
+     * Cues 的 ID 0x1C53BB6B 即字节 1C 53 BB 6B。
+     */
+    private val cuesIdBytes = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
+
+    private suspend fun readMkvHead(server: SmbServer, url: String): MkvHeadInfo? {
+        val head = SmbClient.readRange(server, url, 0L, 16 * 1024) ?: return null
+        // 元素结束位置：size 可能是 unknown（全 1 的 VINT，toInt 会溢出成负数），
+        // 统一用 Long 相加再钳到 buffer 范围内，避免负下标或越界。
+        fun elemEnd(dataStart: Int, size: Long, limit: Int): Int {
+            if (size < 0L || size > Int.MAX_VALUE.toLong()) return limit
+            return minOf(dataStart.toLong() + size, limit.toLong()).toInt()
+        }
+        var pos = 0
+        var segStart = -1L
+        var scaleNs = 1_000_000L
+        var cuesAbs = -1L
+        while (pos + 2 < head.size) {
+            val idInfo = readVint(head, pos, true) ?: break
+            val sizeInfo = readVint(head, pos + idInfo.second, false) ?: break
+            val ds = pos + idInfo.second + sizeInfo.second
+            if (idInfo.first == EBML_SEGMENT) {
+                segStart = ds.toLong()
+                // Segment 的直接子元素在 [ds, segEnd)；Cues 位置相对 segStart
+                var cpos = ds
+                while (cpos + 2 < head.size) {
+                    val cid = readVint(head, cpos, true) ?: break
+                    val csize = readVint(head, cpos + cid.second, false) ?: break
+                    val cds = cpos + cid.second + csize.second
+                    if (cid.first == EBML_SEEK_HEAD) {
+                        val seekEnd = elemEnd(cds, csize.first, head.size)
+                        var spos = cds
+                        while (spos + 2 < seekEnd) {
+                            val sid = readVint(head, spos, true) ?: break
+                            val ssize = readVint(head, spos + sid.second, false) ?: break
+                            val sds = spos + sid.second + ssize.second
+                            val sde = elemEnd(sds, ssize.first, seekEnd)
+                            if (sid.first == EBML_SEEK) {
+                                var seekIdBytes: ByteArray? = null
+                                var seekPos = -1L
+                                var fpos = sds
+                                while (fpos + 2 < sde) {
+                                    val fid = readVint(head, fpos, true) ?: break
+                                    val fsize = readVint(head, fpos + fid.second, false) ?: break
+                                    val fds = fpos + fid.second + fsize.second
+                                    val fde = elemEnd(fds, fsize.first, sde)
+                                    if (fid.first == EBML_SEEK_ID) {
+                                        seekIdBytes = head.copyOfRange(fds, fde)
+                                    } else if (fid.first == EBML_SEEK_POSITION) {
+                                        seekPos = readUint(head, fds, fde)
+                                    }
+                                    fpos = fde
+                                }
+                                if (seekPos >= 0L && seekIdBytes != null &&
+                                    seekIdBytes!!.size == cuesIdBytes.size &&
+                                    seekIdBytes!!.contentEquals(cuesIdBytes)
+                                ) {
+                                    cuesAbs = segStart + seekPos
+                                }
+                            }
+                            if (cuesAbs >= 0L) break
+                            spos = sde
+                        }
+                    } else if (cid.first == 0x1549A966L && csize.first > 0L && csize.first < 4096L) {
+                        // Info 元素：找 TimecodeScale（默认 1ms）
+                        val infoEnd = elemEnd(cds, csize.first, head.size)
+                        var ipos = cds
+                        while (ipos + 2 < infoEnd) {
+                            val iid = readVint(head, ipos, true) ?: break
+                            val isize = readVint(head, ipos + iid.second, false) ?: break
+                            val ids = ipos + iid.second + isize.second
+                            val ide = elemEnd(ids, isize.first, infoEnd)
+                            if (iid.first == EBML_TIMECODESCALE) {
+                                val v = readUint(head, ids, ide)
+                                if (v in 1L..1_000_000_000L) scaleNs = v
+                            }
+                            ipos = ide
+                        }
+                    }
+                    if (cuesAbs >= 0L && scaleNs != 1_000_000L) break
+                    val next = elemEnd(cds, csize.first, head.size)
+                    cpos = if (next > cpos) next else cds + cid.second + csize.second
+                }
+                break
+            }
+            if (sizeInfo.first < 0L || sizeInfo.first > 1024L * 1024L) break
+            pos = ds + sizeInfo.first.toInt()
+        }
+        if (segStart < 0L) return null
+        return MkvHeadInfo(segStart, scaleNs, cuesAbs)
+    }
+
+    private data class CueHit(val clusterAbs: Long, val timeUs: Long, val timeMs: Long)
+
+    /**
+     * Cues 正片取帧的目标时间点（毫秒）：跨过片头演职员表/白闪黑场，落在正片镜头。
+     *
+     * 不能照搬 NextPlayer 的片长 33%：那是本地文件、解码器随便 seek 不要钱；这里
+     * [SmbMediaDataSource] 的读取预算只有 24MB，seek 到片长 25%（一集 41 分钟≈10 分钟）
+     * 时，解码器在文件头 moov/Cues 与深处数据之间反复横跳，预算瞬间耗尽 → EOF →
+     * 取不到画面（实测沉默的荣耀大目录成片占位就是这么来的）。
+     *
+     * 所以取「能跨过片头的最浅位置」：片长比例算出的值夹在 [45s, 90s]。
+     * 45 秒足以越过绝大多数剧集的台标/演职员表；90 秒仍靠近文件前部，
+     * 解码器 seek 成本低、预算够用。手动换图档在此基础上 +30s×档位。
+     */
+    private fun cuesTargetMs(item: VideoItem, variant: Int): Long {
+        // 浅处取帧：SmbMediaDataSource 的 24MB 读取预算决定了「越深越容易 EOF」。
+        // 实测把目标挪到 45~90s 时，Long.Vacation 那批剧集 11/11 全取不到画面；
+        // 20s 档能稳定出图。白图问题不靠往深处挪解决，而靠 cue 附近多个候选点
+        // （20/22/25/30s）让 frameScore 挑过片头白闪后的一帧。
+        val base = 20_000L
+        val offset = 30_000L * variant.coerceAtLeast(0)
+        return base + offset
+    }
+
+    /** Cues 元素绝对偏移的进程缓存：variant 重试、静默重试不再重复读头 */
+    private val cuesAbsCache = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 取得 Cues 元素的绝对偏移：
+     * ① 读文件头 16KB，从 SeekHead 直接拿（新路径，1 次小读）；
+     * ② SeekHead 没有才回退到尾部 4MB 盲扫（老路径，兜底用）。
+     * 结果按 url 缓存，同一文件的多次取帧不再重复定位。
+     */
+    private suspend fun locateCues(
+        server: SmbServer,
+        url: String,
+        total: Long,
+    ): Pair<Long, MkvHeadInfo>? {
+        val head = readMkvHead(server, url) ?: return null
+        val cached = cuesAbsCache[url]
+        if (cached != null) return cached to head
+        var cuesAbs = head.cuesAbs
+        if (cuesAbs < 0L) {
+            // 兜底：SeekHead 缺失时扫尾部找 Cues ID（保留兼容老旧/非常规 MKV）
+            val tailLen = minOf(4L * 1024 * 1024, total).toInt()
+            if (tailLen < 16) return null
+            val tail = SmbClient.readRange(server, url, total - tailLen, tailLen) ?: return null
+            var idx = -1
+            var i = 0
+            while (i <= tail.size - cuesIdBytes.size) {
+                if (tail[i] == cuesIdBytes[0] && tail[i + 1] == cuesIdBytes[1] &&
+                    tail[i + 2] == cuesIdBytes[2] && tail[i + 3] == cuesIdBytes[3]
+                ) {
+                    idx = i
+                    break
+                }
+                i++
+            }
+            if (idx < 0) {
+                Log.d(TAG, "Cues 未命中：SeekHead 无索引且尾部 ${tailLen / 1024}KB 无 ID")
+                return null
+            }
+            val sizeInfo = readVint(tail, idx + 4, false) ?: return null
+            cuesAbs = total - tailLen + idx.toLong() + 4L + sizeInfo.second
+        }
+        cuesAbsCache[url] = cuesAbs
+        return cuesAbs to head
+    }
+
+    /**
+     * 取最接近 [targetMs] 的关键帧。
+     * Cues 是一张稀疏索引（每几秒一个点），只读取目标附近的片段。
+     * CueTime 的单位是 TimecodeScale（默认 1ms），乘 [MkvHeadInfo.timecodeScaleNs]
+     * 换成纳秒再除 1000 得微秒 —— 之前直接当毫秒用，非默认 scale 的文件会取错点。
+     */
+    private suspend fun findCueNear(
+        server: SmbServer,
+        url: String,
+        total: Long,
+        targetMs: Long,
+    ): CueHit? {
+        val (cuesAbs, head) = locateCues(server, url, total) ?: return null
+        // 读 Cues 元素头，拿数据区起点与长度；最多读 512KB（稀疏索引足够）
+        val cueHead = readEbmlHead(server, url, cuesAbs) ?: run {
+            Log.d(TAG, "Cues 头读取失败 @$cuesAbs")
+            return null
+        }
+        if (cueHead.id != EBML_CUES) {
+            Log.d(TAG, "Cues 偏移校验失败：@$cuesAbs id=${cueHead.id.toString(16)}")
+            return null
+        }
+        val wantBytes = minOf(
+            if (cueHead.size > 0L) cueHead.size else 512L * 1024L,
+            512L * 1024L,
+        ).toInt()
+        val cueBytes = SmbClient.readRange(server, url, cueHead.dataStart, wantBytes) ?: return null
+        val scaleNs = head.timecodeScaleNs
+
+        var best: CueHit? = null
+        var bestDiff = Long.MAX_VALUE
+        val iter = EbmlIter(cueBytes, 0, cueBytes.size)
+        while (true) {
+            val cp = iter.next() ?: break
+            if (cp.first != EBML_CUE_POINT) continue
+            var timeRaw = -1L
+            var clusterPos = -1L
+            val sub = EbmlIter(cueBytes, cp.second, cp.third)
+            while (true) {
+                val e = sub.next() ?: break
+                if (e.first == EBML_CUE_TIME) {
+                    timeRaw = readUint(cueBytes, e.second, e.third)
+                } else if (e.first == EBML_CUE_TRACK_POSITIONS) {
+                    val tp = EbmlIter(cueBytes, e.second, e.third)
+                    while (true) {
+                        val t = tp.next() ?: break
+                        if (t.first == EBML_CUE_CLUSTER_POSITION) {
+                            clusterPos = readUint(cueBytes, t.second, t.third)
+                        }
+                    }
+                }
+            }
+            if (timeRaw < 0L || clusterPos < 0L) continue
+            val timeMs = timeRaw * scaleNs / 1_000_000L
+            val diff = kotlin.math.abs(timeMs - targetMs)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                best = CueHit(head.segStart + clusterPos, timeMs * 1_000L, timeMs)
+            }
+        }
+        if (best == null) {
+            Log.d(TAG, "Cues 解析到 ${cueBytes.size / 1024}KB 但无有效 CuePoint")
+        } else {
+            Log.d(TAG, "Cues 命中：目标 ${targetMs}ms → ${best.timeMs}ms @${best.clusterAbs}（偏差 $bestDiff ms，SeekHead=${head.cuesAbs >= 0L}）")
+        }
+        return best
     }
 
     /**
@@ -1319,13 +2658,29 @@ object Thumbnails {
         nearStart: Boolean = false,
         timeoutMs: Long = 6_000L,
         extraDepth: Int = 0,
+        /** 片段已把 Cluster 时间基准归零时为 0；未归零则传原始时间（微秒） */
+        cueTimeUs: Long = -1L,
+        /**
+         * 是否可以把「这个文件的时长」写进时长缓存。
+         *
+         * 本地真实文件为 true；**片段一律 false** —— 片段是「头部 + 若干个 Cluster」
+         * 拼出来的几 MB 小文件，它读出来的时长是片段的几秒，不是全片时长。
+         * 之前没区分，一进 4K 剧集目录，卡片上的 41:33 就全被改成了 00:05。
+         */
+        trustDuration: Boolean = true,
     ): Bitmap? = withContext(Dispatchers.IO) {
         val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
         val worker = Thread({
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(file.absolutePath)
-                holder.set(frameFrom(context, retriever, item, maxWidth, nearStart, extraDepth = extraDepth))
+                holder.set(
+                    frameFrom(
+                        context, retriever, item, maxWidth, nearStart,
+                        extraDepth = extraDepth, cueTimeUs = cueTimeUs,
+                        trustDuration = trustDuration,
+                    ),
+                )
             } catch (t: Throwable) {
                 Log.d(TAG, "片头抽帧异常：${t.javaClass.simpleName} ${t.message}")
             } finally {
@@ -1355,6 +2710,7 @@ object Thumbnails {
         maxWidth: Int,
         timeoutMs: Long = 7_000L,
         variant: Int = 0,
+        cueTimeUs: Long = -1L,
     ): Bitmap? = withContext(Dispatchers.IO) {
         val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
         val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
@@ -1372,6 +2728,7 @@ object Thumbnails {
                         nearStart = false,
                         fewProbes = true,
                         variant = variant,
+                        cueTimeUs = cueTimeUs,
                     ),
                 )
             } catch (t: Throwable) {
@@ -1405,6 +2762,8 @@ object Thumbnails {
         extraDepth: Int = 0,
         /** 0 = 自动挑选；1..5 = 用户手动换图时相对自动档 +30s 的偏移档 */
         variant: Int = 0,
+        /** Cues 定位到的正片关键帧时间（微秒），>=0 时优先用它取帧 */
+        cueTimeUs: Long = -1L,
     ): Bitmap? {
         val durationMs = runCatching {
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
@@ -1416,6 +2775,14 @@ object Thumbnails {
             0L
         }
         val times = when {
+            // Cues 命中：直接用索引定位到的正片关键帧时间。这时数据源是完整文件，
+            // 解码器按 CueTime seek 一次就落到正片镜头，不再依赖「片长 10%」这种猜测。
+            cueTimeUs >= 0L -> longArrayOf(
+                cueTimeUs,
+                cueTimeUs + 2_000_000L,
+                cueTimeUs + 5_000_000L,
+                cueTimeUs + 10_000_000L,
+            )
             // 用户点过「重置缩略图」：以自动挑选取过的那个时间点为基准往后推，每档 +30 秒。
             // 30 秒足够跨过一个镜头、甚至换了场景，换图看得出区别；12 秒时同一场戏里
             // 往往只是人物挪了半步，用户会觉得「点了没变化」。相邻档也不会落在同一关键帧上。
@@ -1440,9 +2807,12 @@ object Thumbnails {
             // 补进去的是后续视频块，时间点也要跟着往后走，否则每轮都在重试同一批
             // 片头帧（旧实现就是这样：白闪/发亮的片头永远换不掉）。
             nearStart -> if (extraDepth <= 0) {
-                longArrayOf(9_000_000L, 5_000_000L, 2_000_000L, 0L)
+                // v7：先越过片头取 10~15 秒的正片镜头，再退回 5/2/0 秒兜底。
+                // 旧顺序 9/5/2/0 秒总落在演职员表上，抽出来是一片灰蒙蒙的人脸特写，
+                // 这正是用户对照 MX 后说的「别人是剧情画面，你的是糊的」。
+                longArrayOf(15_000_000L, 10_000_000L, 5_000_000L, 2_000_000L, 0L)
             } else {
-                longArrayOf(15_000_000L, 25_000_000L, 40_000_000L, 60_000_000L, 9_000_000L, 5_000_000L)
+                longArrayOf(25_000_000L, 40_000_000L, 60_000_000L, 90_000_000L, 15_000_000L, 5_000_000L)
             }
             // 完整数据源：先取片长 10%（3~30 秒），片头黑场时再往后跳，最后才退回第一帧
             fewProbes -> longArrayOf(primaryUs, primaryUs + 30_000_000L, primaryUs + 90_000_000L, 6_000_000L, 0L)
@@ -1597,6 +2967,11 @@ object Thumbnails {
     private fun mediaStoreThumbnail(context: Context, item: VideoItem, maxWidth: Int): Bitmap? {
         val uri = runCatching { Uri.parse(item.uri) }.getOrNull() ?: return null
         if (uri.scheme != "content") return null
+        return thumbnailFromUri(context, uri, maxWidth)
+    }
+
+    /** 从 content:// 视频取系统缩略图并裁成卡片比例；失败返回 null */
+    private fun thumbnailFromUri(context: Context, uri: Uri, maxWidth: Int): Bitmap? {
         val resolver = context.contentResolver
         val bitmap = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1626,6 +3001,245 @@ object Thumbnails {
         return centerCrop16x9(scaled)
     }
 
+    /** 按真实路径查媒体库行号，再取那一行的系统缩略图 */
+    private fun systemThumbnailByPath(context: Context, path: String, maxWidth: Int): Bitmap? {
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val id = runCatching {
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.Video.Media._ID),
+                "${MediaStore.Video.Media.DATA} = ?",
+                arrayOf(path),
+                null,
+            )?.use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+        }.getOrNull() ?: return null
+        return thumbnailFromUri(context, ContentUris.withAppendedId(collection, id), maxWidth)
+    }
+
+    /**
+     * 判断一张封面是不是「近纯色」：缩到 16×9 后看亮度极差。
+     *
+     * 只用来识别录屏白屏首帧、黑场片头这类无效封面 —— 正常画面哪怕大面积纯色，
+     * 也总有字幕、边角、渐变把极差拉开。阈值取得很保守（12 级灰阶），
+     * 宁可放过几张真的空白，也不要误判把正常封面换掉。
+     */
+    private fun isNearlyBlank(bitmap: Bitmap): Boolean {
+        val small = runCatching { Bitmap.createScaledBitmap(bitmap, 16, 9, false) }.getOrNull() ?: return false
+        var min = 255
+        var max = 0
+        runCatching {
+            for (y in 0 until small.height) {
+                for (x in 0 until small.width) {
+                    val p = small.getPixel(x, y)
+                    val l = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                    if (l < min) min = l
+                    if (l > max) max = l
+                }
+            }
+        }
+        if (small !== bitmap) runCatching { small.recycle() }
+        return max - min < 12
+    }
+
+    /** 已经记过的失败特征，避免同一张卡来回滚动时重复写盘 */
+    private val diagSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * 缩略图失败时留一行**可导出**的记录。
+     *
+     * 「某台设备上就是没有封面」这类问题没法远程看：用户不会一直连着电脑，logcat 只在
+     * 缓冲区里转一圈就没了。这里写进 `files/logs/thumb.log`，跟着「更多 → 存储 →
+     * 崩溃日志 → 导出」一起交出来，一眼能分出是没给媒体权限、系统没出图，还是解码失败。
+     */
+    private fun thumbDiag(context: Context, message: String) {
+        val line = message.take(240)
+        if (!diagSeen.add(line)) return
+        if (diagSeen.size > 400) diagSeen.clear()
+        runCatching {
+            val dir = File(context.filesDir, "logs").apply { mkdirs() }
+            val f = File(dir, "thumb.log")
+            if (f.length() > 128L * 1024) f.delete()
+            val perm = if (Build.VERSION.SDK_INT >= 33) {
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.READ_MEDIA_VIDEO,
+                )
+            } else {
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                )
+            }
+            val stamp = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date())
+            // 「所有文件访问」也记上：有的机型媒体权限给了、但路径不可读，
+            // 表现为「系统图没有、抽帧也打不开文件」，只看媒体权限会误判。
+            val allFiles = runCatching {
+                android.os.Environment.isExternalStorageManager()
+            }.getOrDefault(false)
+            f.appendText(
+                "$stamp media=${if (perm == 0) "granted" else "denied"} " +
+                    "allfiles=$allFiles sdk=${Build.VERSION.SDK_INT} $line\n",
+            )
+        }
+    }
+
+    /** 本地文件在指定时间点取一帧，裁成卡片比例；失败返回 null */
+    private fun localFrameAt(
+        context: Context,
+        item: VideoItem,
+        timeUs: Long,
+        maxWidth: Int,
+        diag: (String) -> Unit = {},
+    ): Bitmap? {
+        // 数据源按可靠性排一遍再试：content:// 走 MediaStore（Android 10+ 首选），
+        // 打不开就退回真实路径，路径也打不开再试原始串。机型差异很大 ——
+        // 有的系统上 content:// 授权了但解码器打不开，有的反过来只有路径能读，
+        // 只试一种就会出现「同一台设备其它视频都有图，这几个永远是图标」。
+        val sources = ArrayList<Pair<String, Any>>(2)
+        val uri = runCatching { Uri.parse(item.uri) }.getOrNull()
+        if (uri != null && uri.scheme == "content") sources += "uri" to uri
+        item.localPath?.takeIf { it.isNotBlank() }?.let { sources += "path" to it }
+        if (uri != null && uri.scheme != "content" && item.uri.isNotBlank()) {
+            sources += "raw" to item.uri
+        }
+        if (sources.isEmpty()) {
+            diag("no-source")
+            return null
+        }
+
+        var frame: Bitmap? = null
+        for ((kind, source) in sources) {
+            val retriever = android.media.MediaMetadataRetriever()
+            // 两步分开 catch：不同机型失败的环节不一样（权限不足卡在 setDataSource，
+            // 解码器不支持卡在 getFrameAtTime），日志里要能看出是哪一步。
+            val opened = runCatching {
+                if (source is Uri) retriever.setDataSource(context, source)
+                else retriever.setDataSource(source as String)
+            }
+            if (opened.isFailure) {
+                opened.exceptionOrNull()?.let { diag("$kind open ${it.javaClass.simpleName}: ${it.message}") }
+                runCatching { retriever.release() }
+                continue
+            }
+            frame = runCatching {
+                retriever.getFrameAtTime(timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }.onFailure { diag("$kind frame ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+            if (frame == null) {
+                // 关键帧解不出来（10bit / 特殊封装）时，按最接近的时间点再解一次：
+                // 慢一些，但只在「本来就没有封面」的路径上跑。
+                frame = runCatching {
+                    retriever.getFrameAtTime(timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
+                }.onFailure { diag("$kind closest ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+            }
+            runCatching { retriever.release() }
+            if (frame != null) break
+        }
+        if (frame == null) return null
+        val scaled = if (frame.width > maxWidth) {
+            runCatching {
+                Bitmap.createScaledBitmap(
+                    frame,
+                    maxWidth,
+                    (frame.height * (maxWidth.toFloat() / frame.width)).toInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== frame) frame.recycle() }
+            }.getOrDefault(frame)
+        } else {
+            frame
+        }
+        return centerCrop16x9(scaled)
+    }
+
+    /**
+     * 本地视频自行抽一帧当封面。
+     *
+     * 只用于「系统封面不存在」或「系统封面是整张纯色」的场合 —— 刚录完/刚拷进来的文件
+     * 还没被媒体库出图，录屏的首帧又常是白屏或黑场。取 10% 处（上限 10 秒）而不是首帧，
+     * 同一段素材抽出来的画面才稳定；取不到再退到 1/3、2/3 处各试一次，很短的文件
+     * 10% 可能正好落在过渡帧上。
+     *
+     * 抽到纯色帧就丢掉继续试，全都纯色才算失败（返回 null，界面退回图标）。
+     */
+    private fun localFrameFor(
+        context: Context,
+        item: VideoItem,
+        maxWidth: Int,
+        diag: (String) -> Unit = {},
+    ): Bitmap? {
+        val duration = item.durationMs.takeIf { it > 0L }
+            ?: cachedDuration(context, item).takeIf { it > 0L }
+            ?: 0L
+        val candidates = LinkedHashSet<Long>()
+        if (duration > 0L) {
+            candidates += (duration / 10).coerceIn(300L, minOf(10_000L, duration))
+            candidates += (duration / 3).coerceAtLeast(0L)
+            candidates += (duration * 2 / 3).coerceAtLeast(0L)
+        } else {
+            candidates += 1_000L
+            candidates += 5_000L
+        }
+        for (ms in candidates) {
+            val frame = localFrameAt(context, item, ms * 1_000L, maxWidth, diag) ?: continue
+            if (!isNearlyBlank(frame)) {
+                Log.i(TAG, "本地抽帧生成封面 位置=${ms}ms")
+                return frame
+            }
+            runCatching { frame.recycle() }
+        }
+        return null
+    }
+
+    /**
+     * 删除进回收站 / 移入保险箱之前，先把「系统那张封面」落到缓存。
+     *
+     * 本地视频的封面本来就来自 MediaStore（[mediaStoreThumbnail]），而回收站与保险箱的文件
+     * 会被搬到应用私有目录，MediaStore 那一行随即消失 —— 之后再想取系统图已经没有了，
+     * 只能对着一个 `.trash` 随机名文件重新解容器抽帧（慢，而且清空缩略图后基本补不回来）。
+     *
+     * 所以在搬运之前调这里：缓存已有就什么都不做；没有就取系统缩略图（几十毫秒，
+     * 不抽帧），实在没有才退回 `ThumbnailUtils` 对本地文件取一帧。写进原路径的 key 之后，
+     * [moveCacheKey] 会把这张图顺路搬到回收站/保险箱的新 key 下。
+     */
+    suspend fun warmLocalCover(context: Context, localPath: String) = withContext(Dispatchers.IO) {
+        if (localPath.isBlank()) return@withContext
+        val app = context.applicationContext
+        val key = keyOfStable(localPath)
+        val dst = cachedFile(app, key)
+        if (dst.exists() && dst.length() > 0L) return@withContext
+        val bitmap = systemThumbnailByPath(app, localPath, MAX_WIDTH_LOCAL)
+            ?: runCatching {
+                @Suppress("DEPRECATION")
+                android.media.ThumbnailUtils.createVideoThumbnail(
+                    localPath,
+                    MediaStore.Video.Thumbnails.MINI_KIND,
+                )
+            }.getOrNull()
+            ?: return@withContext
+        val cover = runCatching {
+            if (bitmap.width > MAX_WIDTH_LOCAL) {
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    MAX_WIDTH_LOCAL,
+                    (bitmap.height * (MAX_WIDTH_LOCAL.toFloat() / bitmap.width)).toInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== bitmap) bitmap.recycle() }
+            } else {
+                bitmap
+            }
+        }.getOrNull() ?: return@withContext
+        runCatching {
+            dst.parentFile?.mkdirs()
+            FileOutputStream(dst).use { out ->
+                cover.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_LOCAL, out)
+            }
+            Log.d(TAG, "搬运前预取系统封面 $localPath")
+        }
+        memory.put(key, cover)
+    }
+
     /** NAS 上常见的「视频名.jpg / .png / .webp」封面，命中后直接缓存，不再抽帧 */    private suspend fun loadRemoteSidecar(
         context: Context,
         item: VideoItem,
@@ -1633,21 +3247,52 @@ object Thumbnails {
         key: String,
         cacheFile: File,
         maxWidth: Int,
+        quick: Boolean = false,
     ): Bitmap? = withContext(Dispatchers.IO) {
-        val base = item.fileName.substringBeforeLast('.').ifBlank { return@withContext null }
+        val fileName = item.fileName
+        val base = fileName.substringBeforeLast('.').ifBlank { return@withContext null }
         val folder = item.uri.substringBeforeLast('/')
-        // 行业主流命名（Infuse / Kodi / nPlayer / 群晖 DSM 缩略图索引）：
-        // 同名封面优先，其次 -poster/-cover/.thumb，再到目录级 poster/folder/cover，
-        // 最后是群晖 @eaDir 里预生成的视频缩略图。找到即用，不再走卡死的抽帧。
+
+        // 回退顺序参考开源播放器 Next Player 的 thumbnail 策略：
+        // 同名图片边车 → 群晖 @eaDir 预生成图 → 抽帧。
+        //
+        // 之前只试 `@eaDir/$base`（不带扩展名）一个固定名字，真机上 12 张卡 9 张
+        // 落回灰色占位；群晖的 @eaDir 子目录实际用完整文件名（含扩展名）建目录，
+        // 以及 SYNOPHOTO_THUMB_VIDEO_S/M 多档，单一候选命中率太低。
+        // 候选并发探测，总耗时≈最慢的一次往返，不会变成 6 次串行 SMB 往返。
         val candidates = buildList {
-            for (ext in listOf("jpg", "png")) add("$folder/$base.$ext")
-            // 群晖为视频预生成的缩略图（命中率高，值得一次往返）
+            // 1) 同名图片边车（Infuse / Kodi / nPlayer 通用约定）
+            for (ext in listOf("jpg", "jpeg", "png")) add("$folder/$base.$ext")
+            // 2) 群晖 @eaDir：目录名是完整文件名，缩略图有 S/M 两档
+            add("$folder/@eaDir/$fileName/SYNOPHOTO_THUMB_VIDEO_M.jpg")
+            add("$folder/@eaDir/$fileName/SYNOPHOTO_THUMB_VIDEO_S.jpg")
+            // 3) 兼容不带扩展名的目录名（旧版群晖 / 部分第三方 NAS）
             add("$folder/@eaDir/$base/SYNOPHOTO_THUMB_VIDEO_M.jpg")
+            add("$folder/@eaDir/$base/SYNOPHOTO_THUMB_VIDEO_S.jpg")
         }
-        for (url in candidates) {
-            val bytes = withTimeoutOrNull(2_500L) {
-                runCatching { SmbClient.readHead(server, url, 2 * 1024 * 1024) }.getOrNull()
-            } ?: continue
+        val probeList = if (quick) {
+            // 首屏只并发前三个：同名 jpg + 群晖 M 档（完整名 / 裸名），
+            // 这三个覆盖实测绝大多数 NAS；剩下的等进入完整通道再试。
+            listOf(candidates[0], candidates[3], candidates[5])
+        } else candidates
+
+        val hits: List<Pair<String, ByteArray?>> = coroutineScope {
+            probeList.map { url ->
+                async(Dispatchers.IO) {
+                    val bytes: ByteArray? = withTimeoutOrNull(if (quick) 2_000L else 2_500L) {
+                        runCatching {
+                            SmbClient.readHead(server, url, if (quick) 512 * 1024 else 2 * 1024 * 1024)
+                        }.getOrNull()
+                    }
+                    url to bytes
+                }
+            }.awaitAll()
+        }
+        if (quick) {
+            Log.d(TAG, "sidecar 探测 $fileName: ${hits.map { (u, b) -> "${u.substringAfterLast('/')}=${b?.size ?: 0}" }}")
+        }
+        for ((url, bytes) in hits) {
+            if (bytes == null) continue
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
             val scaled = runCatching {
                 Bitmap.createScaledBitmap(
@@ -1659,6 +3304,7 @@ object Thumbnails {
             }.getOrDefault(bitmap)
             val cropped = centerCrop16x9(scaled)
             memory.put(key, cropped)
+            Log.d(TAG, "sidecar 命中 ${url.substringAfterLast('/')} ${bytes.size}B $fileName")
             runCatching {
                 cacheFile.parentFile?.mkdirs()
                 FileOutputStream(cacheFile).use { it.write(bytes) }
@@ -1666,6 +3312,66 @@ object Thumbnails {
             return@withContext cropped
         }
         null
+    }
+
+    /**
+     * 裁掉画面四周的黑边（letterbox / pillarbox）。
+     *
+     * 做法是在一张很小的缩略图上扫亮度包络，再把边界按比例映射回原图裁一刀 ——
+     * 64 像素宽的探针几百个像素，比在大图上逐像素扫快两个数量级。
+     *
+     * 两条保护：
+     * - 包络面积小于整图 30% 时**不裁**：说明这本来就是一场暗戏（夜景、黑场开头），
+     *   硬裁会把画面放大到只剩一盏灯；
+     * - 边界离整图边缘不足 2px 时也不裁：没有黑边可去，白建一张位图。
+     *
+     * 返回新位图时会把原图回收掉，所有权转移给调用方。
+     */
+    private fun trimLetterbox(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 32 || h < 32) return src
+        val probeW = 64
+        val probeH = (h.toLong() * probeW / w).toInt().coerceIn(16, 256)
+        val probe = runCatching { Bitmap.createScaledBitmap(src, probeW, probeH, false) }
+            .getOrNull() ?: return src
+        val px = IntArray(probeW * probeH)
+        runCatching { probe.getPixels(px, 0, probeW, 0, 0, probeW, probeH) }
+        probe.recycle()
+        var minX = probeW
+        var minY = probeH
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until probeH) {
+            val row = y * probeW
+            for (x in 0 until probeW) {
+                val c = px[row + x]
+                val sum = ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)
+                // 阈值压得很低：limited range 的黑边是 (16,16,16)，纯黑是 0，
+                // 只要比"黑"亮一点点就算画面
+                if (sum > 36) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return src
+        val boxArea = (maxX - minX + 1).toLong() * (maxY - minY + 1)
+        if (boxArea * 100 < probeW.toLong() * probeH * 30) return src
+        val left = minX.toFloat() / probeW * w
+        val top = minY.toFloat() / probeH * h
+        val right = (maxX + 1).toFloat() / probeW * w
+        val bottom = (maxY + 1).toFloat() / probeH * h
+        val x = left.toInt().coerceIn(0, w - 1)
+        val y = top.toInt().coerceIn(0, h - 1)
+        val rectW = (right.toInt() - x).coerceIn(1, w - x)
+        val rectH = (bottom.toInt() - y).coerceIn(1, h - y)
+        if (rectW >= w - 2 && rectH >= h - 2) return src
+        val out = runCatching { Bitmap.createBitmap(src, x, y, rectW, rectH) }.getOrNull() ?: return src
+        if (out !== src) runCatching { src.recycle() }
+        return out
     }
 
     private fun centerCrop16x9(src: Bitmap): Bitmap {
@@ -1743,6 +3449,10 @@ object Thumbnails {
 
     private fun cacheDir(context: Context): File = File(context.cacheDir, CACHE_DIR)
 
+    /** 某个 key 对应的磁盘封面文件（不论是否存在） */
+    private fun cachedFile(context: Context, key: String): File =
+        File(cacheDir(context), "$key.$CACHE_VERSION.jpg")
+
     /** 缓存版本迁移只跑一次：清掉旧算法留下的黑屏/花屏缩略图 */
     @Volatile
     private var cacheVersionChecked = false
@@ -1756,16 +3466,23 @@ object Thumbnails {
      * 保留最近的图，删掉的只是可再生的数据，不影响任何用户内容。
      */
     private fun trimDiskCache(dir: File) {
-        val files = dir.listFiles()
-            ?.filter {
-                it.isFile && (it.name.endsWith(".jpg") || it.name.endsWith(".dur") ||
-                    it.name.endsWith(".wh") || it.name.startsWith("probe-"))
-            }
-            ?: return
         // 异步落盘留下的半成品（写到一半进程被杀）：直接清掉，别当作有效缓存
         dir.listFiles()?.forEach { f ->
             if (f.isFile && f.name.endsWith(".tmp")) runCatching { f.delete() }
         }
+        // 淘汰对象是目录里**所有可再生的文件**，不再按后缀白名单挑。
+        //
+        // 过去只认 .jpg / .dur / .wh / probe- 这几种，于是抽帧用的 `clip-<md5>.bin`
+        // 成了漏网之鱼：那是 4MB 一段的「头部 + 关键帧 Cluster」片段，取完帧会删，
+        // 但进程被杀、任务被取消（清除缓存、切页面）时就留下来了，而且永远不参与淘汰。
+        // 几百个视频走下来就是几个 GB，用户只看到「应用占用很大，却找不到地方清」。
+        // 用黑名单更稳：新加的缓存产物默认就会被管理，不会再漏一代。
+        val files = dir.listFiles()?.filter { f ->
+            f.isFile &&
+                !f.name.startsWith(".") &&      // `.v9` / `.nothumb-epoch-*` 这类版本标记
+                f.name != PLAYED_FILE &&        // 「哪些网络视频播过」，不是缓存，删了封面要重找
+                !f.name.contains(".nothumb")    // 判死标记只有几十字节，删掉只会让视频白重抽一次
+        } ?: return
         var total = files.sumOf { it.length() }
         if (total <= DISK_CACHE_LIMIT) return
         for (f in files.sortedBy { it.lastModified() }) {
@@ -1781,6 +3498,24 @@ object Thumbnails {
         runCatching {
             val dir = cacheDir(context)
             trimDiskCache(dir)
+
+            // 判死标记单独一代，与 CACHE_VERSION 解耦。
+            //
+            // 抽帧链路整条换过之后（Media3 解复用 + 压缩头部 + 改写长度/时长），
+            // 之前那些「连续两次取不出画面」绝大多数是旧路径的 15s 超时造成的，
+            // 对现在的策略完全不成立。不作废的话，用户升级后会发现那些剧集
+            // 依旧一片占位图标 —— 修好了却看不出变化。
+            // 只删标记、保留已有 .jpg：升 CACHE_VERSION 会连正常封面一起删掉，
+            // 本地重抽虽快，网络几百张重来体验很差。
+            val deadEpoch = File(dir, ".nothumb-epoch-$DEAD_MARK_EPOCH")
+            if (!deadEpoch.exists()) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.name.contains(".nothumb")) f.delete()
+                }
+                dir.mkdirs()
+                deadEpoch.writeText("1")
+            }
+
             val marker = File(dir, ".$CACHE_VERSION")
             if (marker.exists()) return
             dir.listFiles()?.forEach { f ->
@@ -1834,8 +3569,11 @@ object Thumbnails {
      * 那种情况下任务还在后台跑，跑完自己会自增 thumbVersion。
      */
     private fun scheduleQuietRetry(context: Context, item: VideoItem) {
-        if (item.source != MediaSource.SMB) return
+        // 本地的「新文件」也要重试：刚录完的文件媒体库往往还没有封面，
+        // 几秒后系统补上了图，这里再叫醒一次就能拿到，不必等用户重进目录。
+        if (item.source != MediaSource.SMB && item.source != MediaSource.LOCAL) return
         if (unsupported.contains(item.id) || thumbMarkedDead(context, item)) return
+        val local = item.source == MediaSource.LOCAL
         val key = keyOf(item)
         val n = (retryCounts[key] ?: 0) + 1
         if (n > MAX_QUIET_RETRIES) {
@@ -1844,8 +3582,9 @@ object Thumbnails {
         }
         retryCounts[key] = n
         workScope.launch {
-            // 退避：一屏好几张同时失败时别一起顶上来，把带宽让给正在跑的那张
-            kotlinx.coroutines.delay(1_500L * n)
+            // 退避：一屏好几张同时失败时别一起顶上来，把带宽让给正在跑的那张。
+            // 本地多半是在等媒体库出图，扫描不是毫秒级的，间隔取长一点。
+            kotlinx.coroutines.delay(if (local) 3_000L * n else 1_500L * n)
             if (unsupported.contains(item.id) || thumbMarkedDead(context, item)) return@launch
             _thumbVersion.value = _thumbVersion.value + 1
         }
@@ -1867,9 +3606,17 @@ object Thumbnails {
         }
     }
 
+    /**
+     * 缩略图缓存的实际占用。
+     *
+     * 统计目录里**全部**文件，不再按 .jpg / .dur / .wh 白名单累加：
+     * 那样算出来的数字把 clip-*.bin（每段 4MB 的抽帧片段）和 probe.log 全漏了，
+     * 设置页显示的「缓存占 20MB」与实际占了几百兆对不上 —— 用户提出的
+     * 「存储占用很大却没有地方清」里，一半就是这种「看不见的占用」。
+     */
     fun diskUsage(context: Context): Long =
         cacheDir(context).listFiles()
-            ?.filter { it.name.endsWith(".jpg") || it.name.endsWith(".dur") || it.name.endsWith(".wh") }
+            ?.filter { it.isFile && !it.name.startsWith(".") && it.name != PLAYED_FILE }
             ?.sumOf { it.length() } ?: 0L
 
     fun clear(context: Context) {
@@ -1885,14 +3632,40 @@ object Thumbnails {
         unsupported.clear()
         failCounts.clear()
         retryCounts.clear()
+        wakeCounts.clear()
         deepFallbackUsed.clear()
         durationFailed.clear()
         durationInflight.clear()
-        // 已播放集合既在内存也在 played.txt：只清内存的话，下次 ensurePlayedLoaded
-        // 会把文件里的记录重新读回来，等于「清除缓存」对这些条目没生效。
+        cuesAbsCache.clear()
+        // 正在跑的抽帧任务必须**先取消**再清表：只 clear() 不 cancel，后台那批任务
+        // 还会继续对着 SMB 读（每张 2.5~4MB，一屏十几张就是十几兆）。用户看到的就是
+        // 「点了清除，缩略图没出来，网速却跑满」——流量白花，图也拿不到。
+        // cancel 之后 smbj 的阻塞读不一定立刻返回，但不会再排下一张、结果也不会再写回。
+        inflight.values.forEach { runCatching { it.cancel() } }
+        // 正在跑 / 已完成的抽帧任务也要作废：只清内存位图是不够的，卡片重新 load 时
+        // computeIfAbsent 会复用手里的旧 Deferred（结果多为清空前那一轮的超时 null），
+        // 于是「清空缓存后再也不出图」。variants 同理，清空后应回到自动档取帧。
+        inflight.clear()
+        variants.clear()
+        // played.txt 是「哪些网络视频播放过」的登记，不是缩略图缓存：
+        // 它决定返回列表后要不要去 NAS 找同名封面。清除缩略图时不能顺手删掉，
+        // 否则这些视频要再播一次才会恢复封面，用户会以为清除把记录弄坏了。
+        // 内存里的集合照常失效（目录要删），下次 ensurePlayedLoaded 从文件重建。
         played.clear()
         playedLoaded = false
-        cacheDir(context).listFiles()?.forEach { runCatching { it.delete() } }
+        // 只删「可再生」的产物，保留 played.txt 与两个版本标记。
+        //
+        // 版本标记（`.v9` / `.nothumb-epoch-*`）**不能删**：`ensureCacheVersion` 在进程内
+        // 只跑一次，删掉标记后本次运行不会重建；等下次启动它发现标记缺失，会把这一轮
+        // 新生成的 .jpg 全部当成「旧版本遗留」再删一遍 —— 用户看到的就是
+        // 「清了缓存、缩略图出来了，重启应用后又全没了」。
+        cacheDir(context).listFiles()?.forEach { f ->
+            val name = f.name
+            val keep = name == PLAYED_FILE ||
+                name == ".$CACHE_VERSION" ||
+                name.startsWith(".nothumb-epoch-")
+            if (!keep) runCatching { f.delete() }
+        }
         _durationVersion.value += 1
         // 卡片拿到图之后就不再重新取值，必须让 epoch 变化，屏幕上这批卡片才会
         // 重新读一次缓存。没有这一句，清除缓存后当前页仍挂着旧图，直到退出再进来
@@ -1940,13 +3713,18 @@ object Thumbnails {
      * 把一条视频当前的缩略图随它一起搬进保险箱。
      *
      * 必须在**明文还在**的时候调用（[VaultRepo.add] 里加密成功、删除原文件之前）：
-     * 先取现成缓存，缓存没有就趁原文件可读补抽一张。取不到就放弃，不阻塞移入。
+     * 先取现成缓存，缓存没有就趁原文件可读补一张。取不到就放弃，不阻塞移入。
+     *
+     * 本地视频不会为封面去抽帧：先走 [warmLocalCover]（系统 MediaStore 那张图，
+     * 几十毫秒），拿不到才退回 [load]（load 内部同样先取系统缩略图）。
      */
     suspend fun carryIntoVault(context: Context, item: VideoItem, storedName: String) {
         withContext(Dispatchers.IO) {
             val app = context.applicationContext
             val dst = vaultThumbFile(app, storedName)
             if (dst.exists() && dst.length() > 0L) return@withContext
+            item.localPath?.takeIf { it.isNotBlank() && item.source != MediaSource.SMB }
+                ?.let { runCatching { warmLocalCover(app, it) } }
             val bitmap = cached(app, item) ?: runCatching {
                 withTimeoutOrNull(8_000L) { load(app, item, null) }
             }.getOrNull() ?: return@withContext

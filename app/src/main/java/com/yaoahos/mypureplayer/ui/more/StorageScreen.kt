@@ -1,0 +1,405 @@
+package com.yaoahos.mypureplayer.ui.more
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavHostController
+import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.AppStorage
+import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.StorageParts
+import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
+import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
+import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
+import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
+import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.PageMetrics
+import com.yaoahos.mypureplayer.ui.components.PageTopBar
+import com.yaoahos.mypureplayer.ui.components.SectionLabel
+import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
+import com.yaoahos.mypureplayer.ui.components.appGlassSurface
+import com.yaoahos.mypureplayer.ui.components.glassPageBackground
+import com.yaoahos.mypureplayer.ui.components.glassPressable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * 存储占用：应用的空间到底花在哪儿，以及哪些可以自己清掉。
+ *
+ * 为什么要有这一页：此前「清除」只有一个缩略图入口，而真正能占几百兆到几个 G 的
+ * 还有回收站、保险箱、下载过的安装包、解密临时文件、抽帧片段和崩溃日志。
+ * 用户在系统设置里看到「应用占用几个 G」，回到应用里却找不到对应的地方，
+ * 只能整份清数据 —— 那会连播放记录和设置一起丢掉。
+ *
+ * 这里把占用分成两类，边界必须写清楚：
+ *  - 「可清理」：缓存、片段、日志，全部可再生，删了不影响任何内容；
+ *  - 「你会自己决定」：回收站与保险箱装的是用户自己的视频，**本页只报大小、给入口**，
+ *    绝不代删（那里删掉就真的没了）。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StorageScreen(navController: NavHostController) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // 仓库里的条目数随时会变（在回收站里删了一个再回来），所以用 collect 而不是读一次
+    val trash by Graph.trash.entries.collectAsStateWithLifecycle()
+    val vault by Graph.vault.entries.collectAsStateWithLifecycle()
+
+    // 统计要 walking 一遍文件树，几万个缩略图文件每个都要一次系统调用：
+    // 不能放在组合期（那是主线程），算完再回填。先给 null，页面显示「计算中」。
+    var parts by remember { mutableStateOf<StorageParts?>(null) }
+    var reload by remember { mutableStateOf(0) }
+
+    LaunchedEffect(trash.size, trash.sumOf { it.sizeBytes }, vault.size, reload) {
+        parts = AppStorage.measure(
+            context = context,
+            trashSize = trash.sumOf { it.sizeBytes },
+            trashCount = trash.size,
+            vaultSize = vault.sumOf { it.sizeBytes },
+            vaultCount = vault.size,
+        )
+    }
+
+    var confirm by remember { mutableStateOf<ClearTarget?>(null) }
+    // 崩溃日志有两种处理，且都不是「清了就完」——点开一个面板让用户选，而不是在行尾塞按钮
+    var logDialog by remember { mutableStateOf(false) }
+
+    // 与「配置备份 → 保存到本机」用同一套系统文件选择器：用户自己决定日志落在哪里、
+    // 叫什么名字。以前固定写进「下载/MyPurePlayer」，用户还想存到网盘或别的目录时
+    // 只能事后再搬一次。
+    val saveLogs = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val src = AppStorage.exportLogs(context) ?: error("没有可导出的日志")
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        src.inputStream().use { it.copyTo(out) }
+                    } ?: error("无法写入所选位置")
+                }
+            }
+            result.onSuccess { Notice.success("日志已保存到所选位置") }
+                .onFailure { Notice.error(it.message ?: "导出失败") }
+        }
+    }
+
+    Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        modifier = Modifier.fillMaxSize().glassPageBackground(),
+        topBar = {
+            PageTopBar(
+                title = "存储占用",
+                subtitle = "缓存、回收站与诊断文件",
+                onBack = { navController.popBackStack() },
+            )
+        },
+    ) { padding ->
+        val p = parts
+        Column(
+            Modifier
+                .padding(padding)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TotalCard(parts = p)
+
+            StorageGroup("可以直接清理") {
+                StorageRow(
+                    title = "视频封面缓存",
+                    subtitle = "封面、时长、宽高与取帧片段；清除后浏览列表时会重新生成",
+                    size = p?.thumbnails,
+                    onClick = { confirm = ClearTarget.THUMBNAILS },
+                )
+                StorageRow(
+                    title = "安装包与其他缓存",
+                    subtitle = "下载过的更新安装包、保险箱播放时解出的临时文件",
+                    size = p?.cache,
+                    onClick = { confirm = ClearTarget.CACHE },
+                )
+                StorageRow(
+                    title = "崩溃日志",
+                    subtitle = "应用异常退出时的堆栈记录，可导出给开发者排查",
+                    size = p?.logs,
+                    onClick = { logDialog = true },
+                )
+            }
+
+            StorageGroup("你自己的视频") {
+                StorageRow(
+                    title = "回收站",
+                    subtitle = if (trash.isEmpty()) "还没有删过本地视频"
+                    else "${trash.size} 个视频，进去可以恢复或彻底删除",
+                    size = p?.trash,
+                    onClick = { navController.navigateOnce(Routes.TRASH) },
+                )
+                StorageRow(
+                    title = "保险箱",
+                    subtitle = if (vault.isEmpty()) "还没有加入视频"
+                    else "${vault.size} 个视频，加密存放在本机",
+                    size = p?.vault,
+                    onClick = { navController.navigateOnce(Routes.VAULT) },
+                )
+            }
+
+            Text(
+                "缓存可随时清除，之后会自动重建。回收站与保险箱要进去逐条处理。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+        }
+    }
+
+    val target = confirm
+    if (target != null) {
+        // 0 字节时确认按钮置灰：点「清除」什么也不会发生，留着可点只会让人以为没生效
+        val targetSize = when (target) {
+            ClearTarget.THUMBNAILS -> parts?.thumbnails ?: 0L
+            ClearTarget.CACHE -> parts?.cache ?: 0L
+            ClearTarget.LOGS -> parts?.logs ?: 0L
+        }
+        ConfirmDialog(
+            title = target.title,
+            message = target.message(parts),
+            confirmText = "清除",
+            destructive = true,
+            confirmEnabled = targetSize > 0L,
+            onConfirm = {
+                confirm = null
+                scope.launch {
+                    when (target) {
+                        ClearTarget.THUMBNAILS -> AppStorage.clearThumbnails(context)
+                        ClearTarget.CACHE -> AppStorage.clearCache(context)
+                        ClearTarget.LOGS -> AppStorage.clearLogs(context)
+                    }
+                    // 清完必须重新量一次：留在页面上的旧数字会让人以为没清掉
+                    reload++
+                    Notice.success(target.done)
+                }
+            },
+            onDismiss = { confirm = null },
+        )
+    }
+
+    if (logDialog) {
+        LogDialog(
+            size = parts?.logs,
+            onExport = {
+                logDialog = false
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                saveLogs.launch("MyPurePlayer-日志-$stamp.txt")
+            },
+            onClear = {
+                logDialog = false
+                confirm = ClearTarget.LOGS
+            },
+            onDismiss = { logDialog = false },
+        )
+    }
+}
+
+/**
+ * 崩溃日志的处理对话框。
+ *
+ * 之前把「导出」放在行尾当次级按钮：那一列在别处只放大小数字，突然多出一个
+ * 带交互的文字，也和整页「点一行 → 弹确认框」的节奏不一致。
+ * 现在整行统一成入口，导出与清除都在这个对话框里，与全站其它确认框同一套
+ * 玻璃底、标题与按钮样式。
+ */
+@Composable
+private fun LogDialog(
+    size: Long?,
+    onExport: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val hasLogs = size != null && size > 0L
+    AlertDialog(
+        shape = RoundedCornerShape(26.dp),
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        tonalElevation = 0.dp,
+        modifier = Modifier.alertDialogGlassSurface(),
+        onDismissRequest = onDismiss,
+        title = { Text("崩溃日志", style = MaterialTheme.typography.headlineSmall) },
+        text = {
+            Text(
+                if (hasLogs) {
+                    "共 ${Formats.formatSize(size)}。导出为一个文本文件；清除不影响播放与设置。"
+                } else {
+                    "暂无日志。应用异常退出时才会记录。"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        confirmButton = {
+            // 破坏性动作放最右：与全站确认框「取消在左、确定在右」的扫读顺序一致
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassDialogButton(
+                    onClick = { onDismiss(); onExport() },
+                    enabled = hasLogs,
+                    tone = GlassButtonTone.Accent,
+                ) { Text("导出") }
+                GlassDialogButton(
+                    onClick = { onDismiss(); onClear() },
+                    enabled = hasLogs,
+                    tone = GlassButtonTone.Danger,
+                ) { Text("清除") }
+            }
+        },
+        dismissButton = {
+            GlassDialogButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+/** 三个可清理项。用枚举而不是三份布尔，免得同时弹出两个确认框 */private enum class ClearTarget(val title: String, val done: String) {
+    THUMBNAILS("清除视频封面缓存", "已清除封面缓存"),
+    CACHE("清除安装包与其他缓存", "已清除其他缓存"),
+    LOGS("清除崩溃日志", "已清除崩溃日志");
+
+    /** 为 0 时明说「没有」，不再拼出一个「（）」——formatSize(0) 是空串 */
+    fun message(parts: StorageParts?): String {
+        val size = parts?.let { p ->
+            when (this) {
+                THUMBNAILS -> p.thumbnails
+                CACHE -> p.cache
+                LOGS -> p.logs
+            }
+        }
+        if (size == 0L) {
+            return when (this) {
+                THUMBNAILS -> "当前没有可清除的封面缓存。"
+                CACHE -> "当前没有可清除的安装包与临时文件。"
+                LOGS -> "当前没有崩溃日志。"
+            }
+        }
+        val amount = if (size != null) "（${Formats.formatSize(size)}）" else ""
+        return when (this) {
+            THUMBNAILS -> "将删除全部已缓存的封面与时长信息$amount，下次浏览列表时会重新生成。"
+            CACHE -> "将删除下载过的安装包与临时解密文件$amount。正在下载的更新会被取消。"
+            LOGS -> "将删除全部崩溃日志$amount，不影响播放与设置。"
+        }
+    }
+}
+
+/**
+ * 顶部总占用。
+ *
+ * 只写两个数字：一共占了多少、其中多少可以立刻清掉。
+ * 不画环形图也不画进度条 —— 各家的「其他」口径都不一样，画出来反而要解释。
+ */
+@Composable
+private fun TotalCard(parts: StorageParts?) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius))
+            .padding(horizontal = 16.dp, vertical = 18.dp),
+    ) {
+        Text("应用占用", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (parts == null) "计算中…"
+            else if (parts.total > 0L) Formats.formatSize(parts.total) else "0 B",
+            style = MaterialTheme.typography.headlineSmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            if (parts == null) "正在统计各类文件"
+            else if (parts.reclaimable == 0L) "当前没有可以直接清理的内容"
+            else "其中 ${Formats.formatSize(parts.reclaimable)} 可以直接清理",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun StorageGroup(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        SectionLabel(title)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius), clipContent = true),
+        ) { content() }
+    }
+}
+
+/**
+ * 一行：标题、一句说明、右侧大小。
+ *
+ * 大小没算出来时右侧留空而不是写「0B」：0 和「还没算完」在用户眼里完全是两件事，
+ * 写成 0 会让人以为那里本来就没东西。
+ */
+@Composable
+private fun StorageRow(
+    title: String,
+    subtitle: String,
+    size: Long?,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .glassPressable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(3.dp))
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (size != null) {
+            Text(
+                // formatSize(0) 返回空串，右侧留白会像「还没算完」。为零明写「无」，
+                // 与确认框里「当前没有……」的说法一致。
+                if (size > 0L) Formats.formatSize(size) else "无",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}

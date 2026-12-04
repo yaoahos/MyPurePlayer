@@ -7,6 +7,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import com.yaoahos.mypureplayer.ui.components.flashClick
+import com.yaoahos.mypureplayer.ui.components.PullRefreshBox
+import com.yaoahos.mypureplayer.media.Thumbnails
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +73,7 @@ import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.components.ActionDivider
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.ActionRow
 import com.yaoahos.mypureplayer.ui.components.AdaptiveSheet
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
@@ -91,7 +94,10 @@ import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,6 +116,7 @@ fun HistoryScreen(navController: NavHostController) {
     // 搜索：与本地页/保险箱同一套交互，返回键先收搜索框再退出选择态
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
+    var refreshing by remember { mutableStateOf(false) }
     val selectedEntries = remember(history, selection.ids) {
         history.filter { selection.contains(it.id.toString()) }
     }
@@ -156,9 +163,9 @@ fun HistoryScreen(navController: NavHostController) {
             PageTopBar(
                 title = if (selection.active) "已选择 ${selection.count} 条" else "历史记录",
                 subtitle = when {
-                    selection.active -> "轻点勾选或取消 · 右上角可全选"
+                    selection.active -> "点击勾选或取消 · 右上角可全选"
                     query.isNotBlank() -> "找到 ${shown.size} 条记录"
-                    else -> "点按继续上次看到的位置"
+                    else -> "点击继续上次观看的位置"
                 },
                 onBack = {
                     if (selection.active) {
@@ -214,9 +221,28 @@ fun HistoryScreen(navController: NavHostController) {
                         SelectionAction(
                             Icons.AutoMirrored.Rounded.FormatListBulleted,
                             "加入列表",
-                            enabled = canAct,
+                            // 与「在文件夹中显示」同一套可用性判断：全部条目都够不着时
+                            // 直接置灰，避免点进去才弹「无法加入」。
+                            enabled = canAct && selectedEntries.any {
+                                FileLocation.unavailableReason(it.toStub()) == null
+                            },
                         ) {
-                            pendingAdd = selectedEntries.map { it.toStub() }
+                            // 先把已经够不着的条目筛掉：本地文件被删、SMB 服务器从配置里
+                            // 移除或路径落到共享目录外，加进列表都播不了，比直接说清楚更糟。
+                            val all = selectedEntries.map { it.toStub() }
+                            val alive = all.filter { FileLocation.unavailableReason(it) == null }
+                            if (alive.isEmpty()) {
+                                Alerts.error("所选视频的原文件均已不存在", Alerts.Title.FILE)
+                                scope.launchUi { Graph.history.pruneMissing() }
+                            } else {
+                                if (alive.size < all.size) {
+                                    Notice.warn(
+                                        "已跳过 ${all.size - alive.size} 个无法访问的视频",
+                                    )
+                                    scope.launchUi { Graph.history.pruneMissing() }
+                                }
+                                pendingAdd = alive
+                            }
                         },
                         // 找文件位置：进「更多」面板。串流地址没有目录，选中它时置灰。
                         SelectionAction(
@@ -235,7 +261,25 @@ fun HistoryScreen(navController: NavHostController) {
             }
         },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
+        PullRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                refreshing = true
+                scope.launchUi {
+                    // 和其他页面的下拉刷新一样：刷新数据、转圈、收圈后一句「已刷新」。
+                    // 这里只多一步——把之前失败的网络封面重新排队，界面与提示不另起一套。
+                    withContext(Dispatchers.IO) {
+                        Thumbnails.allowRetry(context, shown.map { it.toStub() })
+                        Thumbnails.resumeRemoteThumbs()
+                    }
+                    refreshing = false
+                }
+            },
+            // 与本地/网络/SMB 页一致：padding 给刷新容器本身，指示器落在标题栏下方。
+            // 之前 padding 只加在内层 Column 上，容器仍从屏幕顶端算起，圈就冒得比别页高。
+            modifier = Modifier.padding(padding).fillMaxSize(),
+        ) {
+        Column(Modifier.fillMaxSize()) {
             if (searchOpen) {
                 SearchField(
                     query = query,
@@ -288,6 +332,7 @@ fun HistoryScreen(navController: NavHostController) {
                     }
                 }
             }
+        }
         }
     }
 
@@ -502,7 +547,7 @@ private fun resume(
         // 不能按 0 起播改成同目录的第一条
         val queue = if (index >= 0) list else listOf(stub)
         Playback.playChecked(queue, index.coerceAtLeast(0), start) {
-            navController.navigate(Routes.PLAYER)
+            navController.openPlayer(stub)
         }
     }
 }

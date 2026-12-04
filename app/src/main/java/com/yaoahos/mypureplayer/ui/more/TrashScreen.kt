@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
@@ -59,6 +61,7 @@ import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.TrashEntry
 import com.yaoahos.mypureplayer.data.VideoItem
@@ -155,6 +158,17 @@ fun TrashScreen(navController: NavHostController) {
 
     LaunchedEffect(Unit) {
         Graph.trash.load()
+        // 先对账云同步恢复：系统相册把删掉的视频放回原处时，本地和回收站会各留
+        // 一份，必须在自动清理之前收敛，避免按保留期清掉了真正该留的那份。
+        Graph.local.scan(silent = true)
+        val restored = Graph.trash.reconcileCloudRestored(Graph.local.videos.value)
+        if (restored.removed > 0) {
+            message = if (restored.repeated) {
+                "该文件被云同步反复恢复到原位置，已移除回收站中的重复记录；请在相册中关闭云同步"
+            } else {
+                "已移除 ${restored.removed} 条由云同步恢复的重复记录，视频保留在原位置"
+            }
+        }
         // 自动清理放在「进入回收站页」而不是冷启动：冷启动时用户在别的页面，
         // 文件被悄悄删掉却不知道发生了什么；在这里清完能立刻给出提示，
         // 列表也已经刷新到清理后的样子。
@@ -162,8 +176,9 @@ fun TrashScreen(navController: NavHostController) {
         if (settings.trashAutoClean) {
             val result = Graph.trash.autoClean(settings.trashRetentionDays)
             if (result.removed > 0) {
-                message = "已自动清理 ${result.removed} 个超过 ${settings.trashRetentionDays} 天" +
+                val cleaned = "已自动清理 ${result.removed} 个超过 ${settings.trashRetentionDays} 天" +
                     "的视频，释放 ${Formats.formatSize(result.freedBytes)}"
+                message = if (message.isNullOrBlank()) cleaned else "$message；$cleaned"
             }
         }
     }
@@ -217,7 +232,9 @@ fun TrashScreen(navController: NavHostController) {
             source = MediaSource.LOCAL,
             durationMs = entry.durationMs,
             sizeBytes = entry.sizeBytes,
-            dateModified = entry.deletedAt,
+            // 优先显示文件原本的修改时间；旧条目没记录时才退回删除时间。
+            // 用删除时间会让「回收站里看一眼信息」得到的日期全是删除当天。
+            dateModified = entry.originalModified.takeIf { it > 0L } ?: entry.deletedAt,
             folderName = entry.originalFolderName,
             folderKey = "trash",
             width = entry.width,
@@ -266,6 +283,9 @@ fun TrashScreen(navController: NavHostController) {
     fun restoreEntries(targets: List<TrashEntry>) {
         if (targets.isEmpty()) return
         launchUi {
+            // 全选几十项时恢复要挪文件、重扫媒体库，前后得几秒；先写一行「正在…」，
+            // 否则点完确认框页面毫无变化，看起来像没响应（与删除卡死是同一类观感问题）
+            message = if (targets.size == 1) "正在恢复：${targets.first().fileName}" else "正在恢复 ${targets.size} 项…"
             try {
                 // 交给仓储层批量做：逐条调用的话，每条都要等媒体库回调、重扫本地库、
                 // 重写历史 —— 全选几十项恢复会串行等十几秒
@@ -289,7 +309,7 @@ fun TrashScreen(navController: NavHostController) {
 
     val shown = remember(entries, sortKey, ascending, query) {
         val comparator: Comparator<TrashEntry> = when (sortKey) {
-            SortKey.NAME -> compareBy { it.fileName.lowercase() }
+            SortKey.NAME -> compareBy(NaturalOrder) { it.fileName }
             SortKey.DATE -> compareBy { it.deletedAt }
             SortKey.DURATION -> compareBy { it.durationMs }
             SortKey.SIZE -> compareBy { it.sizeBytes }
@@ -313,7 +333,7 @@ fun TrashScreen(navController: NavHostController) {
                 // 只说明"这里是什么"，不再报数量、不再教怎么点：
                 // 条目数在每张卡片上有，操作方式点一下就知道，标题下面塞两行提示只会变成噪音。
                 subtitle = when {
-                    selection.active -> "轻点勾选或取消 · 右上角可全选"
+                    selection.active -> "点击勾选或取消 · 右上角可全选"
                     query.isNotBlank() -> "找到 ${shown.size} 项"
                     // 回收站只处理本机文件：网络共享上的视频没有本地路径，删除走的是
                     // 服务器自己那一套，不会进这里。之前写「本地 / 群晖」是把注释里的
@@ -567,6 +587,8 @@ fun TrashScreen(navController: NavHostController) {
             onConfirm = {
                 deleteTarget = null
                 launchUi {
+                    // 真删文件（清空时还要扫多个卷的残留），先给一行反馈再动手
+                    message = "正在彻底删除…"
                     Graph.trash.deletePermanently(targets)
                     message = if (targets.size == 1) "已彻底删除" else "已彻底删除 ${targets.size} 项"
                     selection.exit()
@@ -585,6 +607,7 @@ fun TrashScreen(navController: NavHostController) {
             onConfirm = {
                 confirmClear = false
                 launchUi {
+                    message = "正在清空回收站…"
                     val left = Graph.trash.clear()
                     // 有删不掉的要如实说：说「已清空」而这些条目下次启动又冒出来，
                     // 会让用户以为清空功能坏了
@@ -616,15 +639,17 @@ private fun trashVideoMeta(entry: TrashEntry): String = buildString {
 /** 一天的毫秒数，保留期按自然日算 */
 private const val DAY_MS = 24L * 3600_000L
 
+/** 详情里的时间戳统一格式，避免创建时间与删除时间两行写法不一致 */
+private fun formatTime(ms: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+
 /**
  * 缩略图左上角的保留期角标：还能在回收站里放几天。
  *
  * 只写「30天」「已超期」，不写「剩余」—— 卡片空间小，两个字换不来额外信息。
  * 数字与「天」之间不留空格：角标是紧贴缩略图的一行小字，空格会让它显得松、还容易被折行。
  *
- * 显示的是**保留期**而不是「到期就删」的承诺：自动清理要求「超过保留天数
- * 且总量超出阈值」两个条件同时成立才动手，只超天数不会被清。所以超期时说「已超期」，
- * 不说「今天删除」——后者会让用户以为不腾空间也会丢文件。
+ * 显示的是**保留期**：自动清理开启后，超过保留天数的条目会在下次启动时被清掉。
  *
  * 剩余按自然日向上取整：删除后 23 小时显示「1天」，不会一删就变成 0 天。
  */
@@ -644,8 +669,7 @@ private fun retentionBadge(entry: TrashEntry, retentionDays: Int): Pair<String, 
  */
 @Composable
 private fun TrashInfoDialog(entry: TrashEntry, onDismiss: () -> Unit) {
-    val deletedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-        .format(Date(entry.deletedAt))
+    val deletedAt = formatTime(entry.deletedAt)
     AlertDialog(
         shape = RoundedCornerShape(26.dp),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -654,9 +678,15 @@ private fun TrashInfoDialog(entry: TrashEntry, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         title = { Text("视频详情") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 字段名与顺序对齐本地视频的「视频详情」（MediaDialogs）：位置 → 大小 → 时长
+            // → 分辨率 → 时间。两处弹窗长得一样、顺序却不同，用户会以为看的是两个不同的东西。
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 InfoRow("名称", entry.fileName)
                 InfoRow("原位置", entry.originalPath.substringBeforeLast('/', ""), copyable = true)
+                InfoRow("大小", Formats.formatSize(entry.sizeBytes))
                 InfoRow(
                     "时长",
                     if (entry.durationMs > 0L) Formats.formatDuration(entry.durationMs) else "未知",
@@ -666,7 +696,12 @@ private fun TrashInfoDialog(entry: TrashEntry, onDismiss: () -> Unit) {
                     if (entry.width > 0 && entry.height > 0) "${entry.width} × ${entry.height}"
                     else "未知",
                 )
-                InfoRow("大小", Formats.formatSize(entry.sizeBytes))
+                // 文件日期用删除前记下的 mtime：Android 没有可靠的「创建时间」API，
+                // 文件管理器里看到的「日期」也是它。旧条目没记（0）就显示未知，不拿删除时间顶替。
+                InfoRow(
+                    "创建时间",
+                    if (entry.originalModified > 0L) formatTime(entry.originalModified) else "未知",
+                )
                 InfoRow("删除时间", deletedAt)
             }
         },

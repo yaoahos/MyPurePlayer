@@ -71,6 +71,17 @@ object PageMotion {
     val PlayerFadeOut = tween<Float>(durationMillis = 200, easing = Easing)
 
     /**
+     * 播放页退出时整页的收缩比例与时长。
+     *
+     * 只在「退出前抓到了最后一帧」时使用：那时画面已经从 SurfaceView 换成普通位图，
+     * 整页可以像普通页面一样缩放，观感是"画面收回列表"，而不是一块图层原地淡掉
+     * 还在合成器里留半帧。没抓到帧就退回纯淡出 —— 缩放会把不跟变换的 SurfaceView
+     * 甩在后面，看起来更糟。
+     */
+    const val PLAYER_EXIT_SCALE = 0.88f
+    val PlayerExitScaleSpec = tween<Float>(durationMillis = 240, easing = Easing)
+
+    /**
      * 播放页内部控制条（顶栏 / 底栏 / 中央播放键 / 加载圈）的淡入淡出。
      *
      * 不能直接用 `fadeIn()` / `fadeOut()` 的默认 spring：它的退出尾巴没有明确终点，

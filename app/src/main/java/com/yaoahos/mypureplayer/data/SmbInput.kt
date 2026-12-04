@@ -15,11 +15,14 @@ package com.yaoahos.mypureplayer.data
  */
 object SmbInput {
 
-    data class Parsed(val host: String, val share: String)
+    const val DEFAULT_PORT = 445
+
+    /** [port] 未填写时是 SMB 默认的 445；填了 `host:1000` 就用 1000。 */
+    data class Parsed(val host: String, val share: String, val port: Int = DEFAULT_PORT)
 
     fun parse(raw: String): Parsed {
         var s = raw.trim().replace('\u3000', ' ').trim().trim('"', '\'').trim()
-        if (s.isEmpty()) return Parsed("", "")
+        if (s.isEmpty()) return Parsed("", "", DEFAULT_PORT)
 
         // 协议前缀（大小写都认）
         val lower = s.lowercase()
@@ -50,19 +53,33 @@ object SmbInput {
         if (at >= 0) s = authority.substring(at + 1) + rest
 
         s = s.trim('/')
-        if (s.isEmpty()) return Parsed("", "")
+        if (s.isEmpty()) return Parsed("", "", DEFAULT_PORT)
 
         val parts = s.split('/').filter { it.isNotBlank() }
-        // SMB 客户端不走自定义端口，这里把 :445 之类切掉；
-        // 但 IPv6 地址本身含冒号（fe80::1 / [fe80::1]:445），不能一刀切，否则会被截成 fe80。
+        // authority 段可能带端口：host:1000 / [fe80::1]:1000。
+        // 不填端口就按 445，填了就按填的走 —— 不能像以前那样直接切掉。
+        // IPv6 裸地址本身含冒号（fe80::1），只有两段以上才当 host:port 拆。
         val hostPart = parts.firstOrNull().orEmpty().trim()
-        val host = when {
-            hostPart.startsWith("[") -> hostPart.substringAfter('[').substringBefore(']')
-            hostPart.count { it == ':' } >= 2 -> hostPart
-            else -> hostPart.substringBefore(':')
-        }.trim()
+        var host = hostPart
+        var port = DEFAULT_PORT
+        if (hostPart.startsWith("[")) {
+            // [fe80::1]:1000 或 [fe80::1]
+            host = hostPart.substringAfter('[').substringBefore(']')
+            val after = hostPart.substringAfter(']', "")
+            if (after.startsWith(":")) {
+                port = after.drop(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PORT
+            }
+        } else if (hostPart.count { it == ':' } == 1) {
+            val h = hostPart.substringBefore(':')
+            val p = hostPart.substringAfter(':').toIntOrNull()
+            if (p != null && p in 1..65535) {
+                host = h
+                port = p
+            }
+        }
+        host = host.trim()
         val share = parts.drop(1).joinToString("/").trim()
-        return Parsed(host, share)
+        return Parsed(host, share, port)
     }
 
     private val IP_WITH_TAIL = Regex("""^(\d{1,3}(?:\.\d{1,3}){3})([A-Za-z0-9_\-\u4e00-\u9fa5].*)$""")
@@ -80,6 +97,6 @@ object SmbInput {
         val ip = hit.groupValues[1]
         val tail = hit.groupValues[2].trim().trim('/')
         if (tail.isBlank()) return null
-        return Parsed(ip, tail)
+        return Parsed(ip, tail, DEFAULT_PORT)
     }
 }

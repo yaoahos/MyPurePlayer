@@ -80,7 +80,7 @@ object SmbClient {
             // 拿这种「死连接」去做读写，要等满读写超时（几十秒）才抛 TransportException，
             // 表现就是历史里点开视频转圈很久。取用时先探活，死的直接换一条。
             val stale = conn
-            val fresh = SmbConnection.open(server)
+            val fresh = openTracked(server)
             val raced = if (stale == null) {
                 map.putIfAbsent(key, fresh)
             } else if (map.replace(key, stale, fresh)) {
@@ -97,27 +97,43 @@ object SmbClient {
             }
         }
         return try {
-            block(conn)
-        } catch (t: Throwable) {
-            if (!isTransportFailure(t)) throw t
-            Log.w("SmbClient", "连接失效，重建一次：${server.host}", t)
-            // 原子替换：两个线程同时重建时只有 replace 成功的那条进 map，
-            // 输家关掉自己新建的连接，改用赢家那条 —— 否则先建的那条会永久泄漏。
-            val fresh = SmbConnection.open(server)
-            if (map.replace(key, conn, fresh)) {
-                runCatching { conn.close() }
-                block(fresh)
-            } else {
-                runCatching { fresh.close() }
-                val winner = map[key] ?: run {
-                    // 极端情况：赢家刚建完又被第三个线程移走。兜底重建一条
-                    val again = SmbConnection.open(server)
-                    map[key] = again
-                    again
+            val result = try {
+                block(conn)
+            } catch (t: Throwable) {
+                if (!isTransportFailure(t)) throw t
+                Log.w("SmbClient", "连接失效，重建一次：${server.host}", t)
+                // 原子替换：两个线程同时重建时只有 replace 成功的那条进 map，
+                // 输家关掉自己新建的连接，改用赢家那条 —— 否则先建的那条会永久泄漏。
+                val fresh = openTracked(server)
+                if (map.replace(key, conn, fresh)) {
+                    runCatching { conn.close() }
+                    block(fresh)
+                } else {
+                    runCatching { fresh.close() }
+                    val winner = map[key] ?: run {
+                        // 极端情况：赢家刚建完又被第三个线程移走。兜底重建一条
+                        val again = openTracked(server)
+                        map[key] = again
+                        again
+                    }
+                    block(winner)
                 }
-                block(winner)
             }
+            // 只要有一次业务操作成功，就说明当前凭据可用，先前的失败结论作废。
+            authFailures.remove(server.id)
+            result
+        } catch (t: Throwable) {
+            recordAuthFailure(server, t)
+            throw t
         }
+    }
+
+    /** 建连失败也算认证结论：smbj 的 authenticate() 在 open() 内部就抛了。 */
+    private fun openTracked(server: SmbServer): SmbConnection = try {
+        SmbConnection.open(server)
+    } catch (t: Throwable) {
+        recordAuthFailure(server, t)
+        throw t
     }
 
     private fun isTransportFailure(t: Throwable): Boolean {
@@ -159,6 +175,24 @@ object SmbClient {
     fun cachedList(server: SmbServer, path: String): List<SmbEntry>? =
         dirCache[server.id to normalizeDir(path)]?.entries
 
+    /**
+     * 最近一次认证失败的结论，按服务器 id 记。
+     *
+     * 历史/播放列表里的网络条目只存配置，不存「当时有没有连上」。账号密码被改掉后，
+     * 点「加入列表」或「在文件夹中显示」会先跳到目录页、再在那里报错退回 —— 用户
+     * 看到的是白跑一趟。这里把探测到的认证失败记下来，让这些入口在动手前就能拦下；
+     * 一旦配置更新（[invalidate]）或任一次连接成功，记录立刻作废。
+     */
+    private val authFailures = ConcurrentHashMap<Long, String>()
+
+    /** 这台服务器是否已知认证失败；null 表示没有明确结论。 */
+    fun knownAuthFailure(serverId: Long): String? = authFailures[serverId]
+
+    private fun recordAuthFailure(server: SmbServer, t: Throwable) {
+        if (!SmbErrors.isAuthFailure(t)) return
+        authFailures[server.id] = SmbErrors.headline(t)
+    }
+
     /** 服务器信息变更后清掉连接与各类缓存 */
     fun invalidate(serverId: Long) {
         connections.keys.filter { it.id == serverId }.forEach { connections.remove(it)?.close() }
@@ -166,6 +200,7 @@ object SmbClient {
             .forEach { previewConnections.remove(it)?.close() }
         dirCache.keys.filter { it.first == serverId }.forEach { dirCache.remove(it) }
         previewHandles.keys.filter { it.startsWith("$serverId|") }.forEach { evictPreviewHandle(it) }
+        authFailures.remove(serverId)
     }
 
     fun normalizeDir(path: String): String {
@@ -178,6 +213,10 @@ object SmbClient {
         path: String,
         force: Boolean = false,
     ): List<SmbEntry> = withContext(Dispatchers.IO) {
+        // 先判有没有局域网：断网时任何请求都只能等 SYN 超时（Android 上 20~130 秒），
+        // 而结论在发起前就已经确定。放在缓存之前，是为了让「刷新」也立刻给出
+        // 「未连接网络」而不是继续用一份已经不可能刷新的旧列表。
+        if (!NetworkState.hasLan()) throw NoLanException()
         val cacheKey = server.id to normalizeDir(path)
         if (!force) {
             dirCache[cacheKey]?.let {
@@ -207,7 +246,7 @@ object SmbClient {
                 )
             }.getOrNull()
         }
-            .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+            .sortedWith(compareBy<SmbEntry>({ !it.isDirectory }).thenBy(NaturalOrder) { it.name })
         dirCache[cacheKey] = CachedDir(out, System.currentTimeMillis())
         out
     }
@@ -230,6 +269,87 @@ object SmbClient {
                 throw SmbFailure("这不是一个共享里的文件：$url")
             }
             withConnection(server, preview = true) { it.openReader(loc).close() }
+        }
+    }
+
+    /**
+     * 带时限的 [probe]：点击播放之前的预检。
+     *
+     * 起播预检必须给用户一个明确答复，但又不能被半死不活的连接按到几十秒：
+     * 超过 [timeoutMs] 一律当「判断不了」放行（返回 null），真正的打不开仍由播放页说明。
+     * 返回 `Result.success` 表示文件确实能打开；`Result.failure` 是确定的失败
+     * （账号/密码错、没有权限、文件已删除），调用方据此在列表页顶部提示、不进入播放页。
+     *
+     * 用独立线程 + join 而不是 `withTimeoutOrNull`：smbj 的连接/读写在阻塞调用里，
+     * 协程超时只在下一个挂起点才生效，等不到它。
+     */
+    fun probeBounded(server: SmbServer, url: String, timeoutMs: Long = 2_500L): Result<Unit>? {
+        var result: Result<Unit>? = null
+        val worker = kotlin.concurrent.thread(name = "smb-play-probe", isDaemon = true) {
+            result = kotlinx.coroutines.runBlocking { probe(server, url) }
+        }
+        worker.join(timeoutMs)
+        return if (worker.isAlive) null else result
+    }
+
+    /**
+     * 起播前的存在性校验（阻塞版，跑在播放器加载线程上）。
+     *
+     * 只回答一个问题：这个文件现在还在共享里吗？
+     *  - true  = 在，正常播；
+     *  - false = 确定不在（被删、改名、移走），调用方应当拦下并提示；
+     *  - null  = 判断不了（服务器没响应、断网、权限不足），照常播，
+     *            真正的打不开由播放页的错误态说明。
+     *
+     * 为什么必须有这一步：SMB 允许删除一个还有打开句柄的文件，服务器只把它标成
+     * delete-on-close，内容继续可读。应用会把播放句柄缓存在池子里，于是「列表没刷新
+     * 时就还能把已删除的视频完整播完」——用户的观感就是「文件删了还能播」。
+     *
+     * 走**播放连接**而不是预览连接：命中已有连接时只要一次 QUERY_INFO，
+     * 不会因为这里多建一条 TCP 让人等上十几秒。
+     */
+    fun existsNow(server: SmbServer, url: String): Boolean? = try {
+        val loc = SmbPath.split(nativeUrl(url))
+        withConnection(server, preview = false) { it.fileExists(loc) }
+    } catch (t: Throwable) {
+        // 名称找不到也是「确定不在」：某些服务器把请求转发给后端存储时会以异常形式返回
+        if (SmbErrors.isNotFound(t)) false else null
+    }
+
+    /**
+     * 带时限的 [existsNow]：超过 [timeoutMs] 一律当「判断不了」放行。
+     *
+     * 这一步站在起播的关键路径上。网络正常时它就是一次 QUERY_INFO（个位数毫秒），
+     * 但连接半死不活时（NAS 休眠、Wi-Fi 漫游）一次读写可能等满 60 秒——
+     * 那比「删掉的文件还能播」难受得多。所以宁可放过一个幽灵文件，
+     * 也不能让正常视频卡在起播页。
+     */
+    fun existsNowBounded(server: SmbServer, url: String, timeoutMs: Long = 1_500L): Boolean? {
+        var result: Boolean? = null
+        val worker = kotlin.concurrent.thread(
+            name = "smb-exists-check",
+            isDaemon = true,
+        ) { result = existsNow(server, url) }
+        // join 返回即建立 happens-before，result 的写入对当前线程可见
+        worker.join(timeoutMs)
+        return if (worker.isAlive) null else result
+    }
+
+    /**
+     * 某个文件已被确认不在服务器上：把它所在目录的列表缓存作废。
+     *
+     * 列表页拿着的是 `list()` 的缓存（默认 5 分钟），不清掉的话用户从「文件不存在」
+     * 的播放页退回来，那条幽灵条目还在，再点一次还是同样的错误。作废之后回到列表
+     * 会重新列一次，条目自然消失。
+     */
+    fun forgetParentDir(server: SmbServer, url: String) {
+        runCatching {
+            val loc = SmbPath.split(nativeUrl(url))
+            val parent = loc.path.substringBeforeLast('/', "")
+            val key = server.id to normalizeDir(
+                SmbPath.join(hostOf(server), SmbPath.Loc(loc.share, parent)),
+            )
+            dirCache.remove(key)
         }
     }
 
@@ -307,7 +427,7 @@ object SmbClient {
             withConnection(server, preview = false) { it.isAlive }
             SmbProbe(
                 emptyList(),
-                hint = "已连上服务器；请在「默认共享目录」里填共享名（如 media）—— SMB 协议不提供共享列表",
+                hint = "已连上服务器，请填写共享名",
             )
         }.recoverCatching { e ->
             // 失败时补一次分层探测，让提示能指出是解析、端口还是认证的问题
@@ -334,7 +454,7 @@ object SmbClient {
                     serverId = server.id,
                 )
             }
-            .sortedBy { it.fileName.lowercase() }
+            .sortedWith(compareBy(NaturalOrder) { it.fileName })
     }
 
     /**
@@ -426,7 +546,23 @@ object SmbClient {
      * 而侧车封面探测一口要试好几个文件名 —— 一屏二十张卡片光是「找封面」
      * 就能打上百次请求。这里按 URL 复用句柄，只做偏移读。
      */
-    private class PreviewHandle(val reader: SmbRandomReader, var lastAccess: Long)
+    /**
+     * 一个预览句柄。
+     *
+     * [lock] 是**这条句柄自己的**读锁，不是全局锁：`SmbRandomReader` 是一次
+     * seek + read 的流式游标，同一条句柄不能并发用，但不同文件之间完全互不相干。
+     *
+     * 旧实现用一把全局 `previewLock` 把「seek + 读 4MB」整段锁住，于是一屏二十张卡
+     * 的时长探测（256KB）要排在两路 4MB 抽帧后面，逐个跑完才轮到自己 ——
+     * 用户看到的就是「缩略图和时长都出来得极慢，但播放本身很流畅」（播放走的是
+     * 独立的数据源，不经过这里）。改成按句柄加锁后，不同文件的读可以真正并行。
+     */
+    private class PreviewHandle(
+        val reader: SmbRandomReader,
+        var lastAccess: Long,
+        val lock: Any = Any(),
+        @Volatile var busy: Boolean = false,
+    )
     private val previewHandles = ConcurrentHashMap<String, PreviewHandle>()
     private val previewLock = Any()
 
@@ -439,36 +575,47 @@ object SmbClient {
 
     private fun previewHandleKey(server: SmbServer, url: String) = "${server.id}|$url"
 
-    private fun previewHandle(server: SmbServer, url: String): SmbRandomReader = synchronized(previewLock) {
-        val now = System.currentTimeMillis()
-        val itr = previewHandles.entries.iterator()
-        while (itr.hasNext()) {
-            val e = itr.next()
-            if (now - e.value.lastAccess > PREVIEW_IDLE_MS) {
-                runCatching { e.value.reader.close() }
-                itr.remove()
+    /**
+     * 取一条句柄并标记为「占用中」。
+     *
+     * 淘汰只挑没人用的句柄：旧实现用全局锁保证「不会关掉正在读的那条」，
+     * 锁拆细之后就得显式看 [PreviewHandle.busy]，否则并发读 A 的时候
+     * 另一路为了给 B 腾位置会把 A 的句柄关掉，A 当场抛异常。
+     */
+    private fun acquirePreviewHandle(server: SmbServer, url: String): PreviewHandle =
+        synchronized(previewLock) {
+            val now = System.currentTimeMillis()
+            val itr = previewHandles.entries.iterator()
+            while (itr.hasNext()) {
+                val e = itr.next()
+                if (!e.value.busy && now - e.value.lastAccess > PREVIEW_IDLE_MS) {
+                    runCatching { e.value.reader.close() }
+                    itr.remove()
+                }
             }
+            val key = previewHandleKey(server, url)
+            previewHandles[key]?.let {
+                it.lastAccess = now
+                it.busy = true
+                return it
+            }
+            // 超上限：先把最久没碰过、且当前没人用的关掉，再建新的。
+            while (previewHandles.size >= PREVIEW_MAX_HANDLES) {
+                val oldest = previewHandles.entries
+                    .filter { !it.value.busy }
+                    .minByOrNull { it.value.lastAccess } ?: break
+                runCatching { oldest.value.reader.close() }
+                previewHandles.remove(oldest.key)
+            }
+            val reader = randomAccessPreview(server, url)
+            PreviewHandle(reader, now, busy = true).also { previewHandles[key] = it }
         }
-        val key = previewHandleKey(server, url)
-        previewHandles[key]?.let {
-            it.lastAccess = now
-            return it.reader
-        }
-        // 超上限：先把最久没碰过的关掉，再建新的。
-        // 读操作全程在同一把锁里，所以不会出现「正在读的句柄被关掉」。
-        while (previewHandles.size >= PREVIEW_MAX_HANDLES) {
-            val oldest = previewHandles.entries.minByOrNull { it.value.lastAccess } ?: break
-            runCatching { oldest.value.reader.close() }
-            previewHandles.remove(oldest.key)
-        }
-        val reader = randomAccessPreview(server, url)
-        previewHandles[key] = PreviewHandle(reader, now)
-        reader
-    }
 
     private fun evictPreviewHandle(key: String) {
         val entry = synchronized(previewLock) { previewHandles.remove(key) } ?: return
-        runCatching { entry.reader.close() }
+        // 另一个线程正在这条句柄上读时不能直接 close：会把它当场打断。
+        // 从表里摘掉已经足够 —— 下一次请求会新建一条，这条等它读完自己退出。
+        if (!entry.busy) runCatching { entry.reader.close() }
     }
 
     /**
@@ -483,21 +630,25 @@ object SmbClient {
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (length <= 0) return@withContext null
         runCatching {
-            val reader = previewHandle(server, url)
-            synchronized(previewLock) {
-                reader.seek(position)
-                val buffer = ByteArray(length)
-                var off = 0
-                while (off < length) {
-                    val read = reader.read(buffer, off, length - off)
-                    if (read <= 0) break
-                    off += read
+            val handle = acquirePreviewHandle(server, url)
+            try {
+                synchronized(handle.lock) {
+                    handle.reader.seek(position)
+                    val buffer = ByteArray(length)
+                    var off = 0
+                    while (off < length) {
+                        val read = handle.reader.read(buffer, off, length - off)
+                        if (read <= 0) break
+                        off += read
+                    }
+                    when {
+                        off <= 0 -> null
+                        off == length -> buffer
+                        else -> buffer.copyOf(off)
+                    }
                 }
-                when {
-                    off <= 0 -> null
-                    off == length -> buffer
-                    else -> buffer.copyOf(off)
-                }
+            } finally {
+                handle.busy = false
             }
         }.onFailure {
             Log.w("SmbClient", "readRange failed: $url @$position+$length")

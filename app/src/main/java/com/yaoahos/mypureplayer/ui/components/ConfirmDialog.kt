@@ -51,6 +51,8 @@ fun ConfirmDialog(
     onDismiss: () -> Unit,
     dismissText: String = "取消",
     destructive: Boolean = false,
+    /** 没有可处理的内容时（例如 0 字节的缓存）把确认按钮置灰，而不是让用户点进一个空操作 */
+    confirmEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val host = LocalAppOverlayHost.current
@@ -62,6 +64,7 @@ fun ConfirmDialog(
                 confirmText = confirmText,
                 dismissText = dismissText,
                 destructive = destructive,
+                confirmEnabled = confirmEnabled,
                 modifier = modifier,
                 onConfirm = onConfirm,
                 onDismiss = onDismiss,
@@ -82,6 +85,7 @@ fun ConfirmDialog(
             GlassButton(
                 text = confirmText,
                 onClick = onConfirm,
+                enabled = confirmEnabled,
                 tone = if (destructive) GlassButtonTone.Danger else GlassButtonTone.Accent,
             )
         },
@@ -99,6 +103,7 @@ private fun ConfirmBody(
     confirmText: String,
     dismissText: String,
     destructive: Boolean,
+    confirmEnabled: Boolean,
     modifier: Modifier,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
@@ -156,6 +161,7 @@ private fun ConfirmBody(
                     GlassButton(
                         text = confirmText,
                         onClick = onConfirm,
+                        enabled = confirmEnabled,
                         tone = if (destructive) GlassButtonTone.Danger else GlassButtonTone.Accent,
                     )
                 }

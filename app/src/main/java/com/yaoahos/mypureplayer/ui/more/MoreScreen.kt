@@ -39,6 +39,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.ui.MainScaffold
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.appGlass
 import com.yaoahos.mypureplayer.ui.components.appGlassSurface
@@ -72,38 +73,38 @@ fun MoreScreen(navController: NavHostController) {
             MoreRow(
                 icon = Icons.Rounded.Settings,
                 title = "设置",
-                subtitle = "外观、播放、缓存",
-                onClick = { navController.navigate(Routes.SETTINGS) },
+                subtitle = "外观、播放、存储",
+                onClick = { navController.navigateOnce(Routes.SETTINGS) },
             )
             MoreRow(
                 icon = Icons.Rounded.History,
                 title = "历史记录",
                 subtitle = "继续上次观看到的位置",
-                onClick = { navController.navigate(Routes.HISTORY) },
+                onClick = { navController.navigateOnce(Routes.HISTORY) },
             )
             MoreRow(
                 icon = Icons.Rounded.DeleteOutline,
                 title = "回收站",
                 subtitle = "删除的视频先放这里，可恢复或彻底删除",
-                onClick = { navController.navigate(Routes.TRASH) },
+                onClick = { navController.navigateOnce(Routes.TRASH) },
             )
             MoreRow(
                 icon = Icons.Rounded.Shield,
                 title = "保险箱",
                 subtitle = "密码或指纹进入，加密隐藏视频",
-                onClick = { navController.navigate(Routes.VAULT) },
+                onClick = { navController.navigateOnce(Routes.VAULT) },
             )
             MoreRow(
                 icon = Icons.Rounded.Podcasts,
                 title = "串流",
-                subtitle = "新建 http / https / rtsp / rtsps 串流地址",
-                onClick = { navController.navigate(Routes.STREAMS) },
+                subtitle = "添加网络视频地址",
+                onClick = { navController.navigateOnce(Routes.STREAMS) },
             )
             MoreRow(
                 icon = Icons.Rounded.Info,
                 title = "关于",
                 subtitle = "版本、权限说明与开源协议",
-                onClick = { navController.navigate(Routes.ABOUT) },
+                onClick = { navController.navigateOnce(Routes.ABOUT) },
             )
 
             Spacer(Modifier.height(16.dp))
@@ -168,16 +169,16 @@ fun MoreRow(
         modifier = Modifier
             .fillMaxWidth()
             .mediaCardOutline()
-            // 与设置/关于同一套按压反馈：关掉 M3 的矩形波纹，改用同圆角的淡色片
-            .glassPressable(onClick = onClick)
+            // 与卡片同半径（20dp）：默认 14dp 的按压片在四个角盖不满，
+            // 会露出下面那圈 1dp 白色描边的残弧。
+            .glassPressable(radius = com.yaoahos.mypureplayer.ui.components.PageMetrics.CardRadius, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             Modifier
                 .size(42.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(appGlass().tintSoft),
+                .background(appGlass().tintSoft, RoundedCornerShape(14.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)

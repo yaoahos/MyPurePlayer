@@ -274,8 +274,12 @@ fun appGlass(): AppGlassColors {
                 bar = mixToLuminance(cs.background, tint, 0.820f).copy(alpha = 0.84f),
                 barEdge = Color.White.copy(alpha = 0.95f),
                 barLine = tint.copy(alpha = 0.24f),
-                borderTop = Color.White.copy(alpha = 0.85f),
-                borderBottom = tint.copy(alpha = 0.20f),
+                // 描边再明确一档：真机（Xiaomi 15 Pro，暖色主题）上卡片与页面底色
+                // 只差 1~2 个亮度码，分组卡的上下边界几乎看不出来，几行文字像直接
+                // 浮在页面上。面色不动（仍是同一族最浅的一层玻璃），只把下沿的暗线
+                // 从 0.20 提到 0.26、上沿的高光从 0.85 提到 0.92。
+                borderTop = Color.White.copy(alpha = 0.92f),
+                borderBottom = tint.copy(alpha = 0.26f),
                 // 悬浮按钮：比卡片（0.852）、栏位（0.820）再深半档，
                 // 但仍然是同一族的浅玻璃 —— 靠 accent 的图标把它顶成主操作，
                 // 而不是把整块压成深色圆片（用户第 19 轮："背景颜色太深、没有玻璃质感"）
@@ -602,6 +606,18 @@ fun Modifier.appGlassSurface(
      * 与 [tinted] 同时给出时**以 tinted 为准**，选中态不会被面色盖掉。
      */
     fillOverride: Color? = null,
+    /**
+     * 是否把子内容裁进本形状。
+     *
+     * 只给「分组容器」开：容器里每一行都有自己的按压片/高亮片，而它们的圆角
+     * （12~14dp）比容器圆角（20dp）小，四个角上会露出一弯月牙 —— 深色主题下
+     * 尤其明显，看起来像「圆角之外又多出一段边框」。
+     *
+     * 不给列表卡默认开：`clip` 会为每个节点建一个离屏层，一屏二三十张卡就是
+     * 二三十次图层分配（本机实测每层约 7ms），进入目录直接掉几百毫秒。
+     * 分组容器一页只有四五个，一次性成本可以接受。
+     */
+    clipContent: Boolean = false,
 ): Modifier {
     val glass = appGlass()
     // 选中态优先：tinted 表示「当前生效的那一项」，不能被 fillOverride（普通面色）盖掉 ——
@@ -612,30 +628,10 @@ fun Modifier.appGlassSurface(
         strong -> glass.panelStrong
         else -> glass.panel
     }
-    // 光从上面来：片体顶端受光、向下渐暗。
-    // 一块**单一色值**的半透明矩形不管多透明都像塑料片；玻璃之所以像玻璃，
-    // 是因为片体自身的亮度不是均匀的 —— 上沿亮、下沿沉。
     val topLight = if (glass.isDark) 0.11f else 0.16f
     val bottomLight = if (glass.isDark) 0.03f else 0.05f
 
-    // 面色 + 竖向受光，合成一张 **1×256** 的小图再缩放铺满卡片。
-    //
-    // 原来这里是三层 `background`：一层实色、两遍整卡面积的渐变混合。单张卡片看不出来，
-    // 但设置页 / 关于页是"整页都是卡片"，加起来等于每帧多刷两张全屏渐变 ——
-    // 页背景改成预渲染贴图之后，这几层就成了剩下的主要开销（返回设置 26ms vs 返回历史 17ms，
-    // 差别就是卡片数量）。
-    //
-    // 只留竖向这一层，斜向高光已删（原来是 96×96 里一道左上→右下的 45° 白纱，深色 0.07 / 浅色 0.13）。
-    //
-    // 理由不是"它很显眼"，而是它与竖向那层**没法用同一种画法消掉**：
-    // 竖向光只沿 y 走，贴图可以压到 1 像素宽，横向必然均匀；
-    // 斜光沿对角线走，必须二维贴图，而 8bit 只有 255 级 alpha，
-    // 0.07 摊成 18 级色阶、落在卡片对角线上（1020×270 的卡片对角线约 1055px），
-    // 就是 17 条法向宽约 59px、每级差 1 个亮度码的 45° 斜带 —— 幅度低、但在纯色卡面上
-    // 正好是「看不出是什么、只觉得不干净」的那一类伪影，和页底那排竖纹同源。
-    // 它本来只值 1 个亮度码的观感，删掉后肉眼几乎无差，玻璃感靠上下明暗差 + 描边继续表达。
-    //
-    // 顺带：贴图从 96×96×4B = 36KB 降到 1×256×4B = 1KB，24 条 LRU 从 864KB 降到 24KB。
+    // 面色 + 竖向受光，预渲染成 1×256 贴图再缩放铺满（原版做法，按要求还原）。
     val tile = androidx.compose.runtime.remember(fill, glass.isDark, topLight, bottomLight) {
         cachedSurfaceTile(fill, topLight, bottomLight)
     }
@@ -658,8 +654,8 @@ fun Modifier.appGlassSurface(
         // 不建图层、不做整卡离屏渲染，视觉完全一致（同样的形状、同样的渐变色）。
         .drawWithCache {
             val outline = shape.createOutline(size, layoutDirection, this)
-            val brush = BitmapFillBrush(tile.asAndroidBitmap())
             val path = Path().apply { addOutline(outline) }
+            val brush = BitmapFillBrush(tile.asAndroidBitmap())
             onDrawBehind { drawPath(path, brush) }
         }
         .border(
@@ -669,6 +665,8 @@ fun Modifier.appGlassSurface(
             ),
             shape = shape,
         )
+        // 放在最后：只裁子内容，自己画的片体与描边不受影响
+        .then(if (clipContent) Modifier.clip(shape) else Modifier)
 }
 
 /**
@@ -831,8 +829,9 @@ fun Modifier.appGlassFab(shape: Shape = FabShape): Modifier {
             ambientColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.26f),
             spotColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f),
         )
-        .clip(shape)
-        .background(glass.fab)
+        // 每一层都显式带 shape，不再靠 clip 兜底：clip 建离屏图层，
+        // 图层边界是方的，圆角外侧会漏出一圈直角。
+        .background(glass.fab, shape)
         // 竖向受光：上沿亮、下沿沉
         .background(
             Brush.verticalGradient(
@@ -840,6 +839,7 @@ fun Modifier.appGlassFab(shape: Shape = FabShape): Modifier {
                 0.55f to Color.White.copy(alpha = if (glass.isDark) 0.04f else 0.06f),
                 1f to Color.Transparent,
             ),
+            shape,
         )
         // 斜向高光：玻璃最容易被认出来的细节
         .background(
@@ -848,6 +848,7 @@ fun Modifier.appGlassFab(shape: Shape = FabShape): Modifier {
                 0.38f to Color.Transparent,
                 1f to Color.Transparent,
             ),
+            shape,
         )
         .border(
             width = 1.dp,
@@ -1117,9 +1118,29 @@ fun Modifier.glassPressable(
     val level = pressLevel(interactionSource, enabled, clicks)
     val base = glassPressFill(enabled)
     val fill = if (fillOverride != null && enabled) fillOverride else base
+    val shape = RoundedCornerShape(radius)
     return this
-        .clip(RoundedCornerShape(radius))
-        .background(fill.copy(alpha = fill.alpha * level))
+        // 不再用 clip + background：clip 会为每一行建一个离屏图层，图层边界是方的，
+        // 浅色主题下按压/选中色的方角会从圆角外侧透出一条直角边（用户截图里那种
+        // 「圆角里套了个方框」）。改成按形状路径直接填充——不建图层、边界永远跟圆角走，
+        // 也符合「卡片/缩略图禁止 clip」的性能约定。
+        .drawWithCache {
+            // 内缩 1dp：按压片不能压到卡片那圈 1dp 描边上。
+            // 压上去会把白边染淡；而按压圆角（默认 14dp）比卡片（20dp）小时，
+            // 四角会留出一弯没盖住的白弧 —— 用户截图里「圆角外多一条白线」就是它。
+            // 内缩之后，描边永远是一整圈，按压片完整落在描边之内。
+            val inset = 1.dp.toPx()
+            val w = (size.width - inset * 2f).coerceAtLeast(0f)
+            val h = (size.height - inset * 2f).coerceAtLeast(0f)
+            val outline = shape.createOutline(
+                androidx.compose.ui.geometry.Size(w, h), layoutDirection, this,
+            )
+            val path = Path().apply {
+                addOutline(outline)
+                translate(androidx.compose.ui.geometry.Offset(inset, inset))
+            }
+            onDrawBehind { drawPath(path, fill.copy(alpha = fill.alpha * level)) }
+        }
         .clickable(
             interactionSource = interactionSource,
             indication = null,
@@ -1162,8 +1183,7 @@ fun GlassIconButton(
             // M3 IconButton 自带 48dp 最小触摸区；替换成自绘按钮时把这层丢了，
             // 结果横屏顶栏五个图标挤成一团。这里补回来（调用方显式给 size 时以它为准）。
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(androidx.compose.foundation.shape.CircleShape)
-            .background(fill.copy(alpha = fill.alpha * level))
+            .background(fill.copy(alpha = fill.alpha * level), androidx.compose.foundation.shape.CircleShape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1196,9 +1216,26 @@ fun Modifier.glassToggleable(
     var clicks by remember { mutableIntStateOf(0) }
     val level = pressLevel(interactionSource, enabled, clicks)
     val fill = glassPressFill(enabled)
+    val shape = RoundedCornerShape(radius)
     return this
-        .clip(RoundedCornerShape(radius))
-        .background(fill.copy(alpha = fill.alpha * level))
+        // 同 glassPressable：按形状路径填充，不建离屏图层，避免方角从圆角外侧透出来
+        .drawWithCache {
+            // 内缩 1dp：按压片不能压到卡片那圈 1dp 描边上。
+            // 压上去会把白边染淡；而按压圆角（默认 14dp）比卡片（20dp）小时，
+            // 四角会留出一弯没盖住的白弧 —— 用户截图里「圆角外多一条白线」就是它。
+            // 内缩之后，描边永远是一整圈，按压片完整落在描边之内。
+            val inset = 1.dp.toPx()
+            val w = (size.width - inset * 2f).coerceAtLeast(0f)
+            val h = (size.height - inset * 2f).coerceAtLeast(0f)
+            val outline = shape.createOutline(
+                androidx.compose.ui.geometry.Size(w, h), layoutDirection, this,
+            )
+            val path = Path().apply {
+                addOutline(outline)
+                translate(androidx.compose.ui.geometry.Offset(inset, inset))
+            }
+            onDrawBehind { drawPath(path, fill.copy(alpha = fill.alpha * level)) }
+        }
         .toggleable(
             value = value,
             interactionSource = interactionSource,
@@ -1338,9 +1375,14 @@ fun Modifier.glassPressOverlay(
     }
     val color = fill.copy(alpha = fill.alpha * level)
     return if (foreground) {
-        this.clip(shape).drawWithContent {
+        // 不能用 clip + drawRect：clip 建的是离屏图层，图层边界永远是方的，
+        // 圆角处抗锯齿会把外侧的半透明像素留在屏幕上 —— 表现就是「圆角卡片外面
+        // 套了一圈直角亮边」，按下的那一张最明显。改成直接按 Outline 填充，
+        // 不建图层，形状天然跟着圆角走（顺带省掉每层约 7ms 的图层开销）。
+        this.drawWithContent {
             drawContent()
-            drawRect(color)
+            val outline = shape.createOutline(size, layoutDirection, this)
+            drawPath(Path().apply { addOutline(outline) }, color)
         }
     } else {
         this.background(color, shape)

@@ -4,4 +4,8 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <!-- 崩溃日志导出的合并文本，交给系统分享面板 -->
+    <cache-path
+        name="exports"
+        path="exports/" />
 </paths>

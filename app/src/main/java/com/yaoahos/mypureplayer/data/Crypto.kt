@@ -94,6 +94,24 @@ object Crypto {
     /** 指纹解锁用的 KEK：密钥材料受系统门禁保护，必须用户认证后才能使用 */
     fun bioKey(): SecretKey = keystoreKey(BIO_ALIAS, userAuth = true)
 
+    /**
+     * 封印 PIN 摘要用的 Keystore 密钥是否还在。
+     *
+     * 卸载重装、清除应用数据、恢复出厂、换机后从备份恢复，都会让 AndroidKeyStore
+     * 里属于本应用的密钥**全部消失**（它们不参与备份）。此时保险箱的 salt/pinHash
+     * 还在配置文件里，用户输的 PIN 也记得，但 [pinMacKey] 会静默新建一把不同的密钥，
+     * HMAC 摘要必然对不上 —— 界面只会说「密码错误」，用户会以为是记错了。
+     * 这里用 `containsAlias` 只做存在性查询，**不会顺手新建**，供上层区分这两种情况。
+     */
+    fun pinSealKeyExists(): Boolean = runCatching {
+        keyStore().containsAlias(PIN_MAC_ALIAS)
+    }.getOrDefault(false)
+
+    /** 生物密钥是否还在（被生物特征变更作废的密钥仍算存在，要看使用时报的异常） */
+    fun bioKeyExists(): Boolean = runCatching {
+        keyStore().containsAlias(BIO_ALIAS)
+    }.getOrDefault(false)
+
     private fun keystoreKey(alias: String, userAuth: Boolean): SecretKey {
         val ks = keyStore()
         (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
@@ -113,6 +131,14 @@ object Crypto {
             }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                 builder.setUnlockedDeviceRequired(true)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                // 关键：默认值是 true —— 用户**新增或删除一枚指纹**就会把生物密钥永久作废，
+                // 之后指纹解锁必然抛 KeyPermanentlyInvalidatedException，界面只报
+                // 「指纹密钥不可用」。用户根本没换手机、也没删应用，只是录了一枚新指纹，
+                // 保险箱的指纹入口就废了。保险箱本身还有 PIN 双因子，这里放宽成
+                // 「不随生物特征录入变化失效」，避免这种无声损坏。
+                builder.setInvalidatedByBiometricEnrollment(false)
             }
         }
         generator.init(builder.build())

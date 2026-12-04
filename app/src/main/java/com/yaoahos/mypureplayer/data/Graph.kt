@@ -28,6 +28,9 @@ object Graph {
         private set
     lateinit var settings: SettingsRepo
         private set
+    /** 按目录作用域的播放调节（播放页里调的顺序/倍速/解码/字幕/比例/音量） */
+    lateinit var playbackPrefs: PlaybackPrefsRepo
+        private set
     lateinit var trash: TrashRepo
         private set
     lateinit var vault: VaultRepo
@@ -50,6 +53,7 @@ object Graph {
             if (ready) return
             val app = context.applicationContext
             appContext = app
+            NetworkState.init(app)
             local = LocalVideoRepo(app)
             servers = ServerRepo(app)
             streams = StreamRepo(app)
@@ -58,11 +62,12 @@ object Graph {
             queue = QueueRepo(app)
             playlists = PlaylistRepo(app)
             settings = SettingsRepo(app)
+            playbackPrefs = PlaybackPrefsRepo(app)
             // 恢复动作本身在数据层完成，但"恢复后这条视频应该重新出现在历史里"是跨仓库的编排：
             // 交给两个仓库各自的回调，界面不必记得在每个恢复入口补一次。
             trash = TrashRepo(app) { paths -> afterRestore(paths) }
             vault = VaultRepo(app) { restored -> afterVaultRestore(restored) }
-            Playback.init(app, servers, history, queue, settings, progress, local)
+            Playback.init(app, servers, history, queue, settings, progress, local, playbackPrefs)
             ready = true
             // 启动即把历史和进度载入内存：播放器是同步读续播点的，
             // 等历史页打开才 load 会让冷启动后的第一次播放从 0 开始。
@@ -82,6 +87,7 @@ object Graph {
                 // （开关位置、深色模式、网格排列）。这里先读一次填进快照，
                 // 之后的页面用 currentOrNull() 就能直接画出正确的状态，不会先画默认值再跳。
                 settings.warmUp()
+                playbackPrefs.load()
             }
         }
     }

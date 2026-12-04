@@ -6,6 +6,7 @@ import android.util.Base64
 import com.yaoahos.mypureplayer.media.Thumbnails
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -93,6 +95,19 @@ class TrashRepo(
     val entries: StateFlow<List<TrashEntry>> = _entries.asStateFlow()
 
     private val mutex = Mutex()
+
+    /**
+     * 搬运后的封面补位。
+     *
+     * 删除路径上**不能再同步生成封面**：系统缩略图对刚录完 / 刚拷进来的文件往往还没生成，
+     * `loadThumbnail` 或 `ThumbnailUtils` 会当场解码，一个文件就要几秒 —— 删一个三集的
+     * 文件夹时用户看到的就是「正在移入回收站」一直转、像是卡死。
+     * 现在文件搬完就返回，封面在后台补（并发 2，不跟列表滚动抢 IO）。
+     */
+    private val coverScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() +
+            Dispatchers.IO.limitedParallelism(2),
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -202,15 +217,88 @@ class TrashRepo(
             // 历史上落下的目录条目在这里就地拆成一条条视频记录（见 flattenFolders）。
             // 拆出来的记录已经落在 `.trash` 根下，不需要再过一遍 legacy 迁移。
             val flattened = flattenFolders(migrated)
-            val all = (recoverOrphans(flattened) + flattened)
-                .distinctBy { fileOf(it).absolutePath }
-                .sortedByDescending { it.deletedAt }
+            val all = fillMissingTime(
+                (recoverOrphans(flattened) + flattened)
+                    .distinctBy { fileOf(it).absolutePath }
+                    .sortedByDescending { it.deletedAt },
+            )
             ensureUniqueIds(all)
         }
         // 重建结果与落盘内容不一致才回写（认领/自愈/迁移都会改它）。
         // 走 writeIndex 而不是直接 store.write：load 是页面进入时的第一跳，
         // 这里抛异常同样会闪退，而索引写不进去下次还能重建。
         if (merged != stored) writeIndex(merged) else _entries.value = merged
+    }
+
+    /**
+     * 收敛「云同步把删掉的视频放回原处」造成的双份。
+     *
+     * 系统相册的云同步会在视频被删后重新下载一份到原路径，应用拦不住这个行为；
+     * 结果就是本地列表有它、回收站里还有同一条。这里在回收站打开时按
+     * **原路径 + 文件名 + 大小 + 删除前的 mtime** 对账：四项对上才认定为同一份，
+     * 直接抹掉回收站里的副本，避免用户误恢复出第二条。mtime 对不上就不动 ——
+     * 后来用同名文件重新录制的视频不能被误判。
+     *
+     * 返回清掉的条数，交给页面给一句提示。
+     */
+    data class CloudReconcile(val removed: Int, val repeated: Boolean)
+
+    /** 同一路径短期内反复出现「云同步回填」时，提示用户去相册关同步，避免无休止重试。 */
+    private val recentCloudRestores = ConcurrentHashMap<String, Long>()
+
+    suspend fun reconcileCloudRestored(videos: Collection<VideoItem>): CloudReconcile =
+        withContext(Dispatchers.IO) {
+            val byPath = videos.asSequence()
+                .filter { it.source == MediaSource.LOCAL && !it.localPath.isNullOrBlank() }
+                .associateBy { it.localPath!! }
+            val duplicated = _entries.value.filter { entry ->
+                if (entry.isFolder) return@filter false
+                val live = byPath[entry.originalPath] ?: return@filter false
+                if (!live.fileName.equals(entry.fileName, ignoreCase = true)) return@filter false
+                if (entry.sizeBytes > 0L && live.sizeBytes > 0L &&
+                    kotlin.math.abs(entry.sizeBytes - live.sizeBytes) > 4_096L
+                ) {
+                    return@filter false
+                }
+                // 旧条目没记 mtime 时只认「收录时间晚于删除时间」，避免永远自愈不了。
+                if (entry.originalModified > 0L && live.dateModified > 0L &&
+                    kotlin.math.abs(entry.originalModified - live.dateModified) > 2_000L
+                ) {
+                    return@filter false
+                }
+                // 旧条目没记 mtime：只认「收录时间晚于删除时间」这一条辅助证据。
+                if (entry.originalModified <= 0L && live.dateAdded <= entry.deletedAt) {
+                    return@filter false
+                }
+                true
+            }
+            if (duplicated.isEmpty()) {
+                CloudReconcile(0, false)
+            } else {
+                val now = System.currentTimeMillis()
+                val repeated = duplicated.any { entry ->
+                    val last = recentCloudRestores[entry.originalPath] ?: 0L
+                    last > 0L && now - last < 10 * 60 * 1_000L
+                }
+                duplicated.forEach { recentCloudRestores[it.originalPath] = now }
+                // 只删回收站里的副本；云同步放回原处的那个文件原封不动。
+                deletePermanently(duplicated)
+                CloudReconcile(duplicated.size, repeated)
+            }
+        }
+
+    /**
+     * 给旧条目补回文件日期。
+     *
+     * 1.0.7 之前的 moveInto 是在搬运**之后**才读 source.lastModified()，那时路径已经不存在，
+     * 记下来的永远是 0，详情页「创建时间」因此长期显示未知。文件进出回收站走的是 rename，
+     * mtime 本身没变，所以这里直接从回收站里的实体文件反推一次并落盘：老条目也能显示日期，
+     * 恢复时写回的也是真实日期而不是恢复当天。
+     */
+    private fun fillMissingTime(list: List<TrashEntry>): List<TrashEntry> = list.map { entry ->
+        if (entry.isFolder || entry.originalModified > 0L) return@map entry
+        val t = runCatching { fileOf(entry).lastModified() }.getOrDefault(0L)
+        if (t > 0L) entry.copy(originalModified = t) else entry
     }
 
     /**
@@ -667,6 +755,14 @@ class TrashRepo(
         val bucket = rootFor(source.absolutePath)
         val target = newDataFile(bucket)
 
+        // mtime 必须在**搬运之前**读：rename 之后 source 这个路径已经不存在了，
+        // 再调 source.lastModified() 只会拿到 0（详情页的「创建时间」因此长期显示未知）。
+        // 跨卷回退到复制时，copyRecursively 也不保证带上原时间，所以搬完再写回去。
+        val originalMtime = if (isFolder) 0L else source.lastModified()
+
+        // 搬运前**不**取系统封面：见 coverScope 的注释。缓存里已有的图由下面的
+        // moveCacheKey 一并搬到新 key，没有的等搬完在后台补，删除本身只做一次 rename。
+
         if (!movePath(source, target)) {
             runCatching {
                 if (target.isDirectory) target.deleteRecursively() else target.delete()
@@ -676,9 +772,20 @@ class TrashRepo(
                 IllegalStateException("没有写入权限，请开启「所有文件访问权限」"),
             )
         }
+        // 跨卷复制会丢掉 mtime，落盘后补一次（同卷 rename 这里已经是原值）
+        if (originalMtime > 0L && !isFolder) {
+            runCatching { target.setLastModified(originalMtime) }
+        }
         // 文件换了路径，把缩略图缓存一起搬到回收站路径的 key 下。
         // 否则回收站卡片读不到旧图、只能重新抽帧，用户看到的就是「删进回收站封面变了」。
         Thumbnails.moveCacheKey(context, originalPath, target.absolutePath)
+        // 缓存里本来就没有封面的（扫描刚收录的新文件 / 录屏），在后台补一张。
+        // 缓存命中时这一步什么都不做，只是一个 LruCache 查找。
+        if (!isFolder) {
+            coverScope.launch {
+                runCatching { Thumbnails.warmLocalCover(context, target.absolutePath) }
+            }
+        }
 
         val entry = TrashEntry(
             id = nextId(),
@@ -690,6 +797,9 @@ class TrashRepo(
             width = width,
             height = height,
             deletedAt = System.currentTimeMillis(),
+            // rename 本身会保留 mtime，但跨卷回退到「复制」时不会：
+            // 记下来，恢复时统一写回，保证删除/恢复不改文件日期。
+            originalModified = originalMtime,
             storedName = target.absolutePath,
             isFolder = isFolder,
             fileCount = fileCount,
@@ -811,6 +921,11 @@ class TrashRepo(
         if (!movePath(source, target)) {
             return Result.failure(IllegalStateException("恢复失败，请检查存储权限"))
         }
+        // 把删除前的 mtime 写回：跨卷复制、某些 ROM 的 rename 实现都会把日期刷成现在，
+        // 用户看到的就是「删了再恢复，文件日期变成今天」。必须在通知媒体库扫描之前做，
+        // 否则 MediaStore 会按「现在」记下 DATE_MODIFIED。
+        val keepModified = info.originalModified.takeIf { it > 0L } ?: entry.originalModified
+        if (keepModified > 0L) runCatching { target.setLastModified(keepModified) }
         runCatching { metaFile.delete() }
         // 与删除时对称：把缩略图缓存从回收站路径搬回恢复后的路径，封面保持不变。
         Thumbnails.moveCacheKey(context, source.absolutePath, target.absolutePath)
@@ -977,22 +1092,15 @@ class TrashRepo(
     data class CleanResult(val removed: Int, val freedBytes: Long)
 
     /**
-     * 按「超期 + 总量超标」双条件自动清理。
+     * 按保留天数自动清理。
      *
-     * 两个条件必须同时成立才动手：
-     * - 只看天数：回收站里只有两个刚过期的视频也会被清掉，用户明明还没腾空间的需要；
-     * - 只看体量：几百 MB 的老视频会永远留着，因为总量一直没超过阈值。
-     *
-     * 清理从最旧的开始，删到「不再超标」就停 —— 不会把一批超期文件一次性删光，
-     * 尽量少删、刚好把占用压回阈值以下。返回真实删除数量与释放字节，供界面告知用户。
+     * 只认天数，不再看总量：早先要求「超期 + 占用超 2GB」两个条件同时成立，
+     * 于是一个 3GB 的回收站里放着一堆两年前的片子也不会动 —— 用户设了「保留 30 天」，
+     * 结果六十天了还在，规则和他的预期对不上。现在超期就清，从最旧的开始。
+     * 返回真实删除数量与释放字节，供界面告知用户。
      */
-    suspend fun autoClean(
-        retentionDays: Int,
-        thresholdBytes: Long = AUTO_CLEAN_THRESHOLD,
-    ): CleanResult = withContext(Dispatchers.IO) {
+    suspend fun autoClean(retentionDays: Int): CleanResult = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val total = _entries.value.sumOf { it.sizeBytes }
-            if (total <= thresholdBytes) return@withLock CleanResult(0, 0L)
             val cutoff = System.currentTimeMillis() -
                 retentionDays.coerceAtLeast(1) * 24L * 3600_000L
             val expired = _entries.value
@@ -1000,16 +1108,9 @@ class TrashRepo(
                 .sortedBy { it.deletedAt }
             if (expired.isEmpty()) return@withLock CleanResult(0, 0L)
 
-            var remaining = total
-            val victims = mutableListOf<TrashEntry>()
-            for (entry in expired) {
-                if (remaining <= thresholdBytes) break
-                victims += entry
-                remaining -= entry.sizeBytes
-            }
             // 同彻底删除：只把真删掉的从索引里摘掉，删不掉的留着并如实回填数量，
             // 否则下次扫描又把它们认领回来（「自动清理了两次，文件还在」）
-            val removed = victims.filter { entry ->
+            val removed = expired.filter { entry ->
                 runCatching { deleteEntryFiles(entry) }.getOrDefault(false)
             }
             val keys = removed.mapTo(HashSet()) { it.id to it.storedName }
@@ -1067,7 +1168,5 @@ class TrashRepo(
         const val NOMEDIA = ".nomedia"
         /** 旧版回收站文件名：`<13 位毫秒时间戳>_<原文件名>` */
         val LEGACY_NAME = Regex("^(\\d{13})_(.+)$")
-        /** 自动清理的体量阈值：2GB */
-        const val AUTO_CLEAN_THRESHOLD = 2L * 1024 * 1024 * 1024
     }
 }

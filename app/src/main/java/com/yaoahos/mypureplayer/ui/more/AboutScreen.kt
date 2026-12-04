@@ -1,9 +1,12 @@
 package com.yaoahos.mypureplayer.ui.more
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,9 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -36,6 +41,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,10 +51,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
@@ -78,7 +90,9 @@ import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.UpdateResultDialog
 import com.yaoahos.mypureplayer.ui.components.UpdateReadyDialog
 import com.yaoahos.mypureplayer.data.UpdatePrompt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,6 +108,7 @@ fun AboutScreen(navController: NavHostController) {
     //  更多页现在是纯入口列表，不再承担更新。）
     val releaseNotes = remember(context) { UpdateLog.load(context) }
     var showLog by remember { mutableStateOf(false) }
+    var showLicenses by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
     var update by remember { mutableStateOf<UpdateResult?>(null) }
     // 下载状态与通知栏统一走 UpdatePrompt：与启动检查那条路径共用同一套下载、
@@ -130,7 +145,9 @@ fun AboutScreen(navController: NavHostController) {
                 .padding(horizontal = PageMetrics.HPad),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(Modifier.height(24.dp))
+            // 顶部只留一点呼吸感：这里是一整块居中的图标 + 名称，
+            // 沿用列表页的 24dp 会在顶栏和图标之间空出一整行（用户反馈过）
+            Spacer(Modifier.height(8.dp))
             // 图标 / 标题整块可点，直接跳项目主页
             Column(
                 // 整块铺满宽度：原来宽度跟着文字走，按下去只有文字那一小条亮起来，
@@ -165,8 +182,7 @@ fun AboutScreen(navController: NavHostController) {
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier
                         .padding(top = 6.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp))
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 )
                 Text(
@@ -194,44 +210,63 @@ fun AboutScreen(navController: NavHostController) {
             Spacer(Modifier.height(20.dp))
             Section(
                 "功能范围",
-                "支持本地视频扫描、SMB 共享浏览、网络串流、播放列表、外挂字幕与历史记录；" +
-                    "并可通过回收站恢复删除、用保险箱加密隐藏视频，以及投屏到局域网设备。" +
-                    "网络共享为只读方式，仅用于播放和加入播放列表，不修改远程文件。",
+                "本地视频、SMB 共享、网络串流、字幕、播放列表、回收站、保险箱与投屏。" +
+                    "网络共享只读，不改远程文件。",
             )
             Section(
                 "权限说明",
-                "「所有文件访问」用于重命名、移动、删除视频与字幕，并把删除的文件放进回收站；" +
-                    "该权限不经过媒体库索引，系统无法只对单个目录授权，因此需要整体授权。" +
-                    "应用只处理你主动浏览到的视频文件，不上传、不收集文件列表。" +
-                    "「安装未知应用」仅用于安装本应用自己下载的更新包。",
+                "「所有文件访问」用于重命名、移动、删除与回收站，只处理你浏览到的视频，不上传。" +
+                    "「安装未知应用」只用于安装更新包。",
             )
             Section(
                 "手势",
-                "单击显示或隐藏控件；双击暂停或继续；左侧上下滑调节亮度，右侧上下滑调节音量；" +
-                    "横向滑动快进或快退；长按屏幕临时以 2 倍速播放，松开恢复。",
+                "单击显示控件，双击暂停；左侧上下滑亮度，右侧上下滑音量，横滑快进；长按 2 倍速。",
             )
             Section(
                 "字幕",
-                "自动加载视频同目录下的同名字幕（支持 影片.chs.srt、影片.1.srt 等命名）；" +
-                    "也可从网络目录或设备文件中手动选择其它字幕。ASS/SSA 由 libass 渲染，" +
-                    "完整支持字体样式、动画、卡拉OK与内嵌图形特效。",
+                "自动加载同目录的同名字幕，也可手动选择。文本字幕可调字号、颜色、描边与位置；" +
+                    "图形字幕（PGS）由片源渲染，无法调整。",
             )
             Section(
                 "播放列表",
-                "打开视频时，自动将其所在目录的全部视频加入播放列表；" +
-                    "也可在「播放」页手动添加某个文件夹中的全部或部分视频。",
+                "打开视频时自动把同目录的视频加入「正在播放」，也可在「播放」页手动添加。",
             )
             Section(
                 "开源协议",
-                "本项目以 MIT 协议开源，可自由使用、修改与再分发，请保留版权与许可声明。",
+                "MIT 协议开源，可自由使用与修改，请保留版权声明。",
             )
-            Section(
-                "第三方组件",
-                "Jetpack Media3 / ExoPlayer、ass-media（libass）、smbj（Apache License 2.0）、" +
-                    "AndroidX 与 Jetpack Compose（Apache License 2.0）；" +
-                    "DTS / TrueHD 音轨的软件解码使用 FFmpeg（LGPL-2.1+，未启用 GPL 组件）。" +
-                    "上述组件遵循各自的许可条款。",
-            )
+            // 第三方组件必须写清「谁、什么许可、全文在哪」：只说一句「用了 Media3 / FFmpeg」
+            // 并不满足 Apache-2.0 与 LGPL-2.1 的分发要求，用户（和审核）也无从核对。
+            SectionFrame("第三方组件", contentPadding = PaddingValues(0.dp)) {
+                Text(
+                    "Media3 / ExoPlayer、AndroidX、Compose、smbj 使用 Apache-2.0；" +
+                        "libass 使用 ISC；DTS / TrueHD 软件解码使用 FFmpeg 6.1.1" +
+                        "（LGPL-2.1+，未修改源码，可自行替换）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .glassPressable(onClick = { showLicenses = true })
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "查看完整许可",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             Spacer(Modifier.height(11.dp))
             // 更新相关设置与操作统一放在关于页底部，与版本号在同一页。
             // 版式与上方「功能范围 / 权限说明」等区块完全一致：同一个标题层级、
@@ -261,6 +296,10 @@ fun AboutScreen(navController: NavHostController) {
             )
             Spacer(Modifier.height(32.dp))
         }
+    }
+
+    if (showLicenses) {
+        LicenseDialog(context = context, onDismiss = { showLicenses = false })
     }
 
     if (showLog) {
@@ -605,9 +644,162 @@ private fun SectionFrame(
         Column(
             Modifier
                 .fillMaxWidth()
-                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius))
+                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius), clipContent = true)
                 .padding(contentPadding),
             content = content,
         )
     }
+}
+
+/**
+ * 开源许可全文。
+ *
+ * 许可文本放在 assets/licenses 下随安装包分发（Apache-2.0 / LGPL-2.1 / ISC 全文
+ * 与组件归属清单），这里只是把它们读出来给用户看 —— 分发合规靠的是「包里确实带着
+ * 这几份文本」，而不是页面上写一句组件名。
+ *
+ * 文本可能几十 KB，用 [produceState] 在 IO 上读一次并缓存；切换标签不再重读。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Unit) {
+    val docs = remember {
+        listOf(
+            "组件声明" to "licenses/THIRD-PARTY.txt",
+            "Apache-2.0" to "licenses/Apache-2.0.txt",
+            "LGPL-2.1" to "licenses/LGPL-2.1.txt",
+            "libass ISC" to "licenses/libass-ISC.txt",
+        )
+    }
+    // 四份文本一次读完并缓存：侧滑时不再重读文件，切换只是一次页面动画
+    val texts by produceState(initialValue = emptyList<String>(), context) {
+        value = withContext(Dispatchers.IO) {
+            docs.map { (_, path) ->
+                runCatching {
+                    context.assets.open(path).bufferedReader().use { it.readText() }
+                }.getOrDefault("许可文本读取失败，请从项目仓库查看。")
+            }
+        }
+    }
+    val pagerState = rememberPagerState(pageCount = { docs.size })
+    val scope = rememberCoroutineScope()
+    GlassPanelDialog(title = "开源许可", onDismiss = onDismiss) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                docs.forEachIndexed { i, (label, _) ->
+                    val on = i == pagerState.currentPage
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        color = if (on) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .background(
+                                if (on) appGlass().tintSoft else Color.Transparent,
+                                RoundedCornerShape(9.dp),
+                            )
+                            .clickable {
+                                // 点标签也走同一套翻页动画，不再硬切
+                                scope.launch { pagerState.animateScrollToPage(i) }
+                            }
+                            .padding(horizontal = 7.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth().height(420.dp),
+            ) { page ->
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        rememberLicenseText(texts.getOrElse(page) { "正在读取…" }),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        // 等宽：许可文本里有大量缩进与条款编号，比例字体读起来会散
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 只整理显示格式，不改 assets 里的许可全文：
+ * 去掉整行分隔符、去掉行尾空格、公共缩进与连续空行收成一条。
+ * 条款文字一个字不动，分发合规仍以包内原文为准。
+ */
+/** 组件条目标题：`1. AndroidX / Jetpack …` */
+private val LicenseComponentHeading = Regex("""^\d+\.\s+\S""")
+
+/** 组件内的子标题：`使用方式与合规说明：` 这种整行短句，末尾是冒号 */
+private val LicenseSubHeading = Regex("""^[^：\s][^：]{0,24}：$""")
+
+/**
+ * 组装弹窗里显示的许可文本。
+ *
+ * 纯文本一行到底时，组件名和它的「版本 / 许可 / 版权」几行长得一样，扫读时分不清
+ * 哪一行是新组件的开始 —— 这是「看着很乱」的主要原因。这里只给**结构**加权重：
+ * 组件编号行和子标题行用正文色 + 半粗，其余保持次级色，条款文字一个字不动。
+ */
+@androidx.compose.runtime.Composable
+private fun rememberLicenseText(raw: String): AnnotatedString {
+    val headingColor = MaterialTheme.colorScheme.onSurface
+    return androidx.compose.runtime.remember(raw, headingColor) {
+        val body = formatLicenseText(raw)
+        buildAnnotatedString {
+            body.lineSequence().forEachIndexed { index, line ->
+                if (index > 0) append('\n')
+                val isHeading = LicenseComponentHeading.containsMatchIn(line) ||
+                    LicenseSubHeading.matches(line.trim())
+                if (isHeading) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = headingColor)) {
+                        append(line)
+                    }
+                } else {
+                    append(line)
+                }
+            }
+        }
+    }
+}
+
+private fun formatLicenseText(raw: String): String {
+    val lines = raw.lineSequence().map { it.trimEnd() }.toList()
+    // 法律条文整段右移时统一左移，避免左边缘留一大片空白；结构化声明（组件清单）
+    // 本身从第 0 列起，common 为 0，逐级缩进原样保留。
+    val indents = lines.filter { it.isNotBlank() }
+        .map { it.indexOfFirst { c -> !c.isWhitespace() } }
+    val common = indents.minOrNull()?.takeIf { it in 1..8 } ?: 0
+    val out = StringBuilder()
+    var blanks = 0
+    lines.forEach { line ->
+        val text = if (line.isBlank()) "" else line.drop(common)
+        val t = text.trim()
+        // 分隔线（----- / ===== / *****）不直接显示：等宽字体下就是一条扎眼的横杠。
+        // 但它标的是「这里换了一个组件 / 换了一节」，直接删掉会让编号条目连成一片，
+        // 正是用户说的「看着很乱」。折成一个空行，边界保留、噪音去掉。
+        val isRule = t.length >= 6 && t.all { it == '-' || it == '=' || it == '*' }
+        if (isRule) {
+            if (blanks == 0) out.append('\n')
+            blanks = 1
+        } else if (text.isBlank()) {
+            if (blanks == 0) out.append('\n')
+            blanks++
+        } else {
+            blanks = 0
+            out.append(text).append('\n')
+        }
+    }
+    return out.toString().trim()
 }

@@ -66,6 +66,7 @@ import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.GlassButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
@@ -77,6 +78,7 @@ import com.yaoahos.mypureplayer.ui.components.appGlassSurface
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -140,6 +142,19 @@ fun BackupScreen(navController: NavHostController) {
     // 只记录「当前正在跑哪个操作」：按钮自己转圈，不再在每张卡片上各画一份「处理中…」。
     var busyOp by remember { mutableStateOf<String?>(null) }
     val busy = busyOp != null
+    // 按钮上的小圈也守同一门槛：保存、测试常常瞬间完成，圈一闪而过只会显得急促。
+    var shownBusyOp by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(busyOp) {
+        if (busyOp == null) {
+            shownBusyOp = null
+        } else {
+            val op = busyOp
+            delay(BUSY_SHOW_DELAY_MS)
+            if (busyOp == op) shownBusyOp = op
+        }
+    }
+    // 已落盘的连接配置：测试成功时据此判断还需不需要提醒「请点击保存」。
+    var savedConfig by remember { mutableStateOf(seed) }
     // 解密并解析成功、等待用户确认的备份
     var pending by remember { mutableStateOf<ConfigBackup.Payload?>(null) }
 
@@ -177,11 +192,16 @@ fun BackupScreen(navController: NavHostController) {
         autoHours = saved.autoHours
         lastSyncAt = saved.lastSyncAt
         lastResult = saved.lastResult
+        savedConfig = saved
         // 所有字段一次性带上真实值再进场，标签不会从「居中」跳到「上浮」
         loaded = true
     }
 
-    fun base(): String = ConfigBackup.baseUrl(davUrl, davPort)
+    // 地址留空就用坚果云：见 ConfigBackup.DEFAULT_DAV_URL 的说明
+    fun base(): String = ConfigBackup.baseUrl(
+        davUrl.ifBlank { ConfigBackup.DEFAULT_DAV_URL },
+        davPort,
+    )
 
     fun config(): WebDavConfig = WebDavConfig(
         url = davUrl,
@@ -196,6 +216,16 @@ fun BackupScreen(navController: NavHostController) {
 
     suspend fun saveDav() {
         BackupPrefs.save(context, config())
+    }
+
+    /** 当前填写的连接是否就是已保存的那一份（只比连接字段，备份口令属于另一件事）。 */
+    fun connectionSaved(): Boolean {
+        val saved = savedConfig ?: return false
+        return davUrl == saved.url &&
+            davPort == saved.port.ifBlank { defaultPortOf(saved.url) } &&
+            davFolder == saved.folder.ifBlank { ConfigBackup.DEFAULT_FOLDER } &&
+            davUser == saved.username &&
+            davPassword == saved.password
     }
 
     fun hasBase(): Boolean {
@@ -216,8 +246,10 @@ fun BackupScreen(navController: NavHostController) {
                 }
             }
             busyOp = null
-            r.onSuccess { Notice.success("已保存") }
-                .onFailure { Notice.error(it.message ?: "保存失败") }
+            r.onSuccess {
+                savedConfig = config()
+                Notice.success("已保存")
+            }.onFailure { Notice.error(it.message ?: "保存失败") }
         }
     }
 
@@ -402,10 +434,8 @@ fun BackupScreen(navController: NavHostController) {
                             modifier = Modifier.width(17.dp),
                         )
                     },
-                    text = "包含：主题与外观、播放选项、网络与 SMB 页排序、SMB 共享、串流地址、" +
-                        "观看历史、正在播放队列、自建播放列表\n" +
-                        "不含：密码、回收站、保险箱\n" +
-                        "恢复会覆盖 SMB、串流、历史、正在播放与自建列表；换设备后本地视频路径可能失效",
+                    text = "含外观、播放设置、网络位置、串流、历史与播放列表\n" +
+                        "不含密码、回收站、保险箱；恢复会覆盖现有配置",
                 )
             }
             }
@@ -439,7 +469,7 @@ fun BackupScreen(navController: NavHostController) {
                         if (!portEdited) davPort = defaultPortOf(it)
                     },
                     label = "地址",
-                    placeholder = "dav.example.com/dav",
+                    placeholder = "留空使用坚果云",
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp),
                 )
@@ -502,7 +532,7 @@ fun BackupScreen(navController: NavHostController) {
                 BackupButtonRow {
                     GlassButton(
                         text = "测试",
-                        loading = busyOp == "测试",
+                        loading = shownBusyOp == "测试",
                         onClick = {
                             if (busy || !hasBase()) return@GlassButton
                             scope.launch {
@@ -514,14 +544,17 @@ fun BackupScreen(navController: NavHostController) {
                                     }
                                 }
                                 busyOp = null
-                                r.onSuccess { Notice.success("连接正常，记得点「保存」") }
-                                    .onFailure { Notice.error(it.message ?: "连接失败") }
+                                r.onSuccess {
+                                    Notice.success(
+                                        if (connectionSaved()) "连接正常" else "连接正常，请点击「保存」",
+                                    )
+                                }.onFailure { Notice.error(it.message ?: "连接失败") }
                             }
                         },
                     )
                     GlassButton(
                         text = "保存",
-                        loading = busyOp == "保存",
+                        loading = shownBusyOp == "保存",
                         onClick = { if (!busy) saveConnection() },
                     )
                 }
@@ -539,10 +572,8 @@ fun BackupScreen(navController: NavHostController) {
                             modifier = Modifier.width(17.dp),
                         )
                     },
-                    text = "云端按设备各存一份：文件名带设备名与 4 位编号，同型号两台设备也不会互相覆盖。" +
-                        "备份文件整体加密，密码保存在本机，用于手动与自动备份；遗失后无法还原。" +
-                        "WebDAV 连接修改后点「保存」生效，测试只验证不保存；保存不会当场上传，" +
-                        "第一次备份要等自动备份周期到点，手动上传请点「上传」。",
+                    text = "每台设备各存一份，文件名带设备名。备份整体加密，密码遗失无法还原。" +
+                        "保存只记配置不立即上传，手动上传点「上传」。",
                 )
                 GlassTextField(
                     value = backupPassword,
@@ -597,14 +628,21 @@ fun BackupScreen(navController: NavHostController) {
                     onClick = { autoDialogOpen = true },
                 )
                 BackupButtonRow {
+                    // 「保存」只写本机配置（备份密码、设备名、周期），不上传、不连网。
+                    // 以前这三种值只能在点「上传」或「恢复」时顺手存下来，改完不点就等于没改。
+                    GlassButton(
+                        text = "保存",
+                        loading = shownBusyOp == "保存",
+                        onClick = { if (!busy) saveConnection() },
+                    )
                     GlassButton(
                         text = "上传",
-                        loading = busyOp == "上传",
+                        loading = shownBusyOp == "上传",
                         onClick = { if (!busy) uploadCloud() },
                     )
                     GlassButton(
                         text = "恢复",
-                        loading = busyOp == "恢复",
+                        loading = shownBusyOp == "恢复",
                         onClick = { if (!busy) loadCloudList() },
                     )
                 }
@@ -662,7 +700,7 @@ fun BackupScreen(navController: NavHostController) {
                             pendingLocalText = null
                             localRestoreError = null
                         }.onFailure {
-                            localRestoreError = it.message ?: "密码不正确，或备份文件已损坏"
+                            localRestoreError = it.message ?: "密码错误，或备份文件已损坏"
                         }
                     }
                 }
@@ -976,16 +1014,14 @@ private fun SkeletonCard(titleWidth: Float, lines: Int, height: Dp) {
             Modifier
                 .fillMaxWidth(titleWidth)
                 .height(12.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)),
+                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f), RoundedCornerShape(6.dp)),
         )
         repeat(lines) { index ->
             Box(
                 Modifier
                     .fillMaxWidth(if (index % 2 == 0) 0.92f else 0.68f)
                     .height(9.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)),
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f), RoundedCornerShape(5.dp)),
             )
         }
     }
@@ -996,7 +1032,9 @@ private fun BackupGroup(title: String, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         SectionLabel(title)
         Column(
-            Modifier.fillMaxWidth().appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius)),
+            Modifier
+                .fillMaxWidth()
+                .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius), clipContent = true),
         ) { content() }
     }
 }

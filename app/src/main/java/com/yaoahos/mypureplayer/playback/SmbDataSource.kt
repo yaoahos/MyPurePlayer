@@ -3,6 +3,7 @@ package com.yaoahos.mypureplayer.playback
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -11,6 +12,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import com.yaoahos.mypureplayer.BuildConfig
 import com.yaoahos.mypureplayer.data.SmbClient
+import com.yaoahos.mypureplayer.data.SmbFileGoneException
 import com.yaoahos.mypureplayer.data.SmbRandomReader
 import com.yaoahos.mypureplayer.data.SmbServer
 import java.io.File
@@ -84,6 +86,16 @@ object SmbHandlePool {
     private val map = ConcurrentHashMap<String, Entry>()
     private val lock = Any()
 
+    /**
+     * 这个文件是否已经有一个开着的句柄。
+     *
+     * 直接决定起播前要不要做存在性校验：已有句柄可能指向一个**已经被删掉**的文件
+     * （SMB 允许删除仍有打开句柄的文件，内容继续可读），这种情况只有按名字查一次
+     * 才能发现；而新建句柄本身就是一次 CREATE，文件不在的话它自己就会报错，
+     * 再查一遍纯属多一次往返。
+     */
+    fun isOpen(url: String): Boolean = map.containsKey(url)
+
     fun acquire(url: String, server: SmbServer): Entry = synchronized(lock) {
         val now = SystemClock.elapsedRealtime()
         // 3 分钟无引用且未访问的句柄回收，避免连接泄漏；正在使用的（refs>0）绝不回收
@@ -152,6 +164,56 @@ object SmbHandlePool {
  *  - seek 只是一次本地 seek + 一次 SMB READ，不再重新握手；
  *  - 播放中反复 open(DataSpec) 复用同一句柄，首开与快进都是秒级。
  */
+object SmbReadCache {
+    /**
+     * 进程级的「最近读过的块」缓存。
+     *
+     * 重新打开同一部影片时，Media3 一定又会读一遍文件头；mp4 的 moov 常常在文件尾，
+     * 于是还要再读一次尾部。这两块每次都要重新走 SMB 往返（局域网 20ms RTT 起，
+     * 加上服务器从休眠里醒来的延迟，就是用户说的「之前打开过的视频重开转圈很久」）。
+     * 把最近读到的块留在内存里，重开时直接命中，省掉这两次往返。
+     *
+     * 只缓存 6 块（约 6MB）：再多就是拿内存换一点点首帧时间，不划算。
+     * 块带 10 分钟有效期 + 文件长度校验，文件被替换后不会读到旧数据。
+     */
+    class Block(val start: Long, val data: ByteArray, val fileSize: Long, val at: Long) {
+        val endExclusive: Long get() = start + data.size
+    }
+
+    private const val MAX_BLOCKS = 6
+    private const val TTL_MS = 10 * 60 * 1000L
+
+    private val blocks = object :
+        java.util.LinkedHashMap<String, MutableList<Block>>(8, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, MutableList<Block>>?,
+        ): Boolean = size > MAX_BLOCKS
+    }
+
+    /** 命中包含 [pos] 的那一块；长度对不上（文件被换过）时顺带清掉 */
+    fun find(url: String, pos: Long, fileSize: Long): Block? = synchronized(blocks) {
+        val list = blocks[url] ?: return@synchronized null
+        val now = SystemClock.elapsedRealtime()
+        list.removeAll { now - it.at > TTL_MS || it.fileSize != fileSize }
+        if (list.isEmpty()) {
+            blocks.remove(url)
+            return@synchronized null
+        }
+        list.firstOrNull { pos >= it.start && pos < it.endExclusive }
+    }
+
+    fun put(url: String, start: Long, buf: ByteArray, length: Int, fileSize: Long) {
+        if (length <= 0) return
+        synchronized(blocks) {
+            val list = blocks.getOrPut(url) { mutableListOf() }
+            list.removeAll { it.start == start }
+            list.add(Block(start, buf.copyOf(length), fileSize, SystemClock.elapsedRealtime()))
+            // 同一文件最多留 3 块（头 + 尾 + 当前播放位置），再旧的滚出去
+            while (list.size > 3) list.removeAt(0)
+        }
+    }
+}
+
 class SmbExoDataSource : BaseDataSource(true) {
     private var url: String = ""
     private var server: SmbServer? = null
@@ -160,6 +222,9 @@ class SmbExoDataSource : BaseDataSource(true) {
     private var remaining = 0L
     private var absolutePos = 0L // 下一次 read 的绝对偏移，用于失效恢复与原子 seek
     private var opened = false
+
+    /** 本次打开是否已做过「文件还在吗」的校验：seek 会重新 open(DataSpec)，只查一次 */
+    private var existenceChecked = false
 
     /**
      * 预读缓冲（惰性分配）。
@@ -175,6 +240,9 @@ class SmbExoDataSource : BaseDataSource(true) {
     private var cacheStart = -1L
     private var cacheLength = 0
 
+    /** 文件总长：判断进程级缓存块是否还覆盖当前播放位置、文件有没有被换过 */
+    private var totalSize = -1L
+
     private fun resetCache() {
         cacheStart = -1L
         cacheLength = 0
@@ -189,6 +257,28 @@ class SmbExoDataSource : BaseDataSource(true) {
         val srv = SmbPlaybackRegistry.serverFor(raw) ?: SmbPlaybackRegistry.serverFor(url)
             ?: throw IOException("SMB 会话已失效，请返回网络页重新打开视频")
         server = srv
+        // 「文件已经被删掉、但播放句柄还开着」的拦截。
+        //
+        // SMB 服务器允许删除一个仍有打开句柄的文件：它只把文件标成 delete-on-close，
+        // 内容继续可读，磁盘空间到最后一次 close 才释放。应用为了快进不重新握手会把
+        // 句柄留在池子里，于是列表没刷新时，一个已经删掉的视频仍能完整播放、还能拖进度
+        // —— 用户的观感就是「源文件删了居然还能播」。
+        //
+        // 只在「池里已有该文件的句柄」时校验：新建句柄本身就是一次 CREATE，文件不在
+        // 会自己报 STATUS_OBJECT_NAME_NOT_FOUND，再查一遍就白多一次往返。
+        // 每个 DataSource 实例只在第一次 open 时判断一次：seek 也会走 open(DataSpec)，
+        // 那一次再问一遍就白多一次往返、还会让拖动多等一个网络来回。
+        if (!existenceChecked) {
+            existenceChecked = true
+            if (SmbHandlePool.isOpen(url) && SmbClient.existsNowBounded(srv, url) == false) {
+                // 句柄逐出、父目录列表缓存作废：用户从「文件不存在」退回去时，
+                // 列表会重新列一次，那条幽灵条目不会再出现，也不会再被点开
+                SmbHandlePool.invalidate(url)
+                SmbClient.forgetParentDir(srv, url)
+                Log.w("MPPplay", "源文件已不在共享里：$url")
+                throw SmbFileGoneException()
+            }
+        }
         val e = SmbHandlePool.acquire(url, srv)
         entry = e
         val total = SmbHandlePool.sizeOf(e)
@@ -204,8 +294,23 @@ class SmbExoDataSource : BaseDataSource(true) {
         // 只有位置跑到窗口外（或首次打开）才丢弃缓存重新预读。
         val hitOffset = pos - cacheStart
         if (cacheLength <= 0 || hitOffset < 0 || hitOffset >= cacheLength) {
-            resetCache()
+            // 先看进程级缓存：重开同一部片子时，头部块与 moov 所在的尾部块
+            // 通常还在里面，直接命中就省掉两次 SMB 往返
+            val cached = SmbReadCache.find(url, pos, total)
+            if (cached != null) {
+                // 复用块时必须保证底层数组至少一个 READ_AHEAD 大：后续未命中时
+                // 会直接往这个数组里读满一块，尾部短块容量不够会越界
+                // 必须拷贝：readIntoCache 会直接往 cache 里读新位置的数据，
+                // 若与进程级缓存共享同一数组，会把 Block.start 对应的数据覆盖成
+                // 别处的内容 —— 下次命中同一块时读到错数据，seek 后花屏/解码失败。
+                cache = cached.data.copyOf(maxOf(cached.data.size, READ_AHEAD_BYTES))
+                cacheStart = cached.start
+                cacheLength = cached.data.size
+            } else {
+                resetCache()
+            }
         }
+        totalSize = total
         opened = true
         transferInitializing(dataSpec)
         transferStarted(dataSpec)
@@ -231,7 +336,24 @@ class SmbExoDataSource : BaseDataSource(true) {
             return n
         }
 
-        // 2) 未命中：一次读满 [READ_AHEAD_BYTES]（不超过剩余长度），readAt 自带原子定位
+        // 2) 未命中：先看进程级缓存里有没有覆盖这个位置的历史块（重开/回到开头）
+        SmbReadCache.find(url, absolutePos, totalSize)?.let { cached ->
+            // 同上：绝不共享进程级缓存的数组引用，否则 readIntoCache 会污染缓存块
+            cache = cached.data.copyOf(maxOf(cached.data.size, READ_AHEAD_BYTES))
+            cacheStart = cached.start
+            cacheLength = cached.data.size
+            val hit = absolutePos - cacheStart
+            if (hit >= 0 && hit < cacheLength) {
+                val n = minOf(want, cacheLength - hit.toInt())
+                System.arraycopy(cached.data, hit.toInt(), buffer, offset, n)
+                absolutePos += n
+                remaining -= n
+                bytesTransferred(n)
+                return n
+            }
+        }
+
+        // 3) 仍未命中：一次读满 [READ_AHEAD_BYTES]（不超过剩余长度），readAt 自带原子定位
         val chunk = minOf(READ_AHEAD_BYTES.toLong(), remaining).toInt()
         val read = readIntoCache(e, chunk, buf)
         if (read <= 0) {
@@ -240,6 +362,7 @@ class SmbExoDataSource : BaseDataSource(true) {
         }
         cacheStart = absolutePos
         cacheLength = read
+        SmbReadCache.put(url, cacheStart, buf, read, totalSize)
         val n = minOf(want, read)
         System.arraycopy(buf, 0, buffer, offset, n)
         absolutePos += n

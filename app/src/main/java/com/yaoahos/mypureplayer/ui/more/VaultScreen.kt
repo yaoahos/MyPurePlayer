@@ -83,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.VaultEntry
 import com.yaoahos.mypureplayer.data.VaultRepo
@@ -125,6 +126,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
  * 保险箱。
@@ -228,7 +230,7 @@ fun VaultScreen(navController: NavHostController) {
                 e.originalFolderName.contains(query, ignoreCase = true)
         }
         val comparator: Comparator<VaultEntry> = when (sortKey) {
-            SortKey.NAME -> compareBy { it.title.lowercase() }
+            SortKey.NAME -> compareBy(NaturalOrder) { it.title }
             SortKey.DATE -> compareBy { it.addedAt }
             SortKey.DURATION -> compareBy { it.durationMs }
             SortKey.SIZE -> compareBy { it.sizeBytes }
@@ -330,7 +332,7 @@ fun VaultScreen(navController: NavHostController) {
             }
             if (randomAccessible) {
                 Playback.play(listOf(Graph.vault.entryToVideoItem(entry, source)), 0)
-                navController.navigate(Routes.PLAYER)
+                navController.openPlayer()
                 return@launchUi
             }
             progressTitle = "正在解密"
@@ -342,7 +344,7 @@ fun VaultScreen(navController: NavHostController) {
             if (file != null) {
                 val item = Graph.vault.entryToVideoItem(entry, file)
                 Playback.play(listOf(item), 0)
-                navController.navigate(Routes.PLAYER)
+                navController.openPlayer()
             } else {
                 // 分两种：文件没了 / 密钥对不上。以前统一写"文件可能已损坏"，
                 // 用户既不知道能不能救，也不知道该找谁 —— 现在按真实原因说话。
@@ -463,7 +465,7 @@ fun VaultScreen(navController: NavHostController) {
                     "已选择 $selectedCount 项"
                 } else if (currentFolder == null) "保险箱" else currentFolderName,
                 subtitle = when {
-                    selection.active -> "轻点勾选或取消 · 右上角可全选"
+                    selection.active -> "点击勾选或取消 · 右上角可全选"
                     !config.enabled -> "尚未设置密码"
                     !unlocked -> "已锁定"
                     entries.isEmpty() -> "已解锁 · 暂无内容"
@@ -641,8 +643,7 @@ fun VaultScreen(navController: NavHostController) {
                 !config.enabled -> EmptyState(
                     icon = Icons.Rounded.Shield,
                     title = "保险箱未启用",
-                    message = "设置密码后，可以把视频隐藏到这里：文件会被加密存放在应用私有目录，" +
-                        "媒体库和文件管理器都看不到。",
+                    message = "设置密码后，视频会加密存放在私有目录，媒体库和文件管理器都看不到。",
                     actionLabel = "设置密码",
                     onAction = {
                         setupWasEnabled = config.enabled
@@ -869,7 +870,7 @@ fun VaultScreen(navController: NavHostController) {
                                 setupWasEnabled = config.enabled
                                 setupOpen = true
                             } else {
-                                oldPinError = "密码不正确"
+                                oldPinError = "密码错误"
                                 Graph.vault.vibrateWrongPin(context)
                             }
                         }
@@ -1157,7 +1158,7 @@ fun VaultScreen(navController: NavHostController) {
                                 closeVault()
                             } else {
                                 disablePin = ""
-                                disableError = "密码不正确"
+                                disableError = "密码错误"
                                 Graph.vault.vibrateWrongPin(context)
                             }
                         }

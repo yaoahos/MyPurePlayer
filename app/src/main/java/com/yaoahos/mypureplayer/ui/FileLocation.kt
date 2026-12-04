@@ -4,9 +4,10 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.SmbPath
 import com.yaoahos.mypureplayer.data.VideoItem
-import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.Alerts
 
 /**
  * 从播放列表 / 历史记录跳到视频所在的文件夹。
@@ -28,10 +29,51 @@ import com.yaoahos.mypureplayer.ui.components.Notice
 object FileLocation {
 
     /** 该条目有没有可定位的目录。串流地址没有本地/网络文件夹。 */
-    fun available(item: VideoItem): Boolean = when (item.source) {
-        MediaSource.SMB -> item.folderKey.isNotBlank() || item.uri.startsWith("smb://", true)
-        MediaSource.LOCAL -> item.folderKey.isNotBlank()
-        MediaSource.STREAM -> false
+    fun available(item: VideoItem): Boolean =
+        item.source != MediaSource.STREAM && unavailableReason(item) == null
+
+    /**
+     * 条目已经「够不着」的原因；null 表示可以正常定位/播放。
+     *
+     * 本地只看文件在不在；网络看服务器是否还在配置里、路径是否仍落在共享目录内。
+     * 不探测网络连通性：断网只是暂时打不开，配置没了才是这条记录真的失效。
+     * 加入列表、在文件夹中显示、播放都共用这一个判断，避免各页面各查一套、结果不一致。
+     */
+    fun unavailableReason(item: VideoItem): String? = when (item.source) {
+        MediaSource.LOCAL ->
+            if (localGone(item)) "${item.fileName} 的原文件已不存在" else null
+
+        MediaSource.SMB -> {
+            val server = Graph.servers.forSmbItem(item.serverId, item.uri)
+            if (server == null) "${item.fileName} 所属网络位置已移除"
+            else {
+                val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
+                when {
+                    folder.isBlank() -> "${item.fileName} 没有可用的目录信息"
+                    !SmbPath.within(folder, server.rootPath) -> "${item.fileName} 已不在当前共享目录内"
+                    // 账号密码失效曾只在进入目录后才暴露，用户白跑一趟；已记录的认证
+                    // 失败在这里直接拦下。重新保存服务器配置会清掉这条记录。
+                    SmbClient.knownAuthFailure(server.id) != null ->
+                        "${item.fileName} 的网络凭据未通过验证"
+                    else -> null
+                }
+            }
+        }
+
+        MediaSource.STREAM -> null
+    }
+
+    /**
+     * 本地条目对应的文件是不是已经不在了。
+     *
+     * 历史 / 播放列表里的记录只存路径，文件可能被别的应用删掉、被清理软件扫走、
+     * 或者整张卡拔了。**任何操作动手之前都要先问一句**：不查的话，用户会看到
+     * 「加入列表成功」，点播放才发现根本没有这个文件。
+     */
+    fun localGone(item: VideoItem): Boolean {
+        if (item.source != MediaSource.LOCAL) return false
+        val path = item.localPath
+        return path.isNullOrBlank() || !java.io.File(path).exists()
     }
 
     /**
@@ -58,26 +100,23 @@ object FileLocation {
     }
 
     fun open(navController: NavHostController, item: VideoItem) {
+        // 一律先判可用性再跳：以前 SMB 走顶部提示条、本地走弹窗，同一个动作两种反馈；
+        // 而且调用方可能没经过 available() 就进来（例如直接点详情里的入口）。
+        val reason = unavailableReason(item)
+        if (reason != null) {
+            Alerts.error(
+                reason,
+                if (item.source == MediaSource.LOCAL) Alerts.Title.FILE else Alerts.Title.LOCATION,
+            )
+            return
+        }
         // 统一只做两件事：算好「垫底标签页 + 从外到内的目录目的地链」，然后共用一段压栈。
         // 返回时全交给 NavHost 逐级 pop；本地链长 1、网络链长 N，机制完全一致。
         val (tabRoute, folderChain) = when (item.source) {
             MediaSource.SMB -> {
-                // 服务器被删掉后历史 / 播放列表里的条目还在，此时点下去不能一声不响：
-                // 用户会以为按钮失灵。直接说明原因并停在这里。
-                val server = Graph.servers.forSmbItem(item.serverId, item.uri)
-                if (server == null) {
-                    Notice.warn("这台网络服务器已不在列表中")
-                    return
-                }
+                val server = Graph.servers.forSmbItem(item.serverId, item.uri) ?: return
                 val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
                 if (folder.isBlank()) return
-                // 安全：历史 / 播放列表可能残留改配置前的旧条目，共享名第一段还匹配，
-                // 但完整路径已不在服务器当前配置的共享目录下。此时绝不跳转 ——
-                // 否则会把用户带到配置范围之外，直接报「网络位置已移除」。
-                if (!SmbPath.within(folder, server.rootPath)) {
-                    Notice.warn("网络位置已移除")
-                    return
-                }
                 // focus 带的是目标视频的稳定标识（uri / 真实路径 / 文件名），只有最深的
                 // 目标目录那一层需要高亮；中间的各级目录传空，避免返回时父目录也亮着。
                 val chain = SmbPath.chainFromRoot(server.rootPath, folder)
@@ -97,11 +136,11 @@ object FileLocation {
         }
 
         // 先把对应标签垫在栈底并把来源页剔掉，落点固定在该标签页。
-        navController.navigate(tabRoute) {
+        navController.navigateOnce(tabRoute) {
             popUpTo(navController.graph.findStartDestination().id) { inclusive = false }
             launchSingleTop = true
         }
         // 从外到内逐级压目录；返回栈本身即目录树历史，按返回键逐级 pop 露出父目录。
-        folderChain.forEach { path -> navController.navigate(path) }
+        folderChain.forEach { path -> navController.navigateOnce(path) }
     }
 }

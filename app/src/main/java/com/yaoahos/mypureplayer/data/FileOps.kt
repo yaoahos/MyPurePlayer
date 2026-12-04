@@ -156,8 +156,13 @@ object FileOps {
             Result.success(target.absolutePath)
         }
 
-    /** 复制到指定目录 */
-    suspend fun copyTo(context: Context, item: VideoItem, dir: File): Result<String> =
+    /** 复制到指定目录；跨卷大文件会持续回报进度（0~1） */
+    suspend fun copyTo(
+        context: Context,
+        item: VideoItem,
+        dir: File,
+        onProgress: (Float) -> Unit = {},
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             val path = item.localPath ?: return@withContext Result.failure(
                 IllegalStateException("这个视频没有真实文件路径"),
@@ -168,15 +173,20 @@ object FileOps {
                 return@withContext Result.failure(IllegalStateException("目标目录不可写"))
             }
             val target = uniqueTarget(dir, item.fileName)
-            if (!copyFile(source, target)) {
+            if (!copyFile(source, target, onProgress)) {
                 return@withContext Result.failure(IllegalStateException("复制失败，请检查存储空间"))
             }
             scan(context, target.absolutePath)
             Result.success(target.absolutePath)
         }
 
-    /** 移动到指定目录 */
-    suspend fun moveTo(context: Context, item: VideoItem, dir: File): Result<String> =
+    /** 移动到指定目录；同卷 rename 瞬间完成，跨卷复制时回报进度 */
+    suspend fun moveTo(
+        context: Context,
+        item: VideoItem,
+        dir: File,
+        onProgress: (Float) -> Unit = {},
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             val path = item.localPath ?: return@withContext Result.failure(
                 IllegalStateException("这个视频没有真实文件路径"),
@@ -187,7 +197,7 @@ object FileOps {
                 return@withContext Result.failure(IllegalStateException("目标目录不可写"))
             }
             val target = uniqueTarget(dir, item.fileName)
-            val ok = source.renameTo(target) || (copyFile(source, target) && source.delete())
+            val ok = source.renameTo(target) || (copyFile(source, target, onProgress) && source.delete())
             if (!ok) {
                 runCatching { target.delete() }
                 return@withContext Result.failure(IllegalStateException("移动失败，请检查写入权限"))

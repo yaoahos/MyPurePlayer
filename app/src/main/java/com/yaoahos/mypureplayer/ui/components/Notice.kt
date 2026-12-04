@@ -91,6 +91,27 @@ object Notice {
 }
 
 /**
+ * 就地结果：留在面板里直到下一次操作，不自动消失。
+ *
+ * 目前只用于 SMB 编辑面板：底部面板是独立窗口，会盖住顶部提示条，测试结果与
+ * 表单校验必须留在输入框下方。其余页面的即时校验、连接测试、保存结果一律走
+ * [Notice]，同类操作不因所在页面不同而换通道。
+ */
+@Composable
+fun InlineResult(
+    text: String,
+    ok: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+        modifier = modifier,
+    )
+}
+
+/**
  * 停留时长：够读完一遍就走，不占着顶部。
  *
  * 原先按 60ms/字叠加、外加最多 4 秒，长句能停到 6 秒 —— 它盖在标题栏和工具栏上方，
@@ -171,8 +192,8 @@ fun NoticeHost(modifier: Modifier = Modifier) {
                     ambientColor = accent.copy(alpha = 0.22f),
                     spotColor = accent.copy(alpha = 0.30f),
                 )
-                .clip(shape)
-                .background(glass.panelStrong)
+                // 每层显式带 shape：clip 建的离屏图层边界是方的，圆角外会漏直角
+                .background(glass.panelStrong, shape)
                 // 语义色薄纱：卡片自己是"带一点该类别颜色"的玻璃，不是一个白底贴上彩边
                 .background(
                     Brush.verticalGradient(
@@ -181,6 +202,7 @@ fun NoticeHost(modifier: Modifier = Modifier) {
                             accent.copy(alpha = if (glass.isDark) 0.05f else 0.03f),
                         ),
                     ),
+                    shape,
                 )
                 // 顶部高光：与 appGlassSurface 同方向，卡片才有"片"的厚度
                 .background(
@@ -190,6 +212,7 @@ fun NoticeHost(modifier: Modifier = Modifier) {
                             Color.Transparent,
                         ),
                     ),
+                    shape,
                 )
                 .border(
                     width = 1.dp,
@@ -208,8 +231,7 @@ fun NoticeHost(modifier: Modifier = Modifier) {
                 Box(
                     Modifier
                         .size(26.dp)
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.14f))
+                        .background(accent.copy(alpha = 0.14f), CircleShape)
                         .border(1.dp, accent.copy(alpha = 0.28f), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {

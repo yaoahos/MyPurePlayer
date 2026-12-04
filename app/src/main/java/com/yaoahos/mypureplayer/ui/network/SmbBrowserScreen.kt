@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +65,7 @@ import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.SmbErrors
@@ -75,6 +77,7 @@ import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.EmptyState
@@ -108,6 +111,7 @@ import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
 import kotlinx.coroutines.launch
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
  * SMB 目录浏览。
@@ -148,6 +152,10 @@ fun SmbBrowserScreen(
         }
     }
     val settings by Graph.settings.settings.collectAsStateWithLifecycle(initialValue = Graph.settings.currentOrNull() ?: AppSettings())
+    // 最近播放那一条：视频按 id 对上，目录按路径前缀判断（网络目录是多层的，
+    // 每一级都要能顺着颜色退回去）
+    val lastPlayedId = settings.lastRemotePlayedId
+    val lastPlayedPath = settings.lastRemotePlayedPath
     // 「删除历史」按选中视频是否有观看记录决定是否置灰
     val history by Graph.history.history.collectAsStateWithLifecycle()
     var server by remember(serverId) { mutableStateOf(Graph.servers.byId(serverId)) }
@@ -218,7 +226,12 @@ fun SmbBrowserScreen(
         val srv = activeServer ?: return@LaunchedEffect
         // 同一目录同时只允许一次列目录在飞：阻塞式 smbj 调用不会因为协程取消而中断，
         // 多次叠加会一起抢连接，spinner 要等最慢那次才停。
-        if (reloadRunning) return@LaunchedEffect
+        //
+        // 但**不能一看到忙就直接 return**：切换目录时旧的 LaunchedEffect 被取消、
+        // 新的立刻启动，此刻旧协程的 finally 还来不及把旗放下 —— 新目录的加载被
+        // 这一行挡掉后就不会再触发，页面一直空着。用户看到的就是「网络列表经常
+        // 刷不出来，返回重进又立马正常」。正确做法是等上一轮收尾再继续。
+        while (reloadRunning) kotlinx.coroutines.delay(60L)
         reloadRunning = true
         error = null
         // 只有下拉刷新（reloadKey 递增且来自下拉手势）才驱动顶部弧线；
@@ -250,10 +263,22 @@ fun SmbBrowserScreen(
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             when {
                 listed.isFailure -> {
-                    if (cached == null) error = SmbErrors.describe(srv, listed.exceptionOrNull()!!)
+                    if (cached == null) {
+                        val msg = SmbErrors.describe(srv, listed.exceptionOrNull()!!)
+                        // 同一类失败统一走居中弹窗：能退就退回上一页再弹（不留空页面），
+                        // 栈底无处可退时只把同一句话留作页面错误态，避免两种样式混用。
+                        error = msg
+                        navController.popBackStack()
+                        Alerts.error(msg, Alerts.Title.LOCATION)
+                    }
                 }
                 listed.getOrNull() == null -> {
-                    if (cached == null) error = "网络位置响应超时，请下拉重试"
+                    if (cached == null) {
+                        val msg = "网络位置响应超时"
+                        error = msg
+                        navController.popBackStack()
+                        Alerts.error(msg, Alerts.Title.LOCATION)
+                    }
                 }
                 else -> entries = SmbClient.videoOnly(listed.getOrNull()!!)
             }
@@ -304,7 +329,7 @@ fun SmbBrowserScreen(
     val filteredVideos = remember(videos, query, sortKey, ascending, durationTick) {
         val base = videos.filter { query.isBlank() || it.title.contains(query, ignoreCase = true) }
         val comparator: Comparator<VideoItem> = when (sortKey) {
-            SortKey.NAME -> compareBy { it.title.lowercase() }
+            SortKey.NAME -> compareBy(NaturalOrder) { it.title }
             SortKey.DATE -> compareBy { it.dateModified }
             SortKey.DURATION -> compareBy { mediaDuration(it) }
             SortKey.SIZE -> compareBy { it.sizeBytes }
@@ -315,11 +340,11 @@ fun SmbBrowserScreen(
     val filteredFolders = remember(folders, query, sortKey, ascending) {
         val base = folders.filter { query.isBlank() || it.name.contains(query, ignoreCase = true) }
         val cmp: Comparator<SmbEntry> = when (sortKey) {
-            SortKey.NAME -> compareBy { it.name.lowercase() }
+            SortKey.NAME -> compareBy(NaturalOrder) { it.name }
             SortKey.DATE -> compareBy { it.lastModified }
             SortKey.SIZE -> compareBy { it.sizeBytes }
             // 文件夹没有时长：按名称兜底，至少不会是服务器返回的乱序
-            SortKey.DURATION -> compareBy { it.name.lowercase() }
+            SortKey.DURATION -> compareBy(NaturalOrder) { it.name }
         }
         base.sortedWith(if (ascending) cmp else cmp.reversed())
     }
@@ -409,18 +434,53 @@ fun SmbBrowserScreen(
     // 下钻进子文件夹 = 压一个新的 smb 目的地。防连点挡两件事：同一目录自己压自己；
     // 转场期间旧层还活着，它上面的卡片再点一次会叠第二次转场。
     var navigationPending by remember { mutableStateOf(false) }
+    // 正在预检的目录地址：这段时间内卡片右上角转圈、不接受第二次点击
+    var probingFolder by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(navigationPending) {
-        if (navigationPending) {
+        if (navigationPending && probingFolder == null) {
             kotlinx.coroutines.delay(600) // 大于转场时长，短于用户再次点击的间隔
             navigationPending = false
         }
     }
+    /**
+     * 进入子文件夹。
+     *
+     * 和「点网络位置卡片」同一条原则：**打不开就别进去**。缓存里已有内容（旧列表能看）
+     * 直接进；没有缓存就先探一次，失败在当前页顶部说一句，不再压出一个
+     * 「无法打开这个位置」的空页面让用户再退一次。
+     */
     fun openFolder(target: String) {
         if (target == path || navigationPending) return
+        val srv = activeServer ?: return
         navigationPending = true
         // 不能加 launchSingleTop：参数化路由只看 destination id，会把上一层目录顶掉，
         // 从子文件夹返回就跳过父目录直达服务器列表。防连点交给上面的 navigationPending。
-        navController.navigate(Routes.smb(serverId, target, addMode, targetPlaylist))
+        fun go() = navController.navigateOnce(Routes.smb(serverId, target, addMode, targetPlaylist))
+        if (SmbClient.cachedList(srv, target) != null) {
+            go()
+            return
+        }
+        probingFolder = target
+        scope.launch {
+            val label = runCatching {
+                java.net.URLDecoder.decode(target.trimEnd('/').substringAfterLast('/'), "UTF-8")
+            }.getOrDefault("这个位置")
+            val probed = runCatching { SmbClient.list(srv, target) }
+            probingFolder = null
+            navigationPending = false
+            val failure = probed.exceptionOrNull()
+            when {
+                failure != null -> Alerts.error(
+                    SmbErrors.headline(srv, failure),
+                    Alerts.Title.LOCATION,
+                )
+                probed.getOrNull() == null -> Alerts.error(
+                    "目录「$label」未响应连接请求",
+                    Alerts.Title.LOCATION,
+                )
+                else -> go()
+            }
+        }
     }
     PageTopBarHost(
         title = title,
@@ -540,8 +600,11 @@ fun SmbBrowserScreen(
                             ) {
                                 selection.exit()
                                 scope.launch {
+                                    // 先给反馈再生成：网络抽帧要四五秒，等结果再提示
+                                    // 这段时间界面毫无反应，用户会以为没点上、连着点好几次。
+                                    Notice.info("正在重新生成缩略图…")
                                     val ok = runCatching {
-                                        Thumbnails.resetThumbnail(context, target, activeServer)
+                                        Thumbnails.resetThumbnail(context, target, activeServer).await()
                                     }.getOrDefault(false)
                                     if (ok) {
                                         Notice.success("已换一帧画面")
@@ -698,6 +761,7 @@ fun SmbBrowserScreen(
                                 },
                                 selected = selection.contains("d:${folder.url}"),
                                 selecting = selection.active,
+                                lastPlayed = folderContainsLastPlayed(lastPlayedPath, folder.url),
                             )
                         }
                         if (filteredFolders.isNotEmpty() && visibleVideos.isNotEmpty()) {
@@ -722,6 +786,7 @@ fun SmbBrowserScreen(
                                 selected = selection.contains("v:${item.id}"),
                                 selecting = selection.active,
                                 focused = FileLocation.matches(item, activeFocus),
+                                lastPlayed = item.id == lastPlayedId,
                             )
                         }
                     }
@@ -760,6 +825,7 @@ fun SmbBrowserScreen(
                                     },
                                     selected = selection.contains("d:${folder.url}"),
                                     selecting = selection.active,
+                                    lastPlayed = folderContainsLastPlayed(lastPlayedPath, folder.url),
                                 )
                             }
                         }
@@ -785,6 +851,7 @@ fun SmbBrowserScreen(
                                     selected = selection.contains("v:${item.id}"),
                                     selecting = selection.active,
                                     focused = FileLocation.matches(item, activeFocus),
+                                    lastPlayed = item.id == lastPlayedId,
                                 )
                             }
                         }
@@ -842,7 +909,7 @@ fun SmbBrowserScreen(
     pendingHistoryDelete?.let { targets ->
         ConfirmDialog(
             title = "删除观看记录",
-            message = "已选中的 ${targets.size} 个视频的观看记录将被删除，不会删除 NAS 上的文件。",
+            message = "将删除所选 ${targets.size} 个视频的观看记录，不会删除服务器上的文件。",
             confirmText = "删除",
             destructive = true,
             onConfirm = {
@@ -921,7 +988,7 @@ private fun PageTopBarHost(
                 )
                 selectionActive -> PageTopBar(
                     title = "已选择 $selectionCount 项",
-                    subtitle = "轻点勾选或取消 · 右上角可全选",
+                    subtitle = "点击勾选或取消 · 右上角可全选",
                     onBack = onExitSelection,
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -981,7 +1048,7 @@ private fun playFromFolder(
     val index = list.indexOfFirst { it.uri == item.uri }
     val queue = if (index >= 0) list else listOf(item)
     Playback.playChecked(queue, if (index >= 0) index else 0) {
-        navController.navigate(Routes.PLAYER)
+        navController.openPlayer(item)
     }
 }
 
@@ -1088,4 +1155,18 @@ private fun AddModeVideoRow(
         }
         Checkbox(checked = checked, onCheckedChange = null)
     }
+}
+
+/**
+ * 某个网络目录里是否装着最近播放过的那一条。
+ *
+ * 用路径前缀判断而不是「再列一次目录」：目录的 url 是 smb://host/share/path 形式，
+ * 只要最近播放的完整路径以它开头（并且后面紧跟分隔符），这条就一定在它下面。
+ * 这样从共享根一路退到任何一层，沿途每一级目录都会被染色。
+ */
+private fun folderContainsLastPlayed(lastPath: String, folderUrl: String): Boolean {
+    if (lastPath.isBlank() || folderUrl.isBlank()) return false
+    val dir = folderUrl.trimEnd('/')
+    return lastPath == dir ||
+        (lastPath.startsWith(dir) && lastPath.getOrNull(dir.length) == '/')
 }

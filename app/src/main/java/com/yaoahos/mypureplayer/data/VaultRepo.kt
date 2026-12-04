@@ -2,6 +2,7 @@ package com.yaoahos.mypureplayer.data
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -130,6 +131,19 @@ class VaultRepo(
         kotlinx.coroutines.SupervisorJob() + Dispatchers.Default,
     )
     private var autoLockJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * 移入保险箱时「把封面搬进去」的后台作用域。
+     *
+     * 封面只能在明文还在的时候取（密文再也抽不出画面），所以这一步必须在删明文之前
+     * 完成；但它并不需要占用加密的时间窗。串行写在加密之后，进度条会停在同一格好几秒
+     * ——与「移入回收站」那次是同一类问题（见 [TrashRepo.coverScope]）。改成与加密
+     * 并行、删明文之前汇合，等待量从「加密 + 抽帧」变成两者取慢的那个。
+     */
+    private val coverScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() +
+            Dispatchers.IO.limitedParallelism(2),
+    )
 
     val hasPin: Boolean get() = _config.value.enabled
 
@@ -374,6 +388,19 @@ class VaultRepo(
                 vib?.vibrate(90L)
             }
         }
+    }
+
+    /**
+     * 「配置还在、但设备上的安全密钥已经没了」。
+     *
+     * 典型来源：卸载重装 / 清除应用数据 / 恢复出厂 / 换机从备份恢复 ——
+     * AndroidKeyStore 密钥不参与备份，会整体消失。此时 PIN 永远验不过，
+     * 但界面若只说「密码错误」，用户会误以为记错了密码、反复试到锁定。
+     * 上层据此给出明确提示，避免误导。
+     */
+    fun sealKeyLost(): Boolean {
+        val cfg = _config.value
+        return cfg.enabled && cfg.salt.isNotBlank() && !Crypto.pinSealKeyExists()
     }
 
     /**
@@ -631,17 +658,33 @@ class VaultRepo(
                 // 就会重名，加密输出会覆盖已有密文，两条索引指向同一个文件。
                 val stored = "v_${System.currentTimeMillis()}_${index}_${randomHex()}.bin"
                 val target = File(root, stored)
+                // 缩略图跟着条目一起进保险箱：此刻明文还在，缓存里也多半已经有图。
+                // 不做解密抽帧（既慢，也违背「内容只在播放时解密」），也不共用普通
+                // 缓存目录（那里的图按 LRU 淘汰，淘汰后密文再也补不回来）。
+                //
+                // 与加密并行跑：抽帧在系统缩略图缺失时要解码，单文件就是几秒；
+                // 串行放在加密之后，用户看到的是进度条停在这一格不动。
+                // mtime 必须在删明文**之前**读：加密完成后 source.delete() 一执行，
+                // 按原路径就读不到时间了（和回收站那边同一个坑），条目会永远记 0。
+                val originalMtime = runCatching { source.lastModified() }.getOrDefault(0L)
+                val cover = coverScope.async {
+                    runCatching { Thumbnails.carryIntoVault(context, item, stored) }
+                }
                 val ok = Crypto.encrypt(source, target) { p -> onProgress(index, items.size, p) }
                 if (!ok) {
                     android.util.Log.e("VaultRepo", "encrypt failed for ${item.fileName}")
+                    // 解码是阻塞调用，取消拦不住已经在跑的那一次：等它自己收尾再删图，
+                    // 否则会留下一张指向已删除密文的孤儿封面
+                    cover.invokeOnCompletion {
+                        runCatching { Thumbnails.dropVaultThumb(context, stored) }
+                    }
+                    cover.cancel()
                     runCatching { target.delete() }
                     lastError = "加密失败：${item.fileName}（可能空间不足）"
                     return@forEachIndexed
                 }
-                // 缩略图跟着条目一起进保险箱：此刻明文还在，缓存里也多半已经有图。
-                // 不做解密抽帧（既慢，也违背「内容只在播放时解密」），也不共用普通
-                // 缓存目录（那里的图按 LRU 淘汰，淘汰后密文再也补不回来）。
-                runCatching { Thumbnails.carryIntoVault(context, item, stored) }
+                // 封面必须在删明文之前落盘，这里才汇合
+                runCatching { cover.await() }
                 // 加密成功后才删除明文
                 val deleted = source.delete()
                 if (!deleted) {
@@ -649,7 +692,9 @@ class VaultRepo(
                     // 明文删不掉就放弃这条，避免出现「保险箱里一份、外面还看得见」
                     runCatching { target.delete() }
                     // 密文没了，带过来的封面也要一起回滚，否则留在 vault_thumbs 里成孤儿
-                    runCatching { Thumbnails.dropVaultThumb(context, stored) }
+                    cover.invokeOnCompletion {
+                        runCatching { Thumbnails.dropVaultThumb(context, stored) }
+                    }
                     lastError = "无法删除原文件：${item.fileName}（请检查「所有文件访问权限」）"
                     return@forEachIndexed
                 }
@@ -671,6 +716,9 @@ class VaultRepo(
                     width = item.width,
                     height = item.height,
                     addedAt = System.currentTimeMillis(),
+                    // 加密会写出全新的密文文件，mtime 必然是「现在」；上面已经记下源文件的，
+                    // 移出时再写回，保证「加密→还原」不改文件日期。
+                    originalModified = originalMtime,
                     storedName = stored,
                 )
                 added += entry
@@ -790,6 +838,11 @@ class VaultRepo(
             return null
         }
         runCatching { source.delete() }
+        // 解密写出的是新文件，mtime 是刚才那一刻；把加密前记录的时间写回去。
+        // 必须放在 FileOps.scan 之前：媒体库会按文件 mtime 记 DATE_MODIFIED。
+        if (entry.originalModified > 0L) {
+            runCatching { target.setLastModified(entry.originalModified) }
+        }
         // 图跟着回来：移入时是从本地缓存搬过去的，移出就搬回本地路径的 key，
         // 否则用户刚恢复出来的视频在列表里又是一枚默认图标。
         runCatching { Thumbnails.carryOutOfVault(context, entry.storedName, target.absolutePath) }
@@ -906,7 +959,8 @@ class VaultRepo(
         source = MediaSource.LOCAL,
         durationMs = entry.durationMs,
         sizeBytes = entry.sizeBytes,
-        dateModified = entry.addedAt,
+        // 优先用加密前的文件时间；旧条目没有记录时才退回加入保险箱的时间
+        dateModified = entry.originalModified.takeIf { it > 0L } ?: entry.addedAt,
         folderName = entry.originalFolderName,
         folderKey = "vault",
         width = entry.width,

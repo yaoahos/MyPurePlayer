@@ -87,6 +87,32 @@ internal class SmbConnection(
         }
     }
 
+    /**
+     * 按名字问一次文件属性：文件还在返回 true，确定不存在返回 false。
+     *
+     * 存在的意义是识破「文件已经被删掉、但旧句柄还开着」这种状态。
+     * SMB 服务器允许删除一个仍有打开句柄的文件：它只是把文件标成 delete-on-close，
+     * 内容继续可读，磁盘空间等最后一个句柄关闭才释放。于是应用里那个缓存着句柄的
+     * 视频，在被删之后仍能完整播放、还能拖进度 —— 用户看到的就是「源文件删了还能播」。
+     * 按名字查询命中的是目录索引，文件一旦被删就查不到，正好能发现这件事。
+     *
+     * 走已有连接（一次 QUERY_INFO，局域网个位数毫秒），不新建会话。
+     * 与 [openReader] 共用一把锁：连接被另一线程重建时不会查到已关闭的共享上。
+     */
+    fun fileExists(loc: SmbPath.Loc): Boolean {
+        if (loc.share.isEmpty() || loc.path.isEmpty()) return false
+        return synchronized(shareLock) {
+            try {
+                diskShare(loc.share).getFileInformation(loc.path)
+                true
+            } catch (t: Throwable) {
+                // 只有「名字找不到」才算不存在；超时、权限、连接断开都往上抛，
+                // 由调用方当成「判断不了」照常播放，不能因为一次抖动就拦下正常视频
+                if (SmbErrors.isNotFound(t)) false else throw t
+            }
+        }
+    }
+
     override fun close() {
         synchronized(shareLock) {
             shares.values.forEach { runCatching { it.close() } }
@@ -103,7 +129,7 @@ internal class SmbConnection(
 
         /** 用户没填共享名时的统一提示：SMB 协议本身没有「列共享」的能力，只能引导填写 */
         const val NoShareHint =
-            "请先填写「默认共享目录」（例如 media）。SMB 协议不提供共享列表，客户端必须知道要进哪个共享。"
+            "请填写共享名，例如 media"
 
         /**
          * 全局共享的配置。
@@ -144,13 +170,29 @@ internal class SmbConnection(
 
         fun open(server: SmbServer): SmbConnection {
             val client = SMBClient(buildConfig())
-            val connection = client.connect(server.host)
+            // host 里可能带端口（192.168.3.6:1000）：不填走 445，填了按填的连。
+            val target = SmbInput.parse(server.host)
+            val connection = try {
+                client.connect(target.host, target.port)
+            } catch (t: Throwable) {
+                runCatching { client.close() }
+                throw t
+            }
             val auth = if (server.username.isBlank()) {
                 AuthenticationContext.anonymous()
             } else {
                 AuthenticationContext(server.username, server.password.toCharArray(), server.domain)
             }
-            val session = connection.authenticate(auth)
+            // 密码/账号错误会在 authenticate 抛异常；此时 connect 建立的 TCP 连接与
+            // 配置了 1MB 缓冲的 SMBClient 都不会有人 close，反复试密码会持续泄漏
+            // socket、线程与大缓冲区。认证失败必须成对释放后再把异常抛给调用方翻译。
+            val session = try {
+                connection.authenticate(auth)
+            } catch (t: Throwable) {
+                runCatching { connection.close() }
+                runCatching { client.close() }
+                throw t
+            }
             return SmbConnection(server, client, connection, session)
         }
     }
@@ -170,6 +212,17 @@ internal class SmbConnection(
 private object TunedSocketFactory : SocketFactory() {
     private const val SOCKET_BUFFER_BYTES = 1024 * 1024
 
+    /**
+     * TCP 建连超时（等 SYN 应答的时间）。
+     *
+     * 这一项和 smbj 的 `withTimeout` 不是一回事：后者约束的是 SMB 协议请求，
+     * 而 `Socket.connect()` 不传超时走的是系统默认值 —— Android 上 SYN 重试要
+     * 20~130 秒才返回。局域网内丢包极少，3 秒还没握手基本就是「对方不在这个网里」，
+     * 典型场景是出门用移动数据、从历史里点开一条局域网共享里的视频：
+     * 以前要转圈半分钟以上才报错，现在三秒内就失败并给出提示。
+     */
+    private const val CONNECT_TIMEOUT_MS = 3_000
+
     private fun tune(socket: Socket): Socket {
         runCatching {
             socket.receiveBufferSize = SOCKET_BUFFER_BYTES
@@ -179,29 +232,43 @@ private object TunedSocketFactory : SocketFactory() {
         return socket
     }
 
+    /**
+     * 建一条已调优的 socket。
+     *
+     * 顺序不能换：收发缓冲与 TCP_NODELAY 必须在 connect 之前设置，
+     * Linux/Android 上连接之后再改只对后续数据生效，窗口仍按建连时的值协商。
+     */
+    private fun open(
+        address: java.net.InetSocketAddress,
+        local: java.net.InetSocketAddress? = null,
+    ): Socket = tune(Socket()).also { socket ->
+        if (local != null) socket.bind(local)
+        socket.connect(address, CONNECT_TIMEOUT_MS)
+    }
+
     override fun createSocket(): Socket = tune(Socket())
 
     override fun createSocket(host: String?, port: Int): Socket =
-        tune(Socket()).also { it.connect(java.net.InetSocketAddress(host, port)) }
+        open(java.net.InetSocketAddress(host, port))
 
     override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
-        tune(Socket()).also {
-            it.bind(java.net.InetSocketAddress(localHost, localPort))
-            it.connect(java.net.InetSocketAddress(host, port))
-        }
+        open(
+            java.net.InetSocketAddress(host, port),
+            java.net.InetSocketAddress(localHost, localPort),
+        )
 
     override fun createSocket(host: InetAddress?, port: Int): Socket =
-        tune(Socket()).also { it.connect(java.net.InetSocketAddress(host, port)) }
+        open(java.net.InetSocketAddress(host, port))
 
     override fun createSocket(
         address: InetAddress?,
         port: Int,
         localAddress: InetAddress?,
         localPort: Int,
-    ): Socket = tune(Socket()).also {
-        it.bind(java.net.InetSocketAddress(localAddress, localPort))
-        it.connect(java.net.InetSocketAddress(address, port))
-    }
+    ): Socket = open(
+        java.net.InetSocketAddress(address, port),
+        java.net.InetSocketAddress(localAddress, localPort),
+    )
 }
 
 /** 目录项是不是目录：smbj 给的是原始 FILE_ATTRIBUTE_* 位图 */

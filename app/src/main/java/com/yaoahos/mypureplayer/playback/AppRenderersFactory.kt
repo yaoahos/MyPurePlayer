@@ -1,12 +1,22 @@
 package com.yaoahos.mypureplayer.playback
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.media3.common.C
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 
 /**
  * 带音频直通能力的渲染器工厂。
@@ -34,7 +44,69 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
  * 才会按新设备重新判定。Media3 没有提供运行中更新能力集的公开接口，
  * 而重建播放器会打断正在播的内容，代价更大。
  */
-internal class AppRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+internal class AppRenderersFactory(
+    context: Context,
+    /**
+     * true = 软件解码：视频轨只挑不依赖硬解器的解码器。
+     *
+     * 渲染器在播放器构造时就固定下来，所以切换解码方式必须重建播放器 ——
+     * 见 `Playback.toggleHardwareDecode()`。
+     */
+    private val softwareDecode: Boolean = false,
+    /** 渲染器真正送出 cue 时回调：true 表示位图字幕，样式项必须置灰。 */
+    private val onCueKind: (bitmapCue: Boolean) -> Unit = {},
+) : DefaultRenderersFactory(context) {
+
+    /**
+     * 视频渲染器：软件解码时把系统硬解器从候选里摘掉。
+     *
+     * 只过滤、不换实现——仍然交给 Media3 的 MediaCodecVideoRenderer，
+     * 因此缓冲、HDR、缩放这些行为与硬解完全一致，区别只在选中哪个 codec。
+     * 若该编码在这台设备上没有纯软件解码器（HEVC 10bit 常见），回退到默认候选
+     * 并记一条日志：宁可继续能播，也不要因为切了开关就放不出来。
+     */
+    @UnstableApi
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>,
+    ) {
+        val selector = if (softwareDecode) SoftwareOnlySelector else mediaCodecSelector
+        super.buildVideoRenderers(
+            context,
+            extensionRendererMode,
+            selector,
+            enableDecoderFallback,
+            eventHandler,
+            eventListener,
+            allowedVideoJoiningTimeMs,
+            out,
+        )
+        Log.i(TAG, "视频解码方式: ${if (softwareDecode) "软件" else "硬件"}（渲染器已按此重建）")
+    }
+
+    /** 只保留纯软件解码器；一个都没有时退回默认候选，保证还能播。 */
+    private object SoftwareOnlySelector : MediaCodecSelector {
+        override fun getDecoderInfos(
+            mimeType: String,
+            requiresSecureDecoder: Boolean,
+            requiresTunnelingDecoder: Boolean,
+        ): List<MediaCodecInfo> {
+            val all = MediaCodecSelector.DEFAULT
+                .getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+            val software = all.filter { it.softwareOnly }
+            if (software.isEmpty() && all.isNotEmpty()) {
+                Log.w(TAG, "$mimeType 没有纯软件解码器，回退到系统候选")
+                return all
+            }
+            return software
+        }
+    }
 
     override fun buildAudioSink(
         context: Context,
@@ -48,6 +120,25 @@ internal class AppRenderersFactory(context: Context) : DefaultRenderersFactory(c
             .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
             .setAudioCapabilities(capabilities)
             .build()
+    }
+
+    /**
+     * 用可平移时间轴的文本渲染器替换 Media3 默认的 [TextRenderer]。
+     *
+     * 字幕延迟必须在这一层做：Media3 在轨道解析阶段就把 SRT / ASS / 内嵌文本轨
+     * 统一成 cue，只有渲染器拿得到"当前播放位置"这个输入。此前自己解析字幕再贴到
+     * SubtitleView 的方案对内嵌轨无能为力（MediaExtractor 读不到文本 sample），
+     * 用户看到的正是"延迟不生效"。见 [OffsetTextRenderer]。
+     */
+    @UnstableApi
+    override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>,
+    ) {
+        out.add(OffsetTextRenderer(StyleProbeTextOutput(output, onCueKind), outputLooper))
     }
 
     /** 把能力集翻成一行可读日志，接功放排查时直接看这行。 */
@@ -69,5 +160,33 @@ internal class AppRenderersFactory(context: Context) : DefaultRenderersFactory(c
 
     private companion object {
         const val TAG = "Playback"
+    }
+}
+
+/**
+ * 探测字幕 cue 的真实形态。
+ *
+ * 只看字幕轨的 MIME 会漏判：ASS/SSA 在部分片源里被 Media3 统一改写成
+ * `application/x-media3-cues`，而 libass 解析出来的 cue 自带 bitmap，
+ * SubtitleView 只负责把这张图贴上去 —— 字号、颜色、描边对它不是同一个渲染路径。
+ * 等 cue 真的送出来再判，才能把所有「改了没反应」的字幕一网打尽。
+ */
+@Suppress("DEPRECATION", "OVERRIDE_DEPRECATION") // 两套 onCues 都要转发，Media3 1.x 仍会按渲染路径挑其中一套调用
+private class StyleProbeTextOutput(
+    private val delegate: TextOutput,
+    private val onCueKind: (Boolean) -> Unit,
+) : TextOutput {
+    override fun onCues(cues: List<Cue>) {
+        // 空 cue 只是两句话之间的空档，不代表换了字幕类型；这时不改判定，
+        // 否则位图字幕在每句之间都会把四项重新放开。
+        if (cues.isNotEmpty()) onCueKind(cues.any { it.bitmap != null })
+        delegate.onCues(cues)
+    }
+
+    override fun onCues(cueGroup: CueGroup) {
+        if (cueGroup.cues.isNotEmpty()) {
+            onCueKind(cueGroup.cues.any { it.bitmap != null })
+        }
+        delegate.onCues(cueGroup)
     }
 }

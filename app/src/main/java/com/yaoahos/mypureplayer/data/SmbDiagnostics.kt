@@ -35,9 +35,12 @@ object SmbDiagnostics {
     private const val CONNECT_TIMEOUT_MS = 6000
 
     fun explain(server: SmbServer, error: Throwable): SmbFailure {
-        val resolved = runCatching { InetAddress.getByName(server.host) }.getOrNull()
+        // host 可能带自定义端口（192.168.3.6:1000）：解析和探测都要用拆出来的 host + port，
+        // 否则 getByName("192.168.3.6:1000") 直接失败、探测又永远打 445。
+        val target = SmbInput.parse(server.host)
+        val resolved = runCatching { InetAddress.getByName(target.host) }.getOrNull()
         val ip = resolved?.hostAddress
-        val tcpOk = ip != null && canConnect(ip, 445)
+        val tcpOk = ip != null && canConnect(ip, target.port)
 
         val base = SmbErrors.describe(error)
         // 服务器只说「拒绝访问」时，分不清是没填账号、没填密码还是填错了。
@@ -45,19 +48,19 @@ object SmbDiagnostics {
         val authIssue = SmbErrors.isAuthFailure(error)
         val hint = when {
             server.host.isBlank() ->
-                "服务器地址是空的：请填写 IP 或主机名，例如 192.168.1.5"
+                "还没填服务器地址"
 
             resolved == null ->
-                "解析不到「${server.host}」：地址可能写错，或者这是一台只能靠 NetBIOS 广播发现的设备，先改用它的 IP 试试"
+                "找不到「${server.host}」，请确认地址"
 
             !tcpOk ->
-                "能解析到 $ip，但 445 端口连不上：这台设备可能关了文件共享、防火墙拦了 445，或者手机和它不在同一个网络"
+                "连不上 $ip，请确认对方已开启共享且在同一网络"
 
             authIssue && server.username.isBlank() ->
-                "这个共享需要账号：请填写用户名（NAS / Windows 上的本地账号，不是邮箱或手机号）"
+                "这个共享需要账号和密码"
 
             authIssue && server.password.isBlank() ->
-                "「${server.username}」的密码是空的：请填写密码后重试"
+                "密码为空"
 
             else -> base
         }
@@ -65,7 +68,7 @@ object SmbDiagnostics {
         val short = when {
             server.host.isBlank() -> "地址为空"
             resolved == null -> "找不到设备"
-            !tcpOk -> "445 端口不通"
+            !tcpOk -> "连不上设备"
             authIssue && server.username.isBlank() -> "账号为空"
             authIssue && server.password.isBlank() -> "密码为空"
             else -> SmbErrors.headline(error)
@@ -77,7 +80,7 @@ object SmbDiagnostics {
             appendLine("share=${server.share.ifBlank { "-" }}")
             appendLine("user=${server.username.ifBlank { "(anonymous)" }}")
             appendLine("domain=${server.domain.ifBlank { "-" }}")
-            appendLine("tcp445=$tcpOk")
+            appendLine("tcp${target.port}=$tcpOk")
             appendLine("error=${error.javaClass.name}: ${error.message}")
             (error as? SMBApiException)?.let {
                 appendLine("ntstatus=0x%08X".format(it.statusCode))

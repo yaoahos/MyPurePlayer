@@ -1,6 +1,8 @@
 package com.yaoahos.mypureplayer
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import android.os.StrictMode
 import com.yaoahos.mypureplayer.data.BackupPrefs
 import com.yaoahos.mypureplayer.data.CloudBackupScheduler
@@ -32,8 +34,35 @@ class App : Application() {
         installCrashRecorder()
         if (BuildConfig.DEBUG) installStrictMode()
         Graph.init(this)
+        registerActivityWindowTracking()
         restoreCloudBackupSchedule()
         autoCheckUpdate()
+    }
+
+    /**
+     * 记录当前在前台的 Activity，供「跳转播放页前预设屏幕方向」使用。
+     *
+     * 播放跳转散落在 9 个入口（本地/历史/网络/播放列表/保险箱…），逐个往下传 Context
+     * 既啰嗦又容易漏，这里统一登记一次。只存弱引用，Activity 销毁不会被这里绊住。
+     */
+    private fun registerActivityWindowTracking() {
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityResumed(activity: Activity) {
+                    com.yaoahos.mypureplayer.ui.PlayerEntryActivity.onResumed(activity)
+                }
+
+                override fun onActivityPaused(activity: Activity) {
+                    com.yaoahos.mypureplayer.ui.PlayerEntryActivity.onPaused(activity)
+                }
+
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityStarted(activity: Activity) = Unit
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
     }
 
     /**

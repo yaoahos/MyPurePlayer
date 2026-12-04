@@ -76,7 +76,7 @@ object BackupCrypto {
             String(cipher.doFinal(sealed), Charsets.UTF_8)
         } catch (_: Exception) {
             // GCM 校验失败只有两种可能：口令错，或文件被改过。不区分，避免变成口令试探的工具。
-            throw IllegalArgumentException("密码不正确，或备份文件已损坏")
+            throw IllegalArgumentException("密码错误，或备份文件已损坏")
         }
     }
 

@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.network
 
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
@@ -74,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.SmbInput
 import com.yaoahos.mypureplayer.data.SmbErrors
@@ -82,6 +84,7 @@ import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.ui.MainScaffold
 import com.yaoahos.mypureplayer.ui.MainTab
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.FabInsets
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
@@ -92,6 +95,7 @@ import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.InlineResult
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -122,6 +126,9 @@ fun NetworkScreen(navController: NavHostController) {
     // 删除先记录目标，弹确认框；单条与批量共用同一条路径
     var pendingDelete by remember { mutableStateOf<List<SmbServer>?>(null) }
     var testing by remember { mutableStateOf<SmbServer?>(null) }
+    // 同一台服务器重复点「测试」时 testing 对象不变，LaunchedEffect 的 key 不会更新，
+    // 第二次点击没有任何反应。用递增令牌保证每次点击都真正发起一次测试。
+    var testNonce by remember { mutableStateOf(0) }
     // 长按进入选择态；动作只在顶栏与底部操作栏出现
     val selection = remember { ListSelection() }
 
@@ -148,70 +155,52 @@ fun NetworkScreen(navController: NavHostController) {
     // 连续 navigate 同一个 smb 目的地，压出一叠相同页面（表现为"重复进入同一个文件夹"）。
     // 这里在导航层加闸门，600ms 大于转场时长、短于用户再次主动点击的间隔。
     var navigationPending by remember { mutableStateOf(false) }
+    // 预检在飞：连接慢的时候可能超过 600ms 闸门，靠它继续挡住连点
+    var probingServer by remember { mutableStateOf(false) }
     LaunchedEffect(navigationPending) {
-        if (navigationPending) {
+        if (navigationPending && !probingServer) {
             kotlinx.coroutines.delay(600)
             navigationPending = false
         }
     }
-    // 正在预检连接的共享：同时充当第二次防连点（预检可能跑十几秒）
-    var connecting by remember { mutableStateOf<SmbServer?>(null) }
-    // 转圈再延迟一点出现：局域网里预检常常一两百毫秒就完成，圈刚画出来人就跳进去了，
-    // 看起来像闪了一下。超过阈值还没进才显示，快到看不见的情况干脆不画。
-    var ringVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(connecting) {
-        ringVisible = false
-        if (connecting == null) return@LaunchedEffect
-        kotlinx.coroutines.delay(CONNECTING_RING_DELAY_MS)
-        ringVisible = true
-    }
 
     /**
-     * 打开共享前先确认「它现在真的能打开」。
+     * 打开共享。
      *
-     * 旧实现直接 navigate：NAS 关机、换了网络、密码被改了的时候，用户会先看到一个
-     * 完整的空页面，页面中间再竖一条红色错误——那看起来像应用自己坏了，而且还得手动返回。
-     * 现在把这一次失败留在列表页，用顶部提示条说明原因。
-     *
-     * 预检本身就是列根目录，结果进 SmbClient 的目录缓存，真正进入时能直接出列表，
-     * 不会多花一次网络往返。
+     * 规则和「点视频进播放页」一致：**能打开才进**。缓存里已经有根目录（刚浏览过、
+     * 或者上一次进来留下的）就直接跳，零等待；没有缓存就在原地探一次，无法访问时
+     * 就地弹出说明，不压出一个空页面让用户再退一次。
      */
     fun openServer(server: SmbServer) {
-        if (navigationPending || connecting != null) return
-        navigationPending = true
-        // 有缓存（5 分钟内进过）就直接进：旧列表能看，不该被强制预检挡在门外。
-        if (SmbClient.cachedList(server, server.rootPath) != null) {
-            navController.navigate(Routes.smb(server.id, server.rootPath))
+        // 600ms 的转场闸门内的连点：转场正在进行，不需要任何提示。
+        if (navigationPending || probingServer) return
+        // 断网时不让进：进去也只能看到错误态，不如在门口直接说清楚。
+        if (!com.yaoahos.mypureplayer.data.NetworkState.hasLan()) {
+            Alerts.error("当前未连接局域网，无法访问网络共享", Alerts.Title.NETWORK)
             return
         }
-        connecting = server
-        scope.launchUi {
-            // 超时按「最坏冷连接」给：SMB 握手 20s + 认证 + 列一次目录。
-            // 比共享页面里的 70s 短，是因为这里没有任何内容可看，等太久只会让人以为卡死。
-            val probe = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(CONNECT_PROBE_TIMEOUT_MS) {
-                    SmbClient.list(server, server.rootPath)
-                }
-            }
-                // 取消不是失败：切标签 / 离开网络页时协程被取消，runCatching 会把它当成
-                // 一次异常，接着就在别的页面上弹「连接失败」。这里原样抛出。
-                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-            connecting = null
+        navigationPending = true
+        fun go() = navController.navigateOnce(Routes.smb(server.id, server.rootPath))
+        if (SmbClient.cachedList(server, server.rootPath) != null) {
+            go()
+            return
+        }
+        probingServer = true
+        scope.launch {
+            val probed = runCatching { SmbClient.list(server, server.rootPath) }
+            probingServer = false
+            navigationPending = false
+            val failure = probed.exceptionOrNull()
             when {
-                probe.isFailure -> {
-                    navigationPending = false
-                    Notice.error("「${server.name}」${SmbErrors.headline(server, probe.exceptionOrNull()!!)}")
-                }
-                probe.getOrNull() == null -> {
-                    navigationPending = false
-                    Notice.error("「${server.name}」连接超时")
-                }
-                else -> {
-                    // 预检可能跑了几秒，原来的 600ms 闸门早已复位；这里重新举起，
-                    // 挡住转场期间的连点（否则会压出两层相同的页面）。
-                    navigationPending = true
-                    navController.navigate(Routes.smb(server.id, server.rootPath))
-                }
+                failure != null -> Alerts.error(
+                    SmbErrors.headline(server, failure),
+                    Alerts.Title.LOCATION,
+                )
+                probed.getOrNull() == null -> Alerts.error(
+                    "${server.name} 未响应连接请求",
+                    Alerts.Title.LOCATION,
+                )
+                else -> go()
             }
         }
     }
@@ -234,7 +223,7 @@ fun NetworkScreen(navController: NavHostController) {
         }
         val comparator: Comparator<SmbServer> = when (sortKey) {
             SortKey.DATE -> compareBy { it.id }
-            else -> compareBy { it.name.lowercase() }
+            else -> compareBy(NaturalOrder) { it.name }
         }
         base.sortedWith(if (ascending) comparator else comparator.reversed())
     }
@@ -263,7 +252,7 @@ fun NetworkScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedServers.size} 项",
-                    subtitle = "轻点勾选或取消 · 右上角可全选",
+                    subtitle = "点击勾选或取消 · 右上角可全选",
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -309,24 +298,16 @@ fun NetworkScreen(navController: NavHostController) {
                         },
                         SelectionAction(Icons.Rounded.NetworkCheck, "测试", enabled = canAct && soloServer != null) {
                             soloServer?.let { testing = it }
+                            testNonce++
                             selection.exit()
                         },
                         SelectionAction(Icons.Rounded.Edit, "编辑", enabled = canAct && soloServer != null) {
                             if (soloServer != null) { editing = soloServer; sheetOpen = true }
                             selection.exit()
                         },
-                        // 创建副本：地址、账号、共享目录一并带走，名称加「-副本」。
-                        // 用于同一台 NAS 换不同目录/账号，不必从头再填一遍。
-                        SelectionAction(Icons.Rounded.FileCopy, "创建副本", enabled = canAct) {
-                            val targets = selectedServers.toList()
-                            scope.launchUi {
-                                targets.forEach { s -> Graph.servers.upsert(s.copy(id = 0L, name = "${s.name}-副本")) }
-                                Notice.success(
-                                    if (targets.size == 1) "已创建副本" else "已创建 ${targets.size} 个副本",
-                                )
-                            }
-                            selection.exit()
-                        },
+                        // 不再提供「创建副本」：新增时地址/账号/共享目录完全相同的条目
+                        // 会就地合并成一条（见 ServerRepo.upsert），副本根本存不下来，
+                        // 只会把原来那条改名成「xxx-副本」。需要另一个名字就直接编辑。
                         // 删除：单条与批量都要先过确认框（此处只记录目标，不直接删）
                         SelectionAction(Icons.Rounded.DeleteOutline, "删除", enabled = canAct, danger = true) {
                             pendingDelete = selectedServers.toList()
@@ -360,7 +341,7 @@ fun NetworkScreen(navController: NavHostController) {
                         icon = Icons.Rounded.Cloud,
                         title = if (servers.isEmpty()) "还没有网络共享" else "没有匹配的共享",
                         message = if (servers.isEmpty()) {
-                            "支持 SMB2 / SMB3。点右下角 + 添加 NAS 或电脑共享后，这里只展示视频文件。"
+                            "点「+」添加共享，这里只显示视频"
                         } else {
                             "换个关键词试试。"
                         },
@@ -384,7 +365,7 @@ fun NetworkScreen(navController: NavHostController) {
                             onLongClick = { selection.enter(server.id.toString()) },
                             selected = selection.contains(server.id.toString()),
                             selecting = selection.active,
-                            connecting = ringVisible && connecting?.id == server.id,
+                            lastPlayed = settings.lastRemotePlayedPath.startsWith(server.rootPath),
                         )
                     }
                 }
@@ -404,7 +385,7 @@ fun NetworkScreen(navController: NavHostController) {
                             onLongClick = { selection.enter(server.id.toString()) },
                             selected = selection.contains(server.id.toString()),
                             selecting = selection.active,
-                            connecting = ringVisible && connecting?.id == server.id,
+                            lastPlayed = settings.lastRemotePlayedPath.startsWith(server.rootPath),
                         )
                     }
                 }
@@ -488,13 +469,13 @@ fun NetworkScreen(navController: NavHostController) {
     }
 
     testing?.let { server ->
-        // 测试期间不弹进度框，测试结束后只给一条结果提示
-        LaunchedEffect(server.id) {
+        // 列表页的「测试」是已完成、可继续操作的轻量结果，成功与失败都走顶部提示。
+        // 内联结果位只留给底部编辑面板：那里面板盖住顶部提示条，结果必须留在眼前。
+        LaunchedEffect(server.id, testNonce) {
             val result = SmbClient.test(server)
             result.fold(
-                onSuccess = { Notice.success("连接成功") },
-                // 顶部只放一句结论；要看「为什么」就去编辑面板里点「测试连接」，那里有整句
-                onFailure = { Notice.error("「${server.name}」${SmbErrors.headline(server, it)}") },
+                onSuccess = { Notice.success("「${server.name}」连接正常") },
+                onFailure = { Notice.error("「${server.name}」无法连接：${SmbErrors.describe(server, it)}") },
             )
             testing = null
         }
@@ -521,7 +502,8 @@ private fun ServerCard(
     onLongClick: () -> Unit,
     selected: Boolean = false,
     selecting: Boolean = false,
-    connecting: Boolean = false,
+    /** 最近播放的那个视频就在这个共享里：标题跟着上色，和视频卡用同一个网络色 */
+    lastPlayed: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -565,13 +547,6 @@ private fun ServerCard(
                         selected, Modifier.align(Alignment.TopEnd).padding(2.dp),
                     )
                 }
-                // 预检连接期间在图标右上角转圈：点完立刻有反馈，不用猜「是不是没点上」
-                if (connecting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(14.dp),
-                        strokeWidth = 2.dp,
-                    )
-                }
             }
             Column(
                 Modifier
@@ -581,6 +556,13 @@ private fun ServerCard(
                 Text(
                     server.name,
                     style = MaterialTheme.typography.titleSmall,
+                    // 与本地/历史里的「最近播放」同一个强调色（primary），
+                    // 不再是 tertiary —— 三处必须同色，否则用户会以为网络位置是另一套状态
+                    color = if (lastPlayed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        androidx.compose.ui.graphics.Color.Unspecified
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -608,7 +590,8 @@ private fun ServerGridCard(
     onLongClick: () -> Unit,
     selected: Boolean = false,
     selecting: Boolean = false,
-    connecting: Boolean = false,
+    /** 最近播放的那个视频就在这个共享里：标题跟着上色，和视频卡用同一个网络色 */
+    lastPlayed: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -651,12 +634,6 @@ private fun ServerGridCard(
                         selected, Modifier.align(Alignment.TopEnd).padding(6.dp),
                     )
                 }
-                if (connecting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(14.dp),
-                        strokeWidth = 2.dp,
-                    )
-                }
             }
             Column(
                 Modifier
@@ -670,6 +647,11 @@ private fun ServerGridCard(
                         MaterialTheme.typography.labelMedium
                     } else {
                         MaterialTheme.typography.titleSmall
+                    },
+                    color = if (lastPlayed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        androidx.compose.ui.graphics.Color.Unspecified
                     },
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
@@ -735,7 +717,7 @@ private fun ServerEditSheet(
                 style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-                "填写 NAS / Windows 共享信息，只浏览视频文件。",
+                "填共享地址与账号",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -765,13 +747,13 @@ private fun ServerEditSheet(
             OutlinedInput(
                 value = name,
                 onValueChange = { name = it },
-                label = "名称（如：家里 NAS）",
+                label = "名称（如：家庭服务器）",
             )
             OutlinedInput(
                 value = host,
                 onValueChange = { host = it },
                 label = "服务器地址（可粘贴完整路径）",
-                placeholder = "192.168.1.10 或 \\\\192.168.1.10\\media",
+                placeholder = "192.168.1.10 或 192.168.1.10/media",
                 // 地址栏用 URI 键盘：. / : / \ 这些符号在第一屏，且不被输入法当普通文本纠错
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,
@@ -808,12 +790,7 @@ private fun ServerEditSheet(
             )
 
             testState?.let { (ok, msg) ->
-                Text(
-                    msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(bottom = 10.dp),
-                )
+                InlineResult(msg, ok = ok, modifier = Modifier.padding(bottom = 10.dp))
             }
             Row(
                 Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -861,8 +838,14 @@ private fun buildServer(
     // 地址里可能带着 smb:// 前缀、\\ 反斜杠、端口，甚至整条路径，
     // 统一拆成 host + share，避免「地址填对了却报路径不存在」
     val parsed = SmbInput.parse(host)
-    val cleanHost = parsed.host
-    if (cleanHost.isBlank()) return null
+    // 自定义端口必须跟着 host 一起存下去：只存 parsed.host 的话，
+    // 用户填 192.168.3.6:1000 保存后端口就丢了，连接又退回 445。
+    val cleanHost = if (parsed.port == SmbInput.DEFAULT_PORT) {
+        parsed.host
+    } else {
+        "${parsed.host}:${parsed.port}"
+    }
+    if (parsed.host.isBlank()) return null
     val cleanShare = share.trim().trim('/').ifBlank { parsed.share }
     return SmbServer(
         id = initial?.id ?: 0L,
@@ -903,19 +886,3 @@ private fun OutlinedInput(
     )
 }
 
-/**
- * 点击共享卡片时预检连接的等待上限。
- *
- * 冷连接（NAS 刚从休眠醒来）握手 20s + 认证 + 列一次目录，再长就只能归到「进不去」。
- * 共享页里给 70s 是因为那边有缓存列表可看、可以慢慢等；这里点击后什么都还没发生，
- * 空等一分多钟只会让人以为卡死，不如早一点把原因写在顶部。
- */
-private const val CONNECT_PROBE_TIMEOUT_MS = 40_000L
-
-/**
- * 预检转圈延迟出现的阈值。
- *
- * 局域网里预检常常一两百毫秒就完成，圈刚画出来人已经进页面了，看起来像闪了一下。
- * 350ms 小于人的「这算不算有反应」等待感（约半秒），又足够盖住快速预检。
- */
-private const val CONNECTING_RING_DELAY_MS = 350L

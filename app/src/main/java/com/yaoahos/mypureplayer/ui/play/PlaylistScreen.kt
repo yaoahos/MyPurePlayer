@@ -66,6 +66,7 @@ import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.MainScaffold
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.FabInsets
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
@@ -123,7 +124,7 @@ fun PlaylistScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedLists.size} 项",
-                    subtitle = "轻点勾选或取消 · 右上角可全选",
+                    subtitle = "点击勾选或取消 · 右上角可全选",
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -155,7 +156,7 @@ fun PlaylistScreen(navController: NavHostController) {
                 SelectionActionBar(
                     actions = listOf(
                         SelectionAction(Icons.AutoMirrored.Rounded.OpenInNew, "打开", enabled = canAct && soloList != null) {
-                            soloList?.let { navController.navigate(Routes.playlistDetail(it.id)) }
+                            soloList?.let { navController.navigateOnce(Routes.playlistDetail(it.id)) }
                             selection.exit()
                         },
                         SelectionAction(Icons.Rounded.Edit, "编辑", enabled = canAct && soloList != null) {
@@ -202,7 +203,7 @@ fun PlaylistScreen(navController: NavHostController) {
                     NowPlayingEntry(
                         count = queue.size,
                         enabled = !selection.active,
-                        onClick = { flashClick { navController.navigate(Routes.playlistDetail(NOW_PLAYING_ID)) } },
+                        onClick = { flashClick { navController.navigateOnce(Routes.playlistDetail(NOW_PLAYING_ID)) } },
                     )
                 }
                 items(playlists, key = { "pl-${it.id}" }) { pl ->
@@ -233,7 +234,7 @@ fun PlaylistScreen(navController: NavHostController) {
                                 onLongClick = { selection.enter(pl.id) },
                             ) {
                                 if (selection.active) selection.toggle(pl.id)
-                                else flashClick { navController.navigate(Routes.playlistDetail(pl.id)) }
+                                else flashClick { navController.navigateOnce(Routes.playlistDetail(pl.id)) }
                             }
                             .padding(horizontal = 14.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -273,7 +274,7 @@ fun PlaylistScreen(navController: NavHostController) {
                 if (playlists.isEmpty()) {
                     item(key = "playlists-empty") {
                         Text(
-                            "还没有自建列表。点右下角 + 创建一个，长按列表可以重命名、删除或置顶。",
+                            "尚未创建列表，点击右下角「+」新建；长按列表可重命名、删除或置顶。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
@@ -387,7 +388,7 @@ fun PlaylistScreen(navController: NavHostController) {
                         scope.launchUi {
                             val pl = Graph.playlists.create(name)
                             Notice.success("已创建「${pl.name}」")
-                            navController.navigate(Routes.playlistDetail(pl.id))
+                            navController.navigateOnce(Routes.playlistDetail(pl.id))
                         }
                     },
                     enabled = newName.isNotBlank(),
@@ -492,7 +493,7 @@ fun AddVideoSheet(
 /** 排序：预览与「确定」共用一份逻辑（详情页使用） */
 fun sortedVideos(items: List<VideoItem>, key: com.yaoahos.mypureplayer.data.SortKey, ascending: Boolean): List<VideoItem> {
     val comparator: Comparator<VideoItem> = when (key) {
-        com.yaoahos.mypureplayer.data.SortKey.NAME -> compareBy { it.title.lowercase() }
+        com.yaoahos.mypureplayer.data.SortKey.NAME -> compareBy(com.yaoahos.mypureplayer.data.NaturalOrder) { it.title }
         com.yaoahos.mypureplayer.data.SortKey.DATE -> compareBy { it.dateModified }
         com.yaoahos.mypureplayer.data.SortKey.DURATION -> compareBy { com.yaoahos.mypureplayer.media.Thumbnails.displayDuration(it) }
         com.yaoahos.mypureplayer.data.SortKey.SIZE -> compareBy { it.sizeBytes }

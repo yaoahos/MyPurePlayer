@@ -62,15 +62,21 @@ class PlaybackSessionService : MediaSessionService() {
             .setMediaButtonPreferences(mediaButtons())
             .build()
         session = created
+        activeSession = created
         addSession(created)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // 从最近任务划掉应用：还在播放就继续（后台音频、连续播放都靠这个），停着就收摊
-        val player = session?.player
-        if (player == null || !player.playWhenReady) {
+        // 从最近任务划掉应用 = 退出：停播并收起系统播放栏。
+        //
+        // 例外只有一种：用户显式开过「后台播放音频」—— 那是明确要求画面退场后继续听，
+        // 属于"还在播"，通知栏本来就该在。
+        val keepPlaying = Playback.state.value.backgroundAudio &&
+            session?.player?.playWhenReady == true
+        if (!keepPlaying) {
+            Playback.stopAndDismiss()
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
@@ -80,6 +86,7 @@ class PlaybackSessionService : MediaSessionService() {
         // 只释放会话：播放器归 Playback 单例所有，跨页面复用，不能在这里 release
         session?.release()
         session = null
+        activeSession = null
         super.onDestroy()
     }
 
@@ -148,6 +155,10 @@ class PlaybackSessionService : MediaSessionService() {
         private const val NOTIFICATION_ID = 2027
         private const val ACTION_EXIT = "com.yaoahos.mypureplayer.session.EXIT"
 
+        /** 当前活着的会话；播放器重建时用来把指针换过去。只在主线程读写。 */
+        @Volatile
+        private var activeSession: MediaSession? = null
+
         /**
          * 启动会话服务。
          *
@@ -160,6 +171,35 @@ class PlaybackSessionService : MediaSessionService() {
             runCatching {
                 context.startService(Intent(context, PlaybackSessionService::class.java))
             }
+        }
+
+        /**
+         * 退出播放 / 退出应用时把会话整个收掉。
+         *
+         * 只把播放器打到 IDLE 是不够的：通知会随播放状态消失，但**会话还活着**，
+         * 系统控制中心（Android 13+ 的媒体卡片、各家 ROM 的控制中心）仍会挂着这张卡片，
+         * 因为它列的是「有会话的播放器」。用户原话「退出时关闭了系统播放栏，
+         * 但系统控制中心那里没有关闭」就是这一条。
+         *
+         * 只有 `MediaSession.release()` 才会让系统把卡片撤掉，而它写在 onDestroy 里 ——
+         * 所以这里直接把服务停掉（stopService → onDestroy → release）。
+         * 下次进播放页 [start] 会按需重建会话，播放器本身不释放。
+         */
+        fun stop(context: Context) {
+            runCatching {
+                context.stopService(Intent(context, PlaybackSessionService::class.java))
+            }
+        }
+
+        /**
+         * 播放器被重建后把会话指到新实例。
+         *
+         * 切换解码方式必须重建播放器（渲染器在构造时固定），而会话是在服务启动时
+         * 绑死旧实例的：不换指针，通知栏与控制中心会继续驱动一个已 release 的播放器。
+         * 服务没在跑时是空操作，下次 [start] 会直接绑新实例。
+         */
+        fun swapPlayer(player: androidx.media3.common.Player) {
+            runCatching { activeSession?.player = player }
         }
     }
 }

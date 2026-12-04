@@ -48,6 +48,14 @@ object ConfigBackup {
     const val DEFAULT_FOLDER = "MyPurePlayer"
     const val EXTENSION = ".mpp"
 
+    /**
+     * 地址留空时用的默认服务：坚果云 WebDAV。
+     *
+     * 绝大多数用户手上只有坚果云这一个 WebDAV 服务，留空还要先查一遍地址才能用，
+     * 等于把「填地址」当成必经步骤。留空就直接连它，想用别家再自己填。
+     */
+    const val DEFAULT_DAV_URL = "https://dav.jianguoyun.com/dav/"
+
     @Serializable
     data class Payload(
         val app: String = "MyPurePlayer",
@@ -95,6 +103,26 @@ object ConfigBackup {
         val vaultSort: String = "DATE",
         val vaultAscending: Boolean = false,
         val playlistGrid: Boolean = false,
+        // 旧备份文件里没有这五项：与运行时共用同一套默认值，避免恢复后样式跳变
+        val subtitleSize: Int = SubtitleDefaults.SIZE,
+        val subtitleColor: Int = SubtitleDefaults.COLOR,
+        val subtitleEdge: Int = SubtitleDefaults.EDGE,
+        /** 字幕位置：-100 贴底 / 0 默认 / +100 贴顶 */
+        val subtitleLiftPct: Float = 0f,
+        val newBadgeSince: Long = 0L,
+        /** 最近一次点「全部恢复」的时刻：恢复之后播过的视频才摘掉角标 */
+        val newBadgeResetAt: Long = 0L,
+        /** 最近播放：本地与远程各一份，互不覆盖 */
+        val lastLocalPlayedId: String = "",
+        val lastLocalPlayedPath: String = "",
+        val lastRemotePlayedId: String = "",
+        val lastRemotePlayedPath: String = "",
+        val landscapeFlip: Boolean = true,
+        val playerTopActions: String = "",
+        val playerBottomActions: String = "",
+        val playerHiddenActions: String = "",
+        val volumeBoost: Float = 0f,
+        val muted: Boolean = false,
     )
 
     /** 刻意没有 password 字段：序列化时连密文都不出现，避免"看着像加密"的误解 */
@@ -212,6 +240,22 @@ object ConfigBackup {
                 vaultSort = s.vaultSort,
                 vaultAscending = s.vaultAscending,
                 playlistGrid = s.playlistGrid,
+                subtitleSize = s.subtitleSize,
+                subtitleColor = s.subtitleColor,
+                subtitleEdge = s.subtitleEdge,
+                subtitleLiftPct = s.subtitleLiftPct,
+                newBadgeSince = s.newBadgeSince,
+                newBadgeResetAt = s.newBadgeResetAt,
+                lastLocalPlayedId = s.lastLocalPlayedId,
+                lastLocalPlayedPath = s.lastLocalPlayedPath,
+                lastRemotePlayedId = s.lastRemotePlayedId,
+                lastRemotePlayedPath = s.lastRemotePlayedPath,
+                landscapeFlip = s.landscapeFlip,
+                playerTopActions = s.playerTopActions,
+                playerBottomActions = s.playerBottomActions,
+                playerHiddenActions = s.playerHiddenActions,
+                volumeBoost = s.volumeBoost,
+                muted = s.muted,
             ),
             smbServers = Graph.servers.servers.value.map {
                 BackupSmbServer(it.id, it.name, it.host, it.username, it.domain, it.share)

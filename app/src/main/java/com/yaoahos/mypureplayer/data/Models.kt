@@ -20,7 +20,15 @@ data class VideoItem(
     val source: MediaSource = MediaSource.LOCAL,
     val durationMs: Long = 0L,
     val sizeBytes: Long = 0L,
+    /** 文件修改时间（本地取 MediaStore.DATE_MODIFIED，SMB 取服务器 lastWriteTime） */
     val dateModified: Long = 0L,
+    /**
+     * 媒体库收录时间（MediaStore.DATE_ADDED），信息面板里作为「创建时间」展示。
+     *
+     * 只有本地扫描会填；SMB 没有可对应的字段，保持 0 由界面显示「—」。
+     * 旧数据 / 播放列表快照没有这个字段，反序列化时按 0 处理。
+     */
+    val dateAdded: Long = 0L,
     /** 展示用所在文件夹名 */
     val folderName: String = "",
     /** 分组键：本地为 bucketId，SMB 为目录地址 */
@@ -31,6 +39,14 @@ data class VideoItem(
     val serverId: Long = 0L,
     /** 本地文件的真实路径（用于找同目录字幕）；content:// 场景下可能为 null */
     val localPath: String? = null,
+    /**
+     * 同目录是否已有与它同名的外挂字幕。
+     *
+     * 只有本地扫描会填：扫描时按目录一次性列出文件再匹配，成本是一次 list；
+     * 网络视频要额外发一次目录请求，列一次几百毫秒，不值得为了一个角标去做。
+     * 旧数据/历史快照里没有这个字段，反序列化时按 false 处理。
+     */
+    val hasSubtitle: Boolean = false,
 ) {}
 
 /**
@@ -156,10 +172,26 @@ data class PlayerUiState(
     /** 随机播放本轮还剩几集没播，仅用于播放页「下一个」按钮的可用状态 */
     val shuffleLeft: Int = 0,
     val scaleMode: Int = 0,
+    /**
+     * 画面是否左右镜像。
+     *
+     * 只作用于视频画面那一层，字幕层不跟着翻 —— 镜像本来是为了看清画面内容
+     * （舞蹈/健身/教学片里「跟着做」），把字幕也反过来读就没法用了。
+     */
+    val mirrored: Boolean = false,
     val subtitlesEnabled: Boolean = true,
     val activeSubtitleId: Int = -1,
     val autoSubtitleName: String? = null,
     val hasSubtitles: Boolean = false,
+    /**
+     * 当前字幕是否允许调整字号 / 颜色 / 描边 / 位置。
+     *
+     * 文本字幕（SRT / ASS / SSA / WebVTT）由播放器排版，四项都能改；
+     * 图形字幕（PGS / VobSub / DVB）本质是逐帧图片，样式已经烘焙在像素里，
+     * 任何播放器都改不了字号与颜色 —— 界面要把这四项置灰并说明原因，
+     * 而不是让用户对着按不动的按钮反复试。
+     */
+    val subtitleAdjustable: Boolean = true,
     /** 当前播放倍速（1.0 = 原速） */
     val playbackRate: Float = 1f,
     /** 解码出来的真实视频尺寸，用于按画面比例自动旋转 */
@@ -169,6 +201,8 @@ data class PlayerUiState(
     val hardwareDecode: Boolean = true,
     /** 后台音频播放模式：已卸载视频画面，只保留声音 */
     val backgroundAudio: Boolean = false,
+    /** 播放器静音：只把播放音量设为 0，不动系统媒体音量、不 disabling 音轨 */
+    val muted: Boolean = false,
     /** 当前投屏设备名，空串表示本机播放 */
     val rendererName: String = "",
     /**
@@ -200,6 +234,8 @@ data class SubtitleTrack(
     val selected: Boolean,
     /** 当前设备与解码器能否播放这条轨；false 时列表里仍显示，但标注并禁用点击 */
     val supported: Boolean = true,
+    /** 文本字幕可调样式；图形字幕（PGS 等）置灰相关设置 */
+    val adjustable: Boolean = true,
 )
 
 /** 同目录下的字幕候选文件 */
@@ -230,6 +266,15 @@ data class TrashEntry(
     val width: Int = 0,
     val height: Int = 0,
     val deletedAt: Long,
+    /**
+     * 删除前文件的修改时间（mtime）。
+     *
+     * 回收站/保险箱来回一趟后要把它写回去：Android 没有可靠的「创建时间」API，
+     * 文件管理器/信息面板看到的「日期」其实就是 mtime。不保留的话，还原出来的
+     * 视频会全部变成「今天」，用户会以为删除动作改动了原文件。
+     * 旧数据没有这个字段，按 0 处理（不写回）。
+     */
+    val originalModified: Long = 0L,
     /**
      * 在回收站里的实际落盘位置。
      *
@@ -265,6 +310,13 @@ data class VaultEntry(
     val width: Int = 0,
     val height: Int = 0,
     val addedAt: Long,
+    /**
+     * 加入保险箱前源文件的修改时间（mtime）。
+     *
+     * 加密是「读出明文、写一份新密文」，解密还原又是「写一份新明文」，
+     * 这中间不记录的话 mtime 必然变成还原那一刻。旧数据按 0 处理。
+     */
+    val originalModified: Long = 0L,
     /** 加密后的存储文件名 */
     val storedName: String,
 )

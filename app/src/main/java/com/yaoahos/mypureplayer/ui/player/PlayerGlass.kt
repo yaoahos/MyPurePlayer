@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -57,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -297,9 +300,16 @@ fun PlayerSidePanel(
                     // 面板自己吃掉落在它身上的点击。遮罩层的 clickable 就在下一层，
                     // 面板不消费的话，点面板里的空白（标题旁、行与行之间、可滚动内容的间隙）
                     // 会一路穿到遮罩上，把面板直接关掉 —— 手感是"点一下面板就没了"。
-                    .pointerInput(Unit) { detectTapGestures { } }
-                    .clip(panelShape)
-                    .background(glass.panelBrush)
+                    //
+                    // 用 clickable 而不是 pointerInput + detectTapGestures：后者一上来就把
+                    // down 事件消费掉，同一面板里的 chip、加减号要靠子项先拿到事件才点得动，
+                    // 全靠冒泡顺序，稳不住（调试时出现过整块面板都点不动、但还能滚动）。
+                    // 嵌套 clickable 天生是「子项优先、空白处落回父层」。
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白点击，不关闭面板 */ }
+                    .background(glass.panelBrush, panelShape)
                     .background(glass.panelSheen)
                     // 顶亮底暗的一圈高光边：玻璃边缘反光的观感，比单色描边更像一层材质
                     .border(
@@ -370,8 +380,7 @@ fun PlayerPopupCard(
                     .fillMaxHeight()
                     // 同侧栏：面板自己吃掉点击，否则点面板里的空白会穿到遮罩上直接关掉面板
                     .pointerInput(Unit) { detectTapGestures { } }
-                    .clip(panelShape)
-                    .background(glass.panelBrush)
+                    .background(glass.panelBrush, panelShape)
                     .background(glass.panelSheen)
                     .border(
                         1.dp,
@@ -384,9 +393,18 @@ fun PlayerPopupCard(
                         Column(
                             Modifier
                                 .fillMaxSize()
+                                // 内容超出高度时必须裁在自己这一层里。
+                                // 只靠外层 clip(panelShape) 不够：滚动容器一旦把子项画到
+                                // 自身边界之外（全高面板 + 长列表），左上/左下两个圆角处就会
+                                // 露出方形的行背景 —— 用户看到的「内容溢出左上角和左下角」。
+                                .clipToBounds()
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = 10.dp)
+                                // 滚动放在这里而不是各面板里：面板高度是全屏，内容一多
+                                // 就必须能滚；由容器统一承担后，各面板只管从上往下排，
+                                // 不会出现「列表占满剩余高度、底部动作被顶到屏幕最下面」的空档。
+                                .verticalScroll(rememberScrollState()),
                         ) {
                             content()
                         }
@@ -429,7 +447,6 @@ fun GlassRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
             .background(
                 when {
                     selected -> glass.selectedFill
@@ -689,8 +706,7 @@ fun PlayerPickerPanel(
                 Modifier
                     .width(sideWidth)
                     .fillMaxHeight()
-                    .clip(panelShape)
-                    .background(glass.panelBrush)
+                    .background(glass.panelBrush, panelShape)
                     .background(glass.panelSheen)
                     .border(
                         1.dp,

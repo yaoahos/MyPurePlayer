@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -26,9 +27,23 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
 )
 
+/**
+ * 「新」角标的三种整体状态，落在 [AppSettings.newBadgeSince] 这一个 Long 上。
+ *
+ * 正常值是时间戳：只有比它更新的文件才算新（「全部清除」就是把它推到此刻）。
+ * 用户要的是「能选，不是只能清」，所以另给两个哨兵值，避免再加一个设置字段
+ * ——已经有 [ConfigBackup.BackupSettings] 与旧备份文件要兼容，字段越少越稳。
+ */
+object NewBadge {
+    /** 全部视为「新」：不看文件时间，所有未看过的视频都标记 */
+    const val ALL_NEW = -1L
+
+    /** 全部不视为「新」：时间戳正常值够不到的上界，等价于「此刻之后全都不新」 */
+    const val NONE = Long.MAX_VALUE
+}
+
 /** 播放顺序：0 不连播 / 1 顺序 / 2 列表循环 / 3 单集循环 / 4 随机 */
-object PlayModes {
-    const val NO_AUTO = 0
+object PlayModes {    const val NO_AUTO = 0
     const val SEQUENCE = 1
     const val LOOP_ALL = 2
     const val LOOP_ONE = 3
@@ -49,6 +64,18 @@ object PlayModes {
         SHUFFLE -> "每集随机播放且不重复，全部播完暂停"
         else -> "依次播放，最后一集播完暂停"
     }
+}
+
+/**
+ * 字幕外观的默认值：标准字号 / 白字 / 描边。
+ *
+ * 运行时缺省、DataStore 读取缺省、备份结构缺省必须同值，否则冷启动与恢复备份
+ * 会得到两套「默认」。播放页里临时调的三项只作用于本轮播放，不改这里的默认值。
+ */
+object SubtitleDefaults {
+    const val SIZE = 1 // 标准
+    const val COLOR = 0 // 白
+    const val EDGE = 1 // 描边
 }
 
 /** 设置项（只保留视频播放用得上的，音频/高级项一律不做） */
@@ -123,6 +150,92 @@ data class AppSettings(
     val trashAutoClean: Boolean = true,
     /** 自动清理的保留天数：30 / 60 / 90 */
     val trashRetentionDays: Int = 30,
+    /**
+     * 字幕外观与位置，四档各自独立。
+     *
+     * 原来这些写死在 Playback.ensurePlayer 里（白字 + 细描边 + 默认底部留白），
+     * 用户换了设备、片源字号不一致时无从调整。现在开放四项最小够用的设置，
+     * 值域收在固定档位上：档位比连续滑杆更好点中，也便于备份文件保持稳定。
+     */
+    val subtitleSize: Int = SubtitleDefaults.SIZE, // 0 小 / 1 标准 / 2 大 / 3 特大
+    val subtitleColor: Int = SubtitleDefaults.COLOR, // 0 白 / 1 黄 / 2 青 / 3 绿
+    val subtitleEdge: Int = SubtitleDefaults.EDGE, // 0 无 / 1 描边 / 2 阴影
+    /**
+     * 字幕位置：把「默认位置 → 画面顶部」和「默认位置 → 画面底部」各自等分 100 档。
+     *
+     * 0 = 默认位置，+100 = 贴顶，-100 = 贴底，中间按比例插值。
+     *
+     * 刻意不用「相对默认位置的物理位移」：位移量固定时，画面有没有黑边、片子是
+     * 16:9 还是 4:3，能挪多少完全不一样 —— 在一种片源上调到 0 就已经贴顶，
+     * 换一种还能再往上走一半，用户看到的边界就"不够极限"。
+     * 按剩余行程等分之后，±100 在任何片源、任何屏幕上都是真正的两端，
+     * 也不存在"最后十几档按了没反应"的死区。
+     */
+    val subtitleLiftPct: Float = 0f,
+    /**
+     * 「新」角标的判定基线（毫秒时间戳）。
+     *
+     * 0 表示从未重置：角标按「7 天内修改过」判断。用户点过「重置新标识」后
+     * 这里被写成当时的时间，于是此后只有比它更新的文件才算新 —— 这就是「清零」，
+     * 不需要去改文件时间，也不会误伤真正的新片。
+     *
+     * 另有两个哨兵值见 [NewBadge]：ALL_NEW 让全部视频重新带上角标，NONE 让全部不显示。
+     */
+    val newBadgeSince: Long = 0L,
+    /**
+     * 最近一次点「全部恢复」的时刻（毫秒）。
+     *
+     * [newBadgeSince] 的 ALL_NEW 哨兵只说了「全都算新」，没有说「从哪一刻开始算」。
+     * 少了这个时刻，点过一次「全部恢复」之后角标就永远是「新」—— 用户播过的视频
+     * 返回列表还挂着标识，看起来像播放没生效。这里记下恢复时刻，之后播过的
+     * （历史里的更新时间晚于它）才逐个摘掉，恢复那一刻之前看过的不受影响。
+     */
+    val newBadgeResetAt: Long = 0L,
+    /**
+     * 最近一次播放的条目，本地与远程（网络/串流）**各存一份**。
+     *
+     * 以前只有一个全局值：看了个网络视频，本地列表里的高亮就被顶掉了，
+     * 反过来也一样 —— 两个标签页各自"上次看到哪儿"根本不能同时成立。
+     * 现在按来源分开记，互不影响。
+     *
+     * 只存 id 与路径两个字符串：判断「是不是这一条」用 id，
+     * 判断「某个目录是不是它的上级」用路径前缀。
+     */
+    val lastLocalPlayedId: String = "",
+    val lastLocalPlayedPath: String = "",
+    val lastRemotePlayedId: String = "",
+    val lastRemotePlayedPath: String = "",
+    /**
+     * 横屏视频是否允许跟随设备翻转 180°。
+     *
+     * 开：锁横屏时用 sensorLandscape，手机倒过来画面也跟着倒，躺床上、插着
+     * 充电线时都能正着看。关：只有 0° 一个方向，与旧版行为一致。
+     */
+    val landscapeFlip: Boolean = true,
+    /**
+     * 播放控制栏的自定义顺序（逗号分隔的 [PlayerAction.key]）。
+     *
+     * 空串表示「用默认布局并按宽度自动收起」；非空表示用户手动排过序，
+     * 列表里没写到的按钮全部收进该栏的「更多」。上栏、下栏各自独立。
+     */
+    val playerTopActions: String = "",
+    val playerBottomActions: String = "",
+    /**
+     * 「更多」面板里的排序。
+     *
+     * 「更多」= 既不在上栏也不在下栏的那些动作，顺序以前只能跟枚举走。
+     * 现在用户在「更多」里拖过就按这里记的来；空串表示没拖过、按枚举顺序。
+     */
+    val playerHiddenActions: String = "",
+    /**
+     * 音量增强倍数：0 表示关闭。
+     *
+     * 走 LoudnessEnhancer，只放大解码后的 PCM；位流直通（HDMI 功放）时系统不经过
+     * 这条链路，增强无效，面板里会据此说明。
+     */
+    val volumeBoost: Float = 0f,
+    /** 播放器静音开关（只作用于本应用的播放器，不改系统媒体音量） */
+    val muted: Boolean = false,
 )
 
 class SettingsRepo(private val context: Context) {
@@ -177,6 +290,24 @@ class SettingsRepo(private val context: Context) {
         val playlistGrid = booleanPreferencesKey("playlist_grid")
         val trashAutoClean = booleanPreferencesKey("trash_auto_clean")
         val trashRetentionDays = intPreferencesKey("trash_retention_days")
+        val subtitleSize = intPreferencesKey("subtitle_size")
+        val subtitleColor = intPreferencesKey("subtitle_color")
+        val subtitleEdge = intPreferencesKey("subtitle_edge")
+        val subtitleLiftPct = floatPreferencesKey("subtitle_lift_pct")
+        // 旧版默认「小 / 白 / 无」只在没被用户改过时迁移一次；已改过的偏好原样保留
+        val subtitleAppearanceMigrated = booleanPreferencesKey("subtitle_appearance_migrated")
+        val newBadgeSince = longPreferencesKey("new_badge_since")
+        val newBadgeResetAt = longPreferencesKey("new_badge_reset_at")
+        val lastLocalPlayedId = stringPreferencesKey("last_local_played_id")
+        val lastLocalPlayedPath = stringPreferencesKey("last_local_played_path")
+        val lastRemotePlayedId = stringPreferencesKey("last_remote_played_id")
+        val lastRemotePlayedPath = stringPreferencesKey("last_remote_played_path")
+        val landscapeFlip = booleanPreferencesKey("landscape_flip")
+        val playerTopActions = stringPreferencesKey("player_top_actions")
+        val playerBottomActions = stringPreferencesKey("player_bottom_actions")
+        val playerHiddenActions = stringPreferencesKey("player_hidden_actions")
+        val volumeBoost = floatPreferencesKey("volume_boost")
+        val muted = booleanPreferencesKey("player_muted")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data
@@ -184,6 +315,20 @@ class SettingsRepo(private val context: Context) {
         // 设置页少一个开关不值得让应用起不来，下一次写操作会把文件覆盖成正常的。
         .catch { emit(emptyPreferences()) }
         .map { prefs ->
+        // 老安装里若三项仍是旧默认「小 / 白 / 无」，一次性迁到新默认；
+        // 用户自己改过的配置带迁移标记，不会被覆盖。
+        val legacyAppearance = prefs[Keys.subtitleAppearanceMigrated] != true &&
+            (prefs[Keys.subtitleSize] ?: 0) == 0 &&
+            (prefs[Keys.subtitleColor] ?: 0) == 0 &&
+            (prefs[Keys.subtitleEdge] ?: 0) == 0
+        if (legacyAppearance) {
+            context.settingsDataStore.edit { p ->
+                p[Keys.subtitleAppearanceMigrated] = true
+                p[Keys.subtitleSize] = SubtitleDefaults.SIZE
+                p[Keys.subtitleColor] = SubtitleDefaults.COLOR
+                p[Keys.subtitleEdge] = SubtitleDefaults.EDGE
+            }
+        }
         AppSettings(
             darkMode = prefs[Keys.darkMode] ?: 0,
             dynamicColor = prefs[Keys.dynamicColor] ?: false,
@@ -217,6 +362,25 @@ class SettingsRepo(private val context: Context) {
             playlistGrid = prefs[Keys.playlistGrid] ?: false,
             trashAutoClean = prefs[Keys.trashAutoClean] ?: true,
             trashRetentionDays = prefs[Keys.trashRetentionDays] ?: 30,
+            subtitleSize = if (legacyAppearance) SubtitleDefaults.SIZE
+                else prefs[Keys.subtitleSize] ?: SubtitleDefaults.SIZE,
+            subtitleColor = if (legacyAppearance) SubtitleDefaults.COLOR
+                else prefs[Keys.subtitleColor] ?: SubtitleDefaults.COLOR,
+            subtitleEdge = if (legacyAppearance) SubtitleDefaults.EDGE
+                else prefs[Keys.subtitleEdge] ?: SubtitleDefaults.EDGE,
+            subtitleLiftPct = prefs[Keys.subtitleLiftPct] ?: 0f,
+            newBadgeSince = prefs[Keys.newBadgeSince] ?: 0L,
+            newBadgeResetAt = prefs[Keys.newBadgeResetAt] ?: 0L,
+            lastLocalPlayedId = prefs[Keys.lastLocalPlayedId] ?: "",
+            lastLocalPlayedPath = prefs[Keys.lastLocalPlayedPath] ?: "",
+            lastRemotePlayedId = prefs[Keys.lastRemotePlayedId] ?: "",
+            lastRemotePlayedPath = prefs[Keys.lastRemotePlayedPath] ?: "",
+            landscapeFlip = prefs[Keys.landscapeFlip] ?: true,
+            playerTopActions = prefs[Keys.playerTopActions] ?: "",
+            playerBottomActions = prefs[Keys.playerBottomActions] ?: "",
+            playerHiddenActions = prefs[Keys.playerHiddenActions] ?: "",
+            volumeBoost = prefs[Keys.volumeBoost] ?: 0f,
+            muted = prefs[Keys.muted] ?: false,
         )
     }
         // 每个收集点都顺手刷新快照：设置页、播放页、根主题共用同一份 flow，
@@ -264,6 +428,22 @@ class SettingsRepo(private val context: Context) {
             it[Keys.vaultSort] = s.vaultSort
             it[Keys.vaultAscending] = s.vaultAscending
             it[Keys.playlistGrid] = s.playlistGrid
+            it[Keys.subtitleSize] = s.subtitleSize
+            it[Keys.subtitleColor] = s.subtitleColor
+            it[Keys.subtitleEdge] = s.subtitleEdge
+            it[Keys.subtitleLiftPct] = s.subtitleLiftPct
+            it[Keys.newBadgeSince] = s.newBadgeSince
+            it[Keys.newBadgeResetAt] = s.newBadgeResetAt
+            it[Keys.lastLocalPlayedId] = s.lastLocalPlayedId
+            it[Keys.lastLocalPlayedPath] = s.lastLocalPlayedPath
+            it[Keys.lastRemotePlayedId] = s.lastRemotePlayedId
+            it[Keys.lastRemotePlayedPath] = s.lastRemotePlayedPath
+            it[Keys.landscapeFlip] = s.landscapeFlip
+            it[Keys.playerTopActions] = s.playerTopActions
+            it[Keys.playerBottomActions] = s.playerBottomActions
+            it[Keys.playerHiddenActions] = s.playerHiddenActions
+            it[Keys.volumeBoost] = s.volumeBoost
+            it[Keys.muted] = s.muted
         }
     }
 
@@ -331,6 +511,80 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setPipOnHome(value: Boolean) {
         context.settingsDataStore.edit { it[Keys.pipOnHome] = value }
+    }
+
+    /** 字幕字号档位：超出 0..3 一律回落到标准档，避免界面写的档位与内核不一致 */
+    suspend fun setSubtitleSize(value: Int) {
+        context.settingsDataStore.edit { it[Keys.subtitleSize] = value.coerceIn(0, 3) }
+    }
+
+    suspend fun setSubtitleColor(value: Int) {
+        context.settingsDataStore.edit { it[Keys.subtitleColor] = value.coerceIn(0, 3) }
+    }
+
+    suspend fun setSubtitleEdge(value: Int) {
+        context.settingsDataStore.edit { it[Keys.subtitleEdge] = value.coerceIn(0, 2) }
+    }
+
+    /** 字幕位置：-100 贴底、0 默认、+100 贴顶 */
+    suspend fun setSubtitleLiftPct(value: Float) {
+        context.settingsDataStore.edit { it[Keys.subtitleLiftPct] = value.coerceIn(-100f, 100f) }
+    }
+
+    /** 重置「新」角标：把基线推到此刻，此后只有更新的文件才算新 */
+    suspend fun setNewBadgeSince(value: Long) {
+        context.settingsDataStore.edit {
+            it[Keys.newBadgeSince] = value
+            // 「全部恢复」记下这一刻：之后播过的视频才算「恢复后已读」，逐个摘掉角标。
+            // 不记的话 ALL_NEW 是个没有时间维度的哨兵，点一次就永远是「新」。
+            // 「全部清除」与普通时间戳不需要这个坐标。
+            if (value == NewBadge.ALL_NEW) {
+                it[Keys.newBadgeResetAt] = System.currentTimeMillis()
+            }
+        }
+    }
+
+    /**
+     * 记录最近播放的条目。
+     *
+     * 只存 id 与路径两个字符串：列表里判断「是不是这一条」用 id，
+     * 判断「某个目录是不是它的上级」用路径前缀。
+     */
+    suspend fun setLastPlayed(id: String, path: String, remote: Boolean) {
+        context.settingsDataStore.edit {
+            if (remote) {
+                it[Keys.lastRemotePlayedId] = id
+                it[Keys.lastRemotePlayedPath] = path
+            } else {
+                it[Keys.lastLocalPlayedId] = id
+                it[Keys.lastLocalPlayedPath] = path
+            }
+        }
+    }
+
+    suspend fun setLandscapeFlip(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.landscapeFlip] = value }
+    }
+
+    /** 控制栏自定义：传空串表示恢复自动布局 */
+    suspend fun setPlayerTopActions(value: String) {
+        context.settingsDataStore.edit { it[Keys.playerTopActions] = value }
+    }
+
+    suspend fun setPlayerBottomActions(value: String) {
+        context.settingsDataStore.edit { it[Keys.playerBottomActions] = value }
+    }
+
+    suspend fun setPlayerHiddenActions(value: String) {
+        context.settingsDataStore.edit { it[Keys.playerHiddenActions] = value }
+    }
+
+    suspend fun setVolumeBoost(value: Float) {
+        context.settingsDataStore.edit { it[Keys.volumeBoost] = value.coerceIn(0f, 2f) }
+    }
+
+    suspend fun setMuted(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.muted] = value }
     }
 
     suspend fun setNetworkLayout(grid: Boolean, sort: String, ascending: Boolean) {

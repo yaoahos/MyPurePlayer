@@ -59,17 +59,44 @@
             android:theme="@style/Theme.MyPurePlayer"
             android:windowSoftInputMode="adjustResize">
 
+            <!-- 这里曾经想用 PROPERTY_COMPAT_ALLOW_RESTRICTED_* 恢复大屏方向锁定，已撤掉：
+                 Android 16 起，targetSdk≥36 的应用在 sw≥600dp 屏幕上方向请求被强制忽略，
+                 opt-out 属性只恢复「尺寸可调整性」，明确不恢复方向锁定；API 37 起连
+                 opt-out 都会移除。平板上「点旋转设备不跟着转」是平台机制，不是本应用的问题，
+                 应用侧唯一能做的是在窗口内旋转画面（见 PlayerScreen 的方向处理）。 -->
+
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- 支持从文件管理器用本应用打开视频 -->
+            <!-- 支持从文件管理器用本应用打开本地视频 -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:mimeType="video/*" />
+            </intent-filter>
+
+            <!--
+                文件管理器里的网络视频普遍用 smb:// 直接发 VIEW；MIME-only filter 按 Android
+                规则只隐式匹配 content:/file:，smb:// 会连候选都进不了（系统直接给 MX 的
+                WebDelegate）。这里显式声明网络 scheme，与 MX 的做法一致。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="smb" />
+                <data android:scheme="cifs" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:scheme="ftp" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
 

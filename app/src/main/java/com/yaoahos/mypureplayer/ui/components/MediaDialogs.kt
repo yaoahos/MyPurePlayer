@@ -114,8 +114,10 @@ fun MediaActionSheet(
                 Box(
                     Modifier
                         .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                        .background(
+                            MaterialTheme.colorScheme.secondaryContainer,
+                            RoundedCornerShape(14.dp),
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -209,8 +211,10 @@ fun FolderActionSheet(
             Box(
                 Modifier
                     .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                    .background(
+                        MaterialTheme.colorScheme.secondaryContainer,
+                        RoundedCornerShape(14.dp),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -587,9 +591,11 @@ private fun locationOf(item: VideoItem): String = when (item.source) {
 @Composable
 fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val date = if (item.dateModified > 0) {
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.dateModified))
-    } else "未知"
+    fun formatTime(ms: Long): String = if (ms > 0) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+    } else "—"
+    val modified = formatTime(item.dateModified)
+    val added = formatTime(item.dateAdded)
 
     AlertDialog(
         shape = androidx.compose.foundation.shape.RoundedCornerShape(26.dp),
@@ -626,7 +632,11 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                     "分辨率",
                     if (dimension != null) "${dimension.first} × ${dimension.second}" else "未知",
                 )
-                InfoRow("修改时间", date)
+                // 本地视频同时给出两个时间：媒体库收录时间（用户理解的「创建时间」）
+                // 与文件修改时间。SMB 只有服务器侧的 lastWriteTime，没有创建时间，
+                // 这一行就只显示修改时间，不拿 0 去伪装。
+                if (item.dateAdded > 0) InfoRow("创建时间", added)
+                InfoRow("修改时间", modified)
                 InfoRow(
                     "来源",
                     when (item.source) {
@@ -770,7 +780,7 @@ fun DirPickerDialog(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "点文件夹进入子目录，选好后点「选择此目录」。",
+                    "点击文件夹进入子目录，选好后点击「选择此目录」。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -817,7 +827,7 @@ fun PlaylistTargetSheet(
             if (playlists.isEmpty()) {
                 item {
                     Text(
-                        "还没有自建播放列表，请先在「播放列表」页点右下角 + 创建。",
+                        "尚未创建播放列表，请先在「播放列表」页点击右下角「+」创建。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 24.dp),
@@ -853,7 +863,7 @@ fun PlaylistTargetSheet(
 fun GlassChoiceRow(
     icon: ImageVector,
     title: String,
-    subtitle: String,
+    subtitle: String = "",
     enabled: Boolean = true,
     selected: Boolean = false,
     onClick: () -> Unit,
@@ -882,8 +892,7 @@ fun GlassChoiceRow(
                         .glassPressOverlay(pressed, shape)
                 } else {
                     Modifier
-                        .clip(shape)
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), shape)
                 }
             )
             // 双保险：先按圆角裁切，再关闭 M3 默认 ripple。此前只在 clickable 上关
@@ -919,11 +928,14 @@ fun GlassChoiceRow(
                 color = (if (selected) accent else MaterialTheme.colorScheme.onSurface)
                     .copy(alpha = contentAlpha),
             )
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
-            )
+            // 没有副标题就不占那一行高度：空串仍然会画出一行字高，整条被撑高
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+                )
+            }
         }
         if (selected) {
             Spacer(Modifier.size(8.dp))
@@ -1024,7 +1036,6 @@ private fun ChoiceBody(
                 // 手机上按 86% 宽，平板/横屏不超过 DialogMaxWidth，避免铺满整屏。
                 .widthIn(max = PageMetrics.DialogMaxWidth)
                 .heightIn(max = (windowHeight - 48.dp).coerceAtLeast(240.dp))
-                .verticalScroll(rememberScrollState())
                 .graphicsLayer {
                     alpha = enter.value
                     scaleX = 0.94f + 0.06f * enter.value
@@ -1041,17 +1052,31 @@ private fun ChoiceBody(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {},
-                )
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                ),
         ) {
-            // title 之前只是形参、从未画出来：所有选择弹窗都少了标题。
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(bottom = 12.dp),
-            )
-            content()
+            // 滚动必须放在**面板里面**，标题留在滚动区外面。
+            //
+            // 以前 verticalScroll 挂在面板这一层（在 appDialogSurface 之前），滚动的是
+            // "带背景的那一整块"：面板背景、圆角、裁剪框都跟着内容一起滚走，
+            // 选中项自身那圈阴影就滚出了面板边缘 —— 用户看到的「滑动时阴影溢出弹窗」。
+            // 现在背景与裁剪固定在外层，只有选项列表在滚动，阴影被圆角切掉；
+            // 标题不跟着滚，滚到中间也知道自己在看哪个设置。
+            Column(modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp)) {
+                // title 之前只是形参、从未画出来：所有选择弹窗都少了标题。
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(bottom = 12.dp),
+                )
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 18.dp),
+                ) {
+                    content()
+                }
+            }
         }
     }
 }

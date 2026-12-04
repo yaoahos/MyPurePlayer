@@ -224,9 +224,9 @@ private fun SheetBody(
                     Modifier
                         .width(36.dp)
                         .height(4.dp)
-                        .clip(CircleShape)
                         .background(
                             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f),
+                            CircleShape,
                         ),
                 )
             }

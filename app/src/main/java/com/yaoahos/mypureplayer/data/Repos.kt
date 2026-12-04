@@ -74,31 +74,68 @@ class ServerRepo(context: Context) {
     }
 
     suspend fun load() {
-        _servers.value = decryptAll(store.read())
+        val list = decryptAll(store.read())
+        // 历史数据里可能躺着几条完全一样的共享位置（主机/共享/账号/密码都相同），
+        // 列表上就是两张一模一样的卡片，用户分不清该点哪个、也删不干净。
+        // 这里按「完全相同」合并成一条，只保留最先添加的那份。
+        val seen = HashSet<String>()
+        val unique = list.filter { s ->
+            val fingerprint = listOf(s.host.lowercase(), s.share, s.domain, s.username, s.password).joinToString("\u0000")
+            seen.add(fingerprint)
+        }
+        if (unique.size != list.size) {
+            runCatching { store.write(encryptAll(unique)) }
+        }
+        _servers.value = unique
     }
 
     suspend fun upsert(server: SmbServer): SmbServer = rw.withLock {
-        val target = if (server.id <= 0L) server.copy(id = System.currentTimeMillis()) else server
+        // 新增时如果配置与已有条目完全一致，就地改那一条而不是再存一份：
+        // 否则「再添加一次同样的地址」就会在列表里叠出重复卡片。
+        val duplicate = if (server.id <= 0L) {
+            _servers.value.firstOrNull { it.sameAs(server) }
+        } else {
+            null
+        }
+        val target = when {
+            duplicate != null -> server.copy(id = duplicate.id, name = server.name)
+            server.id <= 0L -> server.copy(id = System.currentTimeMillis())
+            else -> server
+        }
         val next = _servers.value.toMutableList()
         val index = next.indexOfFirst { it.id == target.id }
         if (index >= 0) next[index] = target else next.add(target)
         val stamped = next.toList()
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        // 账号密码改过之后，历史条目此前记下的认证失败结论必须立即失效，
+        // 否则用户重新填好密码仍会被「已失效」拦在加入列表/定位之外。
+        SmbClient.invalidate(target.id)
         target
     }
+
+    /** 两份配置是否指向同一个共享、且凭证一致（用于判重） */
+    private fun SmbServer.sameAs(other: SmbServer): Boolean =
+        host.equals(other.host, ignoreCase = true) &&
+            share == other.share &&
+            domain == other.domain &&
+            username == other.username &&
+            password == other.password
 
     /** 配置恢复：整体替换服务器列表（备份里就是用户当时的完整列表） */
     suspend fun replaceAll(items: List<SmbServer>) = rw.withLock {
         val stamped = items.toList()
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        // 恢复备份等于整组配置重写，旧的认证结论一律作废。
+        stamped.forEach { SmbClient.invalidate(it.id) }
     }
 
     suspend fun delete(id: Long) = rw.withLock {
         val stamped = _servers.value.filterNot { it.id == id }
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        SmbClient.invalidate(id)
     }
 
     fun byId(id: Long): SmbServer? = _servers.value.firstOrNull { it.id == id }

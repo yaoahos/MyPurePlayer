@@ -74,6 +74,7 @@ import com.yaoahos.mypureplayer.data.FileOps
 import com.yaoahos.mypureplayer.data.FolderGroup
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -84,6 +85,7 @@ import com.yaoahos.mypureplayer.ui.MainScaffold
 import com.yaoahos.mypureplayer.ui.MainTab
 import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
 import com.yaoahos.mypureplayer.ui.components.appDialogSurface
 import com.yaoahos.mypureplayer.ui.components.DirPickerDialog
@@ -108,6 +110,7 @@ import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SelectionMoreSheet
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
@@ -116,6 +119,7 @@ import com.yaoahos.mypureplayer.ui.more.VaultSetupDialog
 import com.yaoahos.mypureplayer.ui.more.VaultUnlockDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.yaoahos.mypureplayer.ui.openPlayer
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -171,7 +175,7 @@ fun LocalScreen(
         folderNavPending = true
         // 不能加 launchSingleTop：参数化路由只看 destination id，会把上一层目录顶掉，
         // 从子文件夹返回就跳过父目录。防连点交给 folderNavPending。
-        navController.navigate(Routes.localFolder(key))
+        navController.navigateOnce(Routes.localFolder(key))
     }
     // 1 文件夹 / 2 视频：本地视频的「文件夹 / 视频」浏览方式切换（2026-11-22 按用户要求恢复）
     var browseMode by rememberSaveable { mutableIntStateOf(settings.localBrowseMode) }
@@ -349,7 +353,7 @@ fun LocalScreen(
                 item.folderName.contains(query, ignoreCase = true)
         }
         val comparator: Comparator<VideoItem> = when (sortKey) {
-            SortKey.NAME -> compareBy { it.title.lowercase() }
+            SortKey.NAME -> compareBy(NaturalOrder) { it.title }
             SortKey.DATE -> compareBy { it.dateModified }
             SortKey.DURATION -> compareBy { mediaDuration(it) }
             SortKey.SIZE -> compareBy { it.sizeBytes }
@@ -392,7 +396,16 @@ fun LocalScreen(
         if (currentFolderKey != null || browseMode == 2) emptyList()
         else groups.filter { query.isBlank() || it.name.contains(query, ignoreCase = true) }
     }
-    val visibleVideos = if (browseMode == 1 && currentFolderKey == null) emptyList() else scopedVideos
+    // 搜索时**必须**铺平所有命中视频，不管当前是「文件夹」浏览方式。
+    // 旧实现只按 browseMode 决定铺不铺视频，于是首页搜 "Big" 只拿文件夹名去匹配，
+    // 明明有 Big Buck Bunny 也回「没有匹配的内容」—— 用户只会以为搜索坏了。
+    // 进了某个文件夹时 scopedVideos 已经只剩本目录，这里不会跨目录。
+    val searching = query.isNotBlank()
+    val visibleVideos = when {
+        searching -> scopedVideos
+        browseMode == 1 && currentFolderKey == null -> emptyList()
+        else -> scopedVideos
+    }
 
     // 「在文件夹中显示」的定位描边只在刚跳进来时有意义：它标的是"你要找的就是这一条"。
     // 用户播完这条视频再返回，描边还亮着就会被误认成多选选中态（用户 2026-11-27 反馈）。
@@ -431,15 +444,44 @@ fun LocalScreen(
      * 只转圈会让人以为卡死；百分比按 1% 节流（加密回调是 256KB 一次的，
      * 不节流会把重组打爆）。
      */
+    /**
+     * 自动刷新收圈之后再发提示。
+     *
+     * 以前是「先 Notice、后 scan()」：数据层扫描几十毫秒就结束，但下拉刷新指示器
+     * 收起要走动画，提示条已经出现在顶部，列表上方的圈还在转 —— 用户看到的就是
+     * 「提示已出、刷新按钮没消失」。这里把扫描、等待落位、提示串成同一条顺序。
+     */
+    suspend fun scanThenNotice(text: String, error: Boolean = false) {
+        // 静默扫描：操作完成后列表要更新，但不必让下拉刷新图标再转一次。
+        // 只有用户亲手下拉才显示指示器；这里是「删完顺手刷新」，出提示就够了。
+        Graph.local.scan(silent = true)
+        // 若此刻正好有用户发起的刷新在跑，等它收圈后再提示，避免两段反馈叠在一起。
+        val deadline = System.currentTimeMillis() + 1_500L
+        while (Graph.local.scanning.value && System.currentTimeMillis() < deadline) {
+            delay(30L)
+        }
+        kotlinx.coroutines.android.awaitFrame()
+        if (error) Notice.error(text) else Notice.success(text)
+    }
+
     fun runBusyInternal(
         text: String,
         showProgress: Boolean,
         block: suspend ((Float, String?) -> Unit) -> String,
     ) {
         scope.launch {
-            busyText = text
-            busyProgress = if (showProgress) 0f else null
-            busyDetail = null
+            // 遮罩延迟 [BUSY_SHOW_DELAY_MS] 出现，与下拉刷新同一门槛。
+            //
+            // 真机实测：移入回收站从点确认到文件消失只要 209ms（rename，不复制），
+            // 但遮罩一进一出要 400ms 以上 —— 用户看到的是「闪了一下的转圈」。
+            // 250ms 内完成的直接出结果，没有转圈；真的慢（保险箱加密、复制大文件）
+            // 才看到遮罩。带进度条的操作不延迟，它们本来就要跑几秒。
+            val showJob = launch {
+                if (!showProgress) kotlinx.coroutines.delay(BUSY_SHOW_DELAY_MS)
+                busyProgress = if (showProgress) 0f else null
+                busyDetail = null
+                busyText = text
+            }
             var lastPercent = -1
             val report: (Float, String?) -> Unit = { fraction, detail ->
                 val value = fraction.coerceIn(0f, 1f)
@@ -451,15 +493,16 @@ fun LocalScreen(
                 }
             }
             val result = runCatching { block(report) }
+            showJob.cancel()
             busyText = null
             busyProgress = null
             busyDetail = null
-            // 显式语气，不再靠中文关键词猜；异常即失败，成功结果统一 success
+            // 显式语气，不再靠中文关键词猜；异常即失败，成功结果统一 success。
+            // 两种结果都等这次自动刷新收圈后再提示，顺序一致。
             result.fold(
-                onSuccess = { Notice.success(it) },
-                onFailure = { Notice.error(it.message ?: "操作失败") },
+                onSuccess = { scanThenNotice(it) },
+                onFailure = { scanThenNotice(it.message ?: "操作失败", error = true) },
             )
-            Graph.local.scan()
         }
     }
 
@@ -480,7 +523,7 @@ fun LocalScreen(
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 $selectedCount 项",
-                    subtitle = "轻点勾选或取消 · 右上角可全选",
+                    subtitle = "点击勾选或取消 · 右上角可全选",
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -541,7 +584,7 @@ fun LocalScreen(
                                 }
                                 soloGroup != null -> {
                                     selection.exit()
-                                    navController.navigate(Routes.localFolder(soloGroup.key))
+                                    navController.navigateOnce(Routes.localFolder(soloGroup.key))
                                 }
                             }
                         },
@@ -649,7 +692,7 @@ fun LocalScreen(
                         EmptyState(
                             icon = Icons.Rounded.Lock,
                             title = "需要视频读取权限",
-                            message = "MyPurePlayer 只读取设备上的视频文件，不会上传任何数据。",
+                            message = "只读取本机视频文件，不会上传任何数据。",
                             actionLabel = "授予权限",
                             onAction = { askPermission() },
                         )
@@ -663,7 +706,7 @@ fun LocalScreen(
                             title = "没有找到视频",
                             // 不给按钮：这一页的空态本身就能下拉刷新（外层 PullRefreshBox +
                             // ScrollableFill），按钮只是把同一个动作抄了一遍，还占掉空态的视觉重心。
-                            message = "把视频放进手机的影片/相册目录后，下拉即可重新扫描。",
+                            message = "把视频放进影片或相册目录后下拉刷新。",
                         )
                     }
 
@@ -698,6 +741,9 @@ fun LocalScreen(
                                 onLongClick = { selection.enter("d:${group.key}") },
                                 selected = selection.contains("d:${group.key}"),
                                 selecting = selection.active,
+                                // 这个目录里装着最近播放的那一条：标题一起上色，
+                                // 从抽屉里退回来也能顺着颜色找到上次看到哪
+                                lastPlayed = group.videos.any { it.id == settings.lastLocalPlayedId },
                             )
                         }
                         items(visibleVideos, key = { it.id }) { item ->
@@ -712,6 +758,7 @@ fun LocalScreen(
                                 onLongClick = { selection.enter("v:${item.id}") },
                                 selected = selection.contains("v:${item.id}"),
                                 selecting = selection.active,
+                                lastPlayed = item.id == settings.lastLocalPlayedId,
                                 focused = FileLocation.matches(item, activeFocus),
                             )
                         }
@@ -739,6 +786,7 @@ fun LocalScreen(
                                     },
                                     onLongClick = { selection.enter("d:${group.key}") },
                                     selected = selection.contains("d:${group.key}"),
+                                    lastPlayed = group.videos.any { it.id == settings.lastLocalPlayedId },
                                     selecting = selection.active,
                                 )
                             }
@@ -756,6 +804,7 @@ fun LocalScreen(
                                     onLongClick = { selection.enter("v:${item.id}") },
                                     selected = selection.contains("v:${item.id}"),
                                     selecting = selection.active,
+                                    lastPlayed = item.id == settings.lastLocalPlayedId,
                                     focused = FileLocation.matches(item, activeFocus),
                                 )
                             }
@@ -859,10 +908,13 @@ fun LocalScreen(
             onDismiss = { dirOp = null },
             onPick = { dir ->
                 dirOp = null
-                runBusy(if (isCopy) "正在复制…" else "正在移动…") {
+                // 同卷移动是瞬间的 rename；跨卷复制可能要几十秒，只转圈会让人以为卡死，
+                // 所以这里直接用进度条形态，百分比由 copyFile 回报。
+                runBusyProgress(if (isCopy) "正在复制…" else "正在移动…") { report ->
                     val fresh = Graph.local.freshById(item.id) ?: item
-                    val result = if (isCopy) FileOps.copyTo(context, fresh, dir)
-                    else FileOps.moveTo(context, fresh, dir)
+                    val onProgress: (Float) -> Unit = { report(it, null) }
+                    val result = if (isCopy) FileOps.copyTo(context, fresh, dir, onProgress)
+                    else FileOps.moveTo(context, fresh, dir, onProgress)
                     result.fold(
                         onSuccess = { if (isCopy) "复制完成" else "移动完成" },
                         onFailure = { it.message ?: "操作失败" },
@@ -950,7 +1002,7 @@ fun LocalScreen(
     pendingDelete?.let { item ->
         ConfirmDialog(
             title = "删除视频",
-            message = "确定把「${item.fileName}」移入回收站吗？可以在「更多 → 回收站」恢复。",
+            message = "「${item.fileName}」将移入回收站，可从回收站恢复。",
             confirmText = "移入回收站",
             destructive = true,
             onConfirm = {
@@ -984,7 +1036,7 @@ fun LocalScreen(
     pendingMultiDelete?.let { targets ->
         ConfirmDialog(
             title = "删除视频",
-            message = "已选中的 ${targets.size} 个视频将移入回收站，可以在「更多 → 回收站」恢复。",
+            message = "${targets.size} 个视频将移入回收站，可从回收站恢复。",
             confirmText = "移入回收站",
             destructive = true,
             onConfirm = {
@@ -1000,13 +1052,16 @@ fun LocalScreen(
                         // 只摘成功的：失败的还躺在原处，历史和播放列表也该继续留着
                         Graph.forgetGone(movedItems)
                         val failed = targets.size - result.moved.size
+                        // 与单条删除同一条时序：先让自动刷新收圈，再出提示。
                         when {
-                            result.moved.isEmpty() -> Notice.error(result.firstError ?: "删除失败")
-                            failed > 0 -> Notice.error(
+                            result.moved.isEmpty() ->
+                                scanThenNotice(result.firstError ?: "删除失败", error = true)
+                            failed > 0 -> scanThenNotice(
                                 "已移入回收站 ${result.moved.size} 个，" +
                                     "$failed 个失败：${result.firstError ?: "请检查存储权限"}",
+                                error = true,
                             )
-                            else -> Notice.success("已将 ${result.moved.size} 个视频移入回收站")
+                            else -> scanThenNotice("已将 ${result.moved.size} 个视频移入回收站")
                         }
                     }
                 }
@@ -1037,8 +1092,7 @@ fun LocalScreen(
     pendingFolderDelete?.let { group ->
         ConfirmDialog(
             title = "删除文件夹里的视频",
-            message = "「${group.name}」里的 ${group.videos.size} 个视频会移入回收站，可以在「更多 → 回收站」恢复（支持多选）。" +
-                "文件夹里的其它文件（字幕、图片等）留在原处不动。",
+            message = "「${group.name}」里的 ${group.videos.size} 个视频将移入回收站，可从回收站恢复。",
             confirmText = "移入回收站",
             destructive = true,
             onConfirm = {
@@ -1086,8 +1140,8 @@ fun LocalScreen(
             title = { Text("需要「所有文件访问权限」") },
             text = {
                 Text(
-                    "重命名、移动、删除本地视频需要直接读写文件。安卓 11 起，应用必须获得该权限才能操作其它应用创建的媒体文件。" +
-                        "开启后仅用于本机视频文件管理，不会上传任何数据。",
+                    "重命名、移动、删除需要「所有文件访问」权限。" +
+                        "仅用于本机视频管理，不会上传数据。",
                 )
             },
             confirmButton = {
@@ -1171,7 +1225,9 @@ fun startPlayback(navController: NavHostController, item: VideoItem) {
     // 目录列表里已经没有这一条（扫描之后又被删掉）时只播它自己：
     // 按 0 起播会默默换成同目录的第一条，用户看到的是「点 A 播了 B」。
     Playback.playChecked(if (index >= 0) list else listOf(item), index.coerceAtLeast(0)) {
-        navController.navigate(Routes.PLAYER)
+        // 把即将播放的这一条显式传进去：只读 Playback.state 可能还是上一次的对象，
+        // 首次进入按上一条的方向起转场就会「先竖一下」
+        navController.openPlayer(item)
     }
 }
 

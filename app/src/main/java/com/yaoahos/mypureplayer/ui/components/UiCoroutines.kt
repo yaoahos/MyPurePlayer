@@ -6,6 +6,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
+ * 忙碌反馈的显示门槛。删除、重命名这类 rename 操作一两百毫秒就结束，
+ * 转圈一闪而过反而比不做更像卡住；只有超过这个时长才值得显示遮罩/刷新圈。
+ * 进度条例外：加密、复制本来就要几秒，从一开始就显示进度。
+ */
+const val BUSY_SHOW_DELAY_MS = 250L
+
+/**
  * 页面里的数据操作统一从这里起：异常只变成一条提示，不会把应用带走。
  *
  * 为什么必须这么做：`rememberCoroutineScope()` 的作用域没有异常兜底，未捕获异常

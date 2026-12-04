@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -45,9 +46,10 @@ import com.yaoahos.mypureplayer.data.SubtitleTrack
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.data.PlayerUiState
 import com.yaoahos.mypureplayer.media.Thumbnails
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.Notice
-import io.github.peerless2012.ass.media.type.AssRenderType
 import io.github.peerless2012.ass.media.kt.buildWithAssSupport
+import io.github.peerless2012.ass.media.type.AssRenderType
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +57,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,12 +90,12 @@ object Playback {
     private const val EXTERNAL_SUBTITLE_ID_BASE = 128
 
     /**
-     * STATE_READY 后首帧仍未渲染时的撤圈兜底时长。
+     * 进小窗后仍然认「刚才的自动暂停是误判」的时间窗。
      *
-     * 只对**没有视频轨**的情况生效（纯音频、投屏接收端）：这类片源永远不会回调
-     * onRenderedFirstFrame，不撤圈就会一直转。
+     * 只覆盖 onStop 与 onPictureInPictureModeChanged 的先后颠倒，取值不必大；
+     * 太长会把「用户手动回列表后退、又马上点小窗」这种真实离场一起吞掉。
      */
-    private const val FIRST_FRAME_FALLBACK_MS = 1_200L
+    private const val PIP_PAUSE_GRACE_MS = 2_000L
 
     /**
      * 有视频轨但首帧迟迟不来时，最多再等这么久。
@@ -102,7 +105,16 @@ object Playback {
      * 「转圈只转一下，然后黑屏，等几秒画面才出来」。
      * 转圈时长必须覆盖到真正出画面为止，只有到这条硬上限才放弃等待。
      */
-    private const val FIRST_FRAME_MAX_WAIT_MS = 20_000L
+    private const val FIRST_FRAME_MAX_WAIT_MS = 12_000L
+
+    /**
+     * 暂停态起播（调字幕、开镜像后保持暂停）等首帧的上限。
+     *
+     * 这种起播不要求"开始播"，撤圈只认首帧回调；回调一旦丢失（Surface 复用，
+     * 渲染器不会重发 RenderedFirstFrame），圈会一直挂到 12 秒。暂停态用户
+     * 盯着静态画面，1.5 秒没出画面也已经能判断"不对劲"，不必等那么久。
+     */
+    private const val FIRST_FRAME_PAUSED_WAIT_MS = 1_500L
 
     /**
      * 播放中重新缓冲时，延迟这么久才把转圈画出来。
@@ -112,6 +124,25 @@ object Playback {
      * 延迟到这个阈值，短暂重缓冲根本不会上屏，真卡住了才提示。
      */
     private const val BUFFERING_UI_DELAY_MS = 400L
+
+    /**
+     * 静默重开窗口的上限。
+     *
+     * 换字幕 / 开镜像要重新 prepare 一次，SMB 片源上这一下要一两秒。这段时间
+     * 不该出加载圈、也不该被当成"起播"。设上限只是兜底：正常在首帧回调里就关掉了，
+     * 万一首帧一直不来（纯音频、解码异常），也不能永远压着缓冲提示。
+     */
+    private const val SILENT_RESTART_MAX_MS = 6_000L
+
+    /**
+     * 字幕延迟的合并窗口。
+     *
+     * 调延迟每点一下都要重写一份偏移字幕并重开媒体，连点五档就是五轮 prepare。
+     * 把重开合并到"最后一次点击之后 320ms"：读数仍然是点一下变一下（手感不变），
+     * 但底层只重开一次 —— 这就是「调字幕不再转圈/卡一下」的关键。
+     * 320ms 取在"人手连点的间隔"与"等一下也不觉得迟"之间。
+     */
+    private const val SUB_SHIFT_DEBOUNCE_MS = 320L
 
     /**
      * 续播提示的起点门槛：40 秒以内不提示。
@@ -147,15 +178,62 @@ object Playback {
     private var localStrategy = 0
 
     /**
-     * 本次起播的首帧是否已经渲染。转圈的关闭时机必须以「首帧真的画出来了」为准，
-     * 不能用 STATE_READY：READY 只表示缓冲够了，和首帧渲染的先后在不同视频/网络下会翻转。
-     * READY 先到、首帧后到时，若用 READY 关转圈，就会出现「转圈没了但画面还没出」的空窗。
+     * 在这个时刻之前不弹「已播放完毕」。
+     *
+     * 切换镜像会按当前位置重开媒体；停在片尾时重开会立刻再走一遍播完流程，
+     * 于是同一条提示连弹两次，还会把镜像提示顶掉。
+     */
+    private var finishNoticeQuietUntil = 0L
+
+    /**
+     * 本次起播的首帧是否已经渲染。
+     *
+     * 只用于诊断与几何自检，**不再决定转圈的关闭时机**（见 [awaitingPlayStart]）。
      */
     private var firstFrameShown = false
+    /**
+     * 当前这块 Surface 上是否真的有画面（不只是"首帧回调来过"）。
+     *
+     * 与 [firstFrameShown] 分开维护：转屏/重建画面层会把 SurfaceControl 整个换掉，
+     * 新 Surface 在收到新帧之前是一整片黑，但首帧回调可能不会再来（复用同一渲染器）。
+     * 字幕层是普通 View、不依赖 Surface，若不跟着藏，就会「视频黑着、字幕先播」。
+     */
+    private var videoFrameLive = false
+    /**
+     * 本次起播是否还在等「真的开始播」。
+     *
+     * 转圈曾经在首帧那一刻就撤掉，但首帧只是第一张画面：音频轨起振、A/V 同步建立
+     * 可能还要几秒（DTS/TrueHD 走扩展解码器、网络片源等首包时尤其明显）。
+     * 那几秒里画面是冻住的、没有声音、也没有任何提示 —— 用户说的
+     * 「转圈结束了还是要等几秒才能播放」就是这一段。
+     *
+     * 所以撤圈的条件改成「isPlaying 真的变 true（或位置真的开始前进）」，
+     * 首帧只作为一个诊断节点。
+     */
+    private var awaitingPlayStart = false
+    /** 首帧落地时刻：给「首帧后迟迟不播」的兜底计时用 */
+    private var firstFrameAt = 0L
+    /** 本轮起播的起点位置：位置真的越过它，才算"开始播了" */
+    private var startBaselinePos = 0L
+    /**
+     * 起播后位置连续前进的次数（每次 200ms 轮询 +1）。
+     *
+     * 撤圈不能只认 [firstFrameShown]：`onRenderedFirstFrame` 只在渲染器 flush 后
+     * 渲染**第一帧**时回调一次。退出播放页再进来、或复用已有 Surface 时这次回调
+     * 可能不再来，于是「画面已经在播、圈一直转到 12 秒兜底」。位置时钟连续两次
+     * 都在前进，说明解码与 A/V 同步真的在跑，是比回调更硬的事实。
+     */
+    private var playAdvanceStreak = 0
+    /** 上一次轮询到的位置：用相邻两次的差分辨「自然播放」和「跳转」，-1 表示还没采过 */
+    private var lastPolledPos = -1L
+    /** 本轮起播是否已经做过「首帧后几何自检」，防止重建 → 首帧 → 重建的循环 */
+    private var firstFrameGeomChecked = false
     /** 本次起播的代号：首帧/READY 回调回来时核对，避免上一集的迟到回调误关本次转圈 */
     private var startSeq = 0
-    /** 本次起播的起始时刻（elapsedRealtime），只用于首帧耗时日志 */
+    /** 本轮起播的起始时刻（elapsedRealtime），只用于首帧耗时日志 */
     private var startElapsedRealtime = 0L
+    /** 本轮起播是否已经打过「进度首次前进」的日志（诊断起播时间线用） */
+    private var firstProgressLogged = false
 
     /**
      * 本次起播要提示的续播位置（0 表示不提示）。
@@ -168,6 +246,14 @@ object Playback {
     @Volatile
     var pictureInPicture = false
         private set
+
+    /**
+     * 最近一次「因离开播放页而自动暂停」的时刻（elapsedRealtime，0 表示没有）。
+     *
+     * 唯一用途是识别进小窗时的误暂停：机型差异会让 onStop 的离场判定早于 PiP 回调，
+     * 把刚起播的小窗停掉。进小窗 2 秒内发现是它造成的就还原，用户手动暂停不写这个值。
+     */
+    private var autoPausedAt = 0L
 
     /**
      * 播放页是否正显示在屏幕上（由 PlayerScreen 的 DisposableEffect 维护）。
@@ -188,7 +274,21 @@ object Playback {
         _pictureInPicture.value = active
         // 进出小窗窗口尺寸都会变，比例框跟着重测，避免退回全屏后画面停在旧尺寸
         requestVideoRelayout()
-        if (!active) return
+        if (!active) {
+            autoPausedAt = 0L
+            return
+        }
+        // 进小窗前有个时序坑：部分机型（MIUI 等）onStop 的「是否离场」判定会抢在
+        // onPictureInPictureModeChanged 之前，把刚进小窗的播放按「离开播放页」停掉。
+        // 那不是用户意图 —— 进小窗 2 秒内发生的自动暂停一律还原，否则用户把窗口
+        // 展开回全屏时看到的仍是暂停态，就是「切回应用只会停止播放」。
+        // 用户自己点的暂停不走这条路径（autoPausedAt 只由 onScreenLeave 写入）。
+        if (autoPausedAt > 0L && SystemClock.elapsedRealtime() - autoPausedAt < PIP_PAUSE_GRACE_MS) {
+            autoPausedAt = 0L
+            player?.let { p ->
+                if (!p.isPlaying && p.playbackState != Player.STATE_ENDED) p.play()
+            }
+        }
         // Media3 的 TextureView 在 PiP 尺寸变化时会自行重建 Surface，无需像 VLC 那样
         // 手动 updateVideoSurfaces；但暂停态小窗 Surface 重建后可能没有可显示的帧，
         // 短 seek 到当前位置补一帧。只在「进入」小窗时做，退出时不能动播放进度。
@@ -226,10 +326,146 @@ object Playback {
     private var progressRepo: PlaybackProgressRepo? = null
     private var queueRepo: QueueRepo? = null
     private var settingsRepo: SettingsRepo? = null
+    private lateinit var playbackPrefs: com.yaoahos.mypureplayer.data.PlaybackPrefsRepo
 
     @Volatile
     var settings: AppSettings = AppSettings()
         private set
+
+    /**
+     * 当前队列所在「位置」的目录键（本地 bucketId / SMB 目录地址）。
+     *
+     * 播放页里调的顺序/倍速/解码/字幕/比例/音量都按这个键分组保存（见 PlaybackPrefsRepo），
+     * 只在同目录内生效，不写全局设置。空串表示这一组视频没有目录归属（串流、临时单条），
+     * 此时调节只服务本轮播放，不落盘。
+     */
+    private var currentFolderKey: String = ""
+
+    /**
+     * 是否正在退出播放页、方向已交还给系统。
+     *
+     * 退出转场一开始（route 离开 PLAYER）就放开方向，但 PlayerScreen 的看门狗每秒
+     * 还会校正一次方向；用这个标志让看门狗在退出期间停手，避免刚放开又被掰回横屏。
+     * 重新进入播放页时由方向决策逻辑复位为 false。
+     */
+    @Volatile
+    var orientationReleaseRequested = false
+
+    /** 当前目录的播放调节覆盖；每次 setQueue 时同步刷新。 */
+    private var folderPref = com.yaoahos.mypureplayer.data.FolderPlaybackPrefs()
+
+    private fun folderPrefs(): com.yaoahos.mypureplayer.data.FolderPlaybackPrefs = folderPref
+
+    /** 把当前目录的某项调节落盘；只改这一份目录覆盖，绝不写全局 AppSettings。 */
+    private fun saveFolderPref(block: (com.yaoahos.mypureplayer.data.FolderPlaybackPrefs) ->
+        com.yaoahos.mypureplayer.data.FolderPlaybackPrefs) {
+        val key = currentFolderKey
+        if (key.isEmpty()) return
+        folderPref = block(folderPref)
+        scope.launch { playbackPrefs.update(key) { block(it) } }
+    }
+
+    /**
+     * 本次播放会话的字幕外观覆盖。
+     *
+     * 播放页里调字号 / 颜色 / 描边 / 位置，只影响「这一轮播放」（当前视频与它所在的
+     * 播放列表），**不写全局设置**：设置页那四项是默认值，不该被一次临时调整改掉。
+     * 退出播放页时 [clearSessionOverrides] 把它清掉，下次仍从全局默认值起。
+     */
+    data class CaptionOverride(
+        val size: Int,
+        val color: Int,
+        val edge: Int,
+        val liftPct: Float,
+    )
+
+    private val _captionOverride = MutableStateFlow<CaptionOverride?>(null)
+
+    /** 界面订阅这个流来回显当前读数；null 表示跟随全局设置 */
+    val captionOverride: StateFlow<CaptionOverride?> = _captionOverride.asStateFlow()
+
+    /**
+     * 界面实际显示用的字幕外观：本轮覆盖 / 目录调节 / 全局默认三者合并后的结果。
+     *
+     * 与 [captionOverride] 的区别：后者只表示「本轮是否手动调过」，退出会被清空；
+     * 而目录调节在退出重进后仍生效，面板必须跟着显示目录里的值，否则用户看到的是
+     * 画面用了目录的字号、面板却显示全局默认，两处对不上。
+     */
+    private val _effectiveCaption = MutableStateFlow<CaptionOverride?>(null)
+    val effectiveCaption: StateFlow<CaptionOverride?> = _effectiveCaption.asStateFlow()
+
+    private fun refreshEffectiveCaption() {
+        _effectiveCaption.value = captionStyle()
+    }
+
+    /**
+     * 当前真正生效的字幕外观，优先级：本轮会话覆盖 > 当前目录的调节 > 全局设置。
+     *
+     * 目录调节只作用于同一位置的视频（见 PlaybackPrefsRepo），不写全局设置页；
+     * 之前直接写全局会让历史里别的目录跟着变，正是用户明确禁止的。
+     */
+    fun captionStyle(): CaptionOverride {
+        _captionOverride.value?.let { return it }
+        val f = folderPrefs()
+        if (f.subtitleSize != null || f.subtitleColor != null || f.subtitleEdge != null ||
+            f.subtitleLiftPct != null
+        ) {
+            val s = settings
+            return CaptionOverride(
+                f.subtitleSize ?: s.subtitleSize,
+                f.subtitleColor ?: s.subtitleColor,
+                f.subtitleEdge ?: s.subtitleEdge,
+                f.subtitleLiftPct ?: s.subtitleLiftPct,
+            )
+        }
+        val s = settings
+        return CaptionOverride(s.subtitleSize, s.subtitleColor, s.subtitleEdge, s.subtitleLiftPct)
+    }
+
+    fun setSessionCaption(
+        size: Int? = null,
+        color: Int? = null,
+        edge: Int? = null,
+        liftPct: Float? = null,
+    ) {
+        val cur = captionStyle()
+        val next = CaptionOverride(
+            size = size ?: cur.size,
+            color = color ?: cur.color,
+            edge = edge ?: cur.edge,
+            liftPct = liftPct ?: cur.liftPct,
+        )
+        _captionOverride.value = next
+        // 字幕外观按目录保存：同一位置的下一次播放仍用这套值，退出重进不丢；
+        // 但绝不写全局设置，历史里别的目录不受影响。
+        saveFolderPref {
+            it.copy(
+                subtitleSize = next.size,
+                subtitleColor = next.color,
+                subtitleEdge = next.edge,
+                subtitleLiftPct = next.liftPct,
+            )
+        }
+        refreshEffectiveCaption()
+        applyCaptionStyle()
+    }
+
+    /** 当前生效的音量增强：目录调节优先，没调过跟随全局 */
+    fun effectiveVolumeBoost(): Float =
+        (folderPrefs().volumeBoost ?: settings.volumeBoost).coerceIn(0f, 2f)
+
+    /** 播放页音量增强：按目录保存，不写全局设置 */
+    fun setSessionVolumeBoost(value: Float) {
+        val v = value.coerceIn(0f, 2f)
+        saveFolderPref { it.copy(volumeBoost = v) }
+        applyVolumeBoost(v)
+    }
+
+    /** 退出播放页：丢掉本轮临时覆盖，回到「当前目录调节 / 全局默认」 */
+    fun clearSessionOverrides() {
+        _captionOverride.value = null
+        refreshEffectiveCaption()
+    }
 
     private val _queue = MutableStateFlow<List<VideoItem>>(emptyList())
     val queue: StateFlow<List<VideoItem>> = _queue.asStateFlow()
@@ -267,6 +503,18 @@ object Playback {
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     /**
+     * 「马上要播的这一条」，在 [play] / [playChecked] 被点中的那一刻就写好，
+     * 比 [state] 里的 item 早一步。
+     *
+     * 为什么需要它：点开视频到真正起播之间有一段异步（文件存在性检查、队列构造），
+     * 这期间 [state] 里的 item 还是**上一条**。播放页的方向逻辑读到的若是上一条，
+     * 就会先按上一条的比例转一次，等本次真正起播再转回来 —— 用户看到的就是
+     * 「打开视频时方向不对、还转了两次」。方向判定必须以即将播的这条为准。
+     */
+    private val _pendingItem = MutableStateFlow<VideoItem?>(null)
+    val pendingItem: StateFlow<VideoItem?> = _pendingItem.asStateFlow()
+
+    /**
      * 播放页里临时改的播放顺序，只服务当前这个队列。
      * 设置页改的是全局默认值（[AppSettings.playMode]），换一批视频重新 setQueue 时这里自动清空，
      * 不会把「这次想单集循环」带到下一个文件夹。
@@ -302,12 +550,13 @@ object Playback {
 
     private fun effectivePlayMode(): Int = sessionPlayMode ?: settings.playMode
 
-    /** 播放页 / 播放列表面板里的「仅当前列表」播放顺序。 */
+    /** 播放页 / 播放列表面板里的播放顺序：按目录保存，只作用于同一位置的视频。 */
     fun setSessionPlayMode(mode: Int) {
         sessionPlayMode = mode
+        saveFolderPref { it.copy(playMode = mode) }
         _state.update { it.copy(playMode = mode) }
         if (mode == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) resetShuffleRound()
-        Notice.success("已设为${com.yaoahos.mypureplayer.data.PlayModes.label(mode)}（仅当前列表）")
+        Notice.success("已设为${com.yaoahos.mypureplayer.data.PlayModes.label(mode)}（仅当前目录）")
     }
 
     /**
@@ -351,6 +600,739 @@ object Playback {
 
     fun scaleLabel(index: Int): String = scaleLabels.getOrElse(index) { scaleLabels[0] }
 
+    // ---------------------------------------------------------------- 播放增强
+
+    /**
+     * A-B 循环区间：[first]=A 点毫秒，[second]=B 点毫秒。
+     *
+     * 只活在本次播放会话里：换片、退播都会清掉。它是个"就这段再看一遍"的临时动作，
+     * 持久化反而会让下次打开别的视频莫名其妙地从中间开始循环。
+     * B 为 0（还没设 B）时不循环，只记住 A。
+     */
+    private val _abRepeat = MutableStateFlow<Pair<Long, Long>?>(null)
+    val abRepeat: StateFlow<Pair<Long, Long>?> = _abRepeat.asStateFlow()
+
+    /** [setAbPoint] 的结果：设了 A / 设了 B / 取消了循环 */
+    const val AB_SET_A = 0
+    const val AB_SET_B = 1
+    const val AB_CLEARED = 2
+
+    /**
+     * 点一次 A-B 按钮：无区间设 A，有 A 无 B 设 B，已有完整区间则取消。
+     *
+     * 这个顺序和 MX 一致：连点两下就圈定一段，再点一下退出循环，
+     * 不必再记住"要先点清除"。
+     */
+    fun setAbPoint(): Int {
+        val pos = positionMs.value
+        val current = _abRepeat.value
+        return when {
+            current == null -> {
+                _abRepeat.value = pos to 0L
+                AB_SET_A
+            }
+            current.second <= current.first -> {
+                if (pos <= current.first + 500L) {
+                    // 两下点得太近（或者用户其实想取消），当取消处理，不留一个空区间
+                    _abRepeat.value = null
+                    AB_CLEARED
+                } else {
+                    _abRepeat.value = current.first to pos
+                    AB_SET_B
+                }
+            }
+            else -> {
+                _abRepeat.value = null
+                AB_CLEARED
+            }
+        }
+    }
+
+    fun clearAbRepeat() {
+        _abRepeat.value = null
+    }
+
+    /** 音量增强倍数（0 关闭，最大 2 倍）。只影响解码后的 PCM，位流直通不经过这条链路。 */
+    private var loudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
+    private var loudnessSessionId = 0
+    private var loudnessRatio = 0f
+
+    private fun applyVolumeBoost(ratioOverride: Float? = null) {
+        val ratio = (ratioOverride ?: folderPrefs().volumeBoost ?: settings.volumeBoost).coerceIn(0f, 2f)
+        loudnessRatio = ratio
+        val p = player ?: return
+        val session = runCatching { p.audioSessionId }.getOrDefault(0)
+        if (ratio <= 0.01f) {
+            runCatching {
+                loudnessEnhancer?.enabled = false
+                loudnessEnhancer?.release()
+            }
+            loudnessEnhancer = null
+            loudnessSessionId = 0
+            return
+        }
+        if (loudnessEnhancer == null || loudnessSessionId != session) {
+            runCatching {
+                loudnessEnhancer?.release()
+            }
+            loudnessEnhancer = null
+            loudnessEnhancer = runCatching {
+                android.media.audiofx.LoudnessEnhancer(session).apply {
+                    // 100% ≈ +6dB，200% ≈ +12dB。再往上会明显削波（爆音），
+                    // 而播放器没有 limiter，宁可少给一点也不给一段失真。
+                    setTargetGain((ratio * 600).toInt())
+                    enabled = true
+                }
+            }.onFailure { Log.w(TAG, "音量增强不可用：${it.javaClass.simpleName}") }.getOrNull()
+            loudnessSessionId = session
+            return
+        }
+        runCatching {
+            loudnessEnhancer?.setTargetGain((ratio * 600).toInt())
+            loudnessEnhancer?.enabled = true
+        }
+    }
+
+    /** 给媒体会话换用新的 audioSessionId 时重建增强器（切音轨、重建内核都会换） */
+    private fun onAudioSessionChanged() {
+        loudnessEnhancer?.let { runCatching { it.release() } }
+        loudnessEnhancer = null
+        loudnessSessionId = 0
+        applyVolumeBoost()
+    }
+
+    /**
+     * 拖动滑杆时的即时试听：只作用于内存里的播放器，不落盘。
+     * 松手后界面再写设置，设置流回来时走同一条 applyVolumeBoost。
+     */
+    fun previewVolumeBoost(ratio: Float) {
+        applyVolumeBoost(ratio)
+    }
+
+    /**
+     * 静音：只把播放器音量置 0，系统媒体音量保持不动（与右侧下滑手势互不干扰），
+     * 音轨也不禁用 —— 禁用音轨会触发重选轨、重建音频链路，切回来会顿一下。
+     */
+    private fun applyMuted() {
+        val muted = settings.muted
+        player?.volume = if (muted) 0f else 1f
+        if (_state.value.muted != muted) _state.update { it.copy(muted = muted) }
+    }
+
+    fun toggleMute() {
+        val next = !settings.muted
+        settings = settings.copy(muted = next)
+        player?.volume = if (next) 0f else 1f
+        _state.update { it.copy(muted = next) }
+        scope.launch { settingsRepo?.setMuted(next) }
+        Log.i(TAG, "静音：${if (next) "开" else "关"}（播放器音量，不动系统媒体音量）")
+    }
+
+    /**
+     * 用户双指缩放/平移后的变换。空表示原样显示。
+     *
+     * SurfaceView 是独立硬件层，Compose 的 graphicsLayer 带不动它；但给 View 本身设
+     * scaleX/translationX 时，ViewRootImpl 会把变换同步到它自己的 SurfaceControl 上，
+     * 所以这条路径是生效的。缩放比例与位移在界面层按容器尺寸夹紧后再传进来。
+     */
+    fun applyUserTransform(scale: Float, dx: Float, dy: Float) {
+        playerView?.let { view ->
+            view.scaleX = scale
+            view.scaleY = scale
+            view.translationX = dx
+            view.translationY = dy
+        }
+    }
+
+    fun resetUserTransform() {
+        applyUserTransform(1f, 0f, 0f)
+    }
+
+    /**
+     * 抓一帧当前画面，用于退出播放页时的位图承接。
+     *
+     * 目的不是截图留念，是"把最后一帧从 SurfaceView 搬到普通位图上"：只要画面还挂在
+     * SurfaceView 上，页面转场就只能淡出（独立图层不跟随缩放/位移），一旦换成位图，
+     * 整页就能像普通页面一样缩放滑出，也不会在合成器里留下半透明残影。
+     *
+     * 回调可能立刻返回 null（没有画面、视图尺寸为 0）。像素格式固定 ARGB_8888，
+     * 调用方用完必须 recycle。
+     */
+    fun captureExitFrame(onResult: (Bitmap?) -> Unit) {
+        val host = playerView?.videoSurfaceView
+        if (host == null || host.width <= 0 || host.height <= 0) {
+            Log.i(TAG, "退出抓帧跳过：视图不可用 host=${host?.javaClass?.simpleName}")
+            onResult(null)
+            return
+        }
+        val width = host.width
+        val height = host.height
+        when (host) {
+            is SurfaceView -> {
+                val target = runCatching {
+                    Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                }.getOrNull()
+                if (target == null) {
+                    onResult(null)
+                    return
+                }
+                runCatching {
+                    PixelCopy.request(
+                        host,
+                        target,
+                        { result ->
+                            if (result == PixelCopy.SUCCESS) {
+                                Log.i(TAG, "退出抓帧成功 ${width}x$height")
+                                onResult(target)
+                            } else {
+                                Log.w(TAG, "退出抓帧失败 result=$result")
+                                runCatching { target.recycle() }
+                                onResult(null)
+                            }
+                        },
+                        Handler(Looper.getMainLooper()),
+                    )
+                }.onFailure {
+                    Log.w(TAG, "退出抓帧异常 ${it.javaClass.simpleName}: ${it.message}")
+                    runCatching { target.recycle() }
+                    onResult(null)
+                }
+            }
+
+            is android.view.TextureView -> onResult(runCatching { host.bitmap }.getOrNull())
+            else -> onResult(null)
+        }
+    }
+
+    /**
+     * 退出时是否已经抓到承接帧。
+     *
+     * 导航层用它决定播放页退出转场：有位图才敢做缩放（位图跟随图层变换），
+     * 没有就走原来的纯淡出 —— 否则 SurfaceView 不跟缩放，会看到画面不动、
+     * 黑底缩走。
+     */
+    @Volatile
+    var exitSnapshotReady = false
+        private set
+
+    /** 退出前把画面层藏起来：位图已经接管显示，再让 SurfaceView 参与合成就会看到两层叠加 */
+    fun hideVideoForExit() {
+        exitSnapshotReady = true
+        val view = playerView ?: return
+        view.visibility = View.INVISIBLE
+        // 抓到承接帧后就把画面层藏了。若这时返回被取消（手势返回中断、导航被拦），
+        // 页面还在、声音还在，画面却永远不可见 —— 用户看到的就是「有声无画，
+        // 退出来再进才恢复」。正常退出时 view 会被摘下（parent == null），不会误恢复。
+        view.postDelayed({
+            if (view.parent != null && view.visibility == View.INVISIBLE) {
+                Log.w(TAG, "退出转场未完成，恢复画面层")
+                showVideoAgain()
+            }
+        }, 600L)
+        // 更长的兜底：慢转场 / 返回手势被系统拖住时，600ms 那一次可能发生在
+        // SurfaceView 已被 blankVideoSurface 置 INVISIBLE 之后。只看外层 View 的
+        // parent，条件放宽；showVideoAgain 会把两层一起恢复（见下方注释）。
+        view.postDelayed({
+            val v = playerView
+            if (v != null && v.parent != null &&
+                (v.visibility != View.VISIBLE ||
+                    (v.videoSurfaceView as? View)?.visibility != View.VISIBLE)
+            ) {
+                Log.w(TAG, "退出转场超时，二次恢复画面层（含 SurfaceView）")
+                showVideoAgain()
+            }
+        }, 1_500L)
+    }
+
+    /**
+     * 退出被取消（例如返回手势中途取消）时恢复画面。
+     *
+     * 必须同时恢复两层：外层 PlayerView（[hideVideoForExit] 隐藏）和内层
+     * SurfaceView（[unmountPlayerView] 里的 [blankVideoSurface] 隐藏）。
+     * 只恢复外层时，声音照常、画面却是黑的 —— 用户描述的「有声无画，
+     * 重新进入才恢复」正是这条路径：重进走 [attach] 的完整分支才会把
+     * SurfaceView 一起设为 VISIBLE。
+     */
+    fun showVideoAgain() {
+        val view = playerView ?: return
+        view.visibility = View.VISIBLE
+        runCatching { view.videoSurfaceView?.visibility = View.VISIBLE }
+        // 画面层刚恢复，Surface 上还什么都没有：字幕层等首帧再亮（见 syncSubtitleLayer）
+        videoFrameLive = false
+        syncSubtitleLayer()
+        if (view.isAttachedToWindow) {
+            // Surface 曾被销毁过，光改 visibility 不够：让它按当前窗口重新建一次，
+            // 否则可能拿到旧矩形（画面缩在左上角那一类问题）。
+            scheduleSurfaceResync(delayMs = 80L)
+        }
+    }
+
+    /** 外挂字幕的整体时间偏移（毫秒）。正数 = 字幕往后推 */
+    private val _subtitleShiftMs = MutableStateFlow(0L)
+    val subtitleShiftMs: StateFlow<Long> = _subtitleShiftMs.asStateFlow()
+
+    /** 偏移的基准文件：每次调整都从它重算，不在偏移副本上叠加 */
+    private var subtitleBasePath: String? = null
+    private var subtitleBaseName: String? = null
+
+    /** 当前挂载的是不是偏移生成的副本 */
+    private fun isShiftedCopy(path: String): Boolean =
+        path.substringAfterLast('/').startsWith("shift_")
+
+    /**
+     * 调整外挂字幕的时间轴。
+     *
+     * 返回 false 表示当前没有可偏移的外挂字幕（内嵌轨道、或格式不支持）。
+     *
+     * 两条路：
+     * 1. **文本字幕（SRT / VTT）走实时偏移**：文件解析成时间表，显示哪一句由
+     *    「播放位置 − 偏移」决定。播放器一行都不碰，所以调延迟没有重载、没有停顿，
+     *    连正在显示的那一句都会立刻跟着挪。见 [LiveSubtitle]。
+     * 2. **ASS / SSA 只能改写副本再挂载**：libass 在原生层按视频时间渲染，
+     *    Media3 与 libass 都没有对外的时间偏移接口。这条路仍然会 prepare 一次，
+     *    只是把连点合并、并用静默窗口把转圈藏起来。
+     */
+    /** 找到我们安装的文本渲染器；字幕延迟直接写在它上面，立即生效、不重开媒体 */
+    private fun offsetTextRenderer(): OffsetTextRenderer? {
+        val p = player ?: return null
+        for (i in 0 until p.rendererCount) {
+            val renderer = runCatching { p.getRenderer(i) }.getOrNull()
+            if (renderer is OffsetTextRenderer) return renderer
+        }
+        return null
+    }
+
+    /** 把当前偏移应用到渲染器。播放器重建后必须重新调一次，否则偏移丢失 */
+    private fun applySubtitleOffset() {
+        val target = _subtitleShiftMs.value
+        offsetTextRenderer()?.offsetMs = target
+        Log.i(TAG, "字幕延迟写入渲染器：$target ms")
+    }
+
+    fun shiftSubtitle(deltaMs: Long): Boolean {
+        val base = subtitleBasePath?.takeIf { it.isNotBlank() }
+        val name = subtitleBaseName
+        val next = (_subtitleShiftMs.value + deltaMs).coerceIn(-60_000L, 60_000L)
+        // 读数/时间轴状态先改，界面立刻有反馈
+        _subtitleShiftMs.value = next
+        val expectedId = _state.value.item?.id
+
+        if (base == null || name == null || !SubtitleShift.supports(name)) {
+            // 内嵌字幕：在渲染器层平移时间轴，对所有 Media3 能解析的文本轨都生效。
+            // 之前靠 MediaExtractor 读容器文字轨自己拼时间表，指定 4K 片源只有
+            // video/hevc + audio/mp4a-latm，读不到文本 sample，延迟点了没反应。
+            if (next == 0L) {
+                if (liveSubtitleActive) exitLiveSubtitle(restoreTrack = true)
+            }
+            applySubtitleOffset()
+            return true
+        }
+
+        if (liveSubtitle.supports(name) && File(base).isFile) {
+            // SRT/VTT 交给渲染器平移：与内嵌字幕同一条路径，连点不重开媒体。
+            // 旧的自解析+贴字幕旁路只在渲染器不可用时兜底。
+            subtitleShiftJob?.cancel()
+            if (offsetTextRenderer() != null) {
+                if (liveSubtitleActive) exitLiveSubtitle(restoreTrack = true)
+                applySubtitleOffset()
+                return true
+            }
+            applyLiveSubtitleShift(base, name, next, expectedId)
+            return true
+        }
+
+        // ASS：连点合并成一次 prepare，避免点五档重开五轮
+        subtitleShiftJob?.cancel()
+        subtitleShiftJob = scope.launch {
+            delay(SUB_SHIFT_DEBOUNCE_MS)
+            if (_state.value.item?.id != expectedId) return@launch
+            val target = if (next == 0L) {
+                base
+            } else {
+                // 平移整份字幕是文件 IO（读入、逐条改时间轴、写回），不能占主线程
+                withContext(Dispatchers.IO) {
+                    runCatching { buildShiftedSubtitle(base, name, next) }.getOrNull()
+                }?.absolutePath ?: return@launch
+            }
+            restartWithSubtitle(
+                target, name,
+                expectedItemId = expectedId,
+                resetShift = false,
+            )
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------ 实时字幕偏移
+
+    /** 文本字幕的实时时间表；偏移为 0 或 ASS 时不参与显示 */
+    private val liveSubtitle = LiveSubtitle()
+    private var liveSubtitleActive = false
+    private var liveSubtitleTicker: Job? = null
+
+    /**
+     * 字幕能否调外观：轨道格式判定与渲染器实测取交集。
+     *
+     * 只按 MIME 判会漏掉被改写成 `application/x-media3-cues` 的 ASS 位图 cue，
+     * 用户看到的就是「点了描边没反应」。渲染器真正送出 cue 时再确认一次，
+     * 位图 cue 一律把字号/颜色/描边/位置四项置灰。
+     */
+    @Volatile
+    private var bitmapCueSeen = false
+    private var trackAdjustable = true
+
+    private fun noteSubtitleCueKind(bitmap: Boolean) {
+        if (bitmapCueSeen == bitmap) return
+        bitmapCueSeen = bitmap
+        // I 级：libass 在 CUES 模式下把 ASS 渲成位图 cue（Cue.setBitmap），
+        // 这种字幕的字号/颜色/描边/位置全部无效。留一行日志便于确认置灰判定是否真的触发。
+        Log.i(TAG, "字幕 cue 形态：${if (bitmap) "位图（样式不可调，置灰）" else "文本（样式可调）"}")
+        syncSubtitleAdjustable()
+    }
+
+    private fun syncSubtitleAdjustable() {
+        val value = trackAdjustable && !bitmapCueSeen
+        if (_state.value.subtitleAdjustable != value) {
+            _state.update { it.copy(subtitleAdjustable = value) }
+        }
+    }
+
+    /** 实时字幕的刷新间隔。比进度轮询（200ms）细，免得一句台词晚小半拍才出来 */
+    private const val LIVE_SUBTITLE_TICK_MS = 100L
+
+    /**
+     * 把 [shiftMs] 直接作用到显示时间表上：不 prepare、不 seek、不动播放状态。
+     *
+     * 偏移归零时把播放器自带的字幕轨还回去 —— 那时它的时间轴本来就是对的，
+     * 交给 Media3 渲染比我们逐帧重设更稳（内嵌样式、双向文本都由它处理）。
+     */
+    private fun applyLiveSubtitleShift(
+        base: String,
+        name: String,
+        shiftMs: Long,
+        expectedItemId: String?,
+    ) {
+        val itemId = expectedItemId ?: return
+        if (shiftMs == 0L) {
+            exitLiveSubtitle()
+            return
+        }
+        scope.launch {
+            // 每次都过一遍 load：它按「路径 + 修改时间 + 长度」缓存，同一份文件是纯返回，
+            // 换了字幕文件才会重新解析。原来只在"刚开始实时偏移"时读一次，
+            // 中途换字幕就会一直拿旧时间表显示新文件之外的句子。
+            val ok = withContext(Dispatchers.IO) { liveSubtitle.load(File(base), name) }
+            if (!ok) {
+                // 解析不出时间轴（空文件、编码异常）：退回"改写副本再挂载"，
+                // 至少保证延迟能用，只是会有一次重载
+                Log.w(TAG, "实时字幕解析失败，退回重挂载：$name")
+                restartWithSubtitle(base, name, expectedItemId = itemId, resetShift = false)
+                return@launch
+            }
+            if (_state.value.item?.id != itemId) return@launch
+            enterLiveSubtitle()
+            liveSubtitleTick()
+        }
+    }
+
+    private fun enterLiveSubtitle() {
+        if (liveSubtitleActive) return
+        liveSubtitleActive = true
+        val p = player ?: return
+        // 关掉播放器自带的文字渲染：它按原时间轴出句，会和叠加层重复一份
+        runCatching {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        }
+        Log.i(TAG, "字幕改为实时偏移（不重开媒体）：${_subtitleShiftMs.value}ms")
+        liveSubtitleTicker?.cancel()
+        liveSubtitleTicker = scope.launch {
+            while (liveSubtitleActive) {
+                liveSubtitleTick()
+                delay(LIVE_SUBTITLE_TICK_MS)
+            }
+        }
+    }
+
+    /**
+     * 退出实时偏移。
+     *
+     * [restoreTrack] 为 false 时不碰播放器（换片、停止、关字幕）：那些路径要么
+     * 马上要重建媒体，要么用户已明确不要字幕，恢复轨道只会闪一下。
+     */
+    private fun exitLiveSubtitle(restoreTrack: Boolean = true) {
+        if (!liveSubtitleActive) return
+        liveSubtitleActive = false
+        liveSubtitleTicker?.cancel()
+        liveSubtitleTicker = null
+        liveSubtitle.clear()
+        runCatching { playerView?.getSubtitleView()?.setCues(null) }
+        if (!restoreTrack) return
+        val p = player ?: return
+        val activeId = _state.value.activeSubtitleId
+        runCatching {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+        }
+        if (activeId >= 0) applyTrackOverride(C.TRACK_TYPE_TEXT, activeId, subtitleTrackIdMap)
+    }
+
+    /** 把文字轨还给播放器。实时偏移是唯一会关掉它的地方，收尾时一定要还回去 */
+    private fun reenableTextTrack() {
+        val p = player ?: return
+        runCatching {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+        }
+    }
+
+    /**
+     * 重开媒体（换字幕、换音轨、切解码、开镜像、失败重试）之后，把实时偏移接回去。
+     *
+     * 叠加层不依赖播放器的轨道状态：它只是按「当前位置 − 偏移」往 SubtitleView 贴文字，
+     * 所以哪怕媒体刚 prepare 过也照样成立。条件是偏移还在、文件还在、格式还是文本字幕。
+     */
+    private fun restoreLiveSubtitle(itemId: String) {
+        val base = subtitleBasePath ?: return reenableTextTrack()
+        val name = subtitleBaseName ?: return reenableTextTrack()
+        if (_subtitleShiftMs.value == 0L || !liveSubtitle.supports(name) || !File(base).isFile) {
+            return reenableTextTrack()
+        }
+        applyLiveSubtitleShift(base, name, _subtitleShiftMs.value, itemId)
+    }
+
+    /** 把当前该显示的那句字幕贴到播放器自带的字幕层上（样式/位置沿用用户设置） */
+    private fun liveSubtitleTick() {
+        if (!liveSubtitleActive) return
+        // 字幕层 SubtitleView 不依赖 SurfaceView，画面还没出来时它也能贴字——
+        // 用户看到的就是「视频没出、字幕先出」。两种空窗都要挡：
+        //  ① 转屏重建 Surface / 退出转场：画面层被置 INVISIBLE；
+        //  ② 起播 prepare 之后、首帧到达之前：Surface 是 VISIBLE 的，但还没有画面，
+        //     restoreLiveSubtitle 在 prepare 后立刻启动 ticker，字幕就抢在画面前面。
+        // 画面层不可见或本轮首帧未渲染时撤掉字幕，等条件满足后下一个 100ms tick
+        // 自然补回来，不会丢句。firstFrameShown 在每次 startAt 重新 prepare 时都会
+        // 被重置、首帧回调一定会来（Media3 每次 flush 后都回调），不会永久卡住；
+        // 万一回调丢失，超过 3 秒兜底放行，避免字幕整段消失。
+        val pv = playerView ?: return
+        val surfaceVisible = (pv.videoSurfaceView as? android.view.View)?.visibility == android.view.View.VISIBLE
+        // 画面是否真的在这块 Surface 上（转屏重建后要用 videoFrameLive 判，光看
+        // firstFrameShown 会把"首帧回调来过"当成"现在有画面"，字幕就提前亮出来）
+        val firstFramePending = !videoFrameLive &&
+            SystemClock.elapsedRealtime() - startElapsedRealtime < 3_000L
+        if (pv.visibility != android.view.View.VISIBLE || !surfaceVisible || firstFramePending) {
+            runCatching { pv.getSubtitleView()?.setCues(null) }
+            return
+        }
+        // 走到这里说明画面已经在这块 Surface 上（或已过 3 秒兜底）：把字幕层放出来
+        if (!videoFrameLive) {
+            videoFrameLive = true
+            syncSubtitleLayer()
+        }
+        val view = runCatching { pv.getSubtitleView() }.getOrNull() ?: return
+        val pos = player?.currentPosition ?: _positionMs.value
+        val text = liveSubtitle.textAt(pos, _subtitleShiftMs.value)
+        // 每条 tick 都重设：播放器在状态切换/轨道更新时会清空字幕视图，
+        // 只在"文字变了"时更新，会让字幕在某些时刻整段消失
+        runCatching {
+            view.setCues(
+                if (text.isNullOrEmpty()) emptyList()
+                else listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()),
+            )
+        }
+        if (liveSubtitleTickCount++ % 50 == 0) {
+            Log.i(
+                TAG,
+                "实时字幕 tick pos=$pos shift=${_subtitleShiftMs.value} " +
+                    "text=${text?.take(10)} 内含=${cuesInSubtitleView(view)}",
+            )
+        }
+    }
+
+    /** SubtitleView 内部真正持有的 cue 条数（反射读私有字段，仅排查用） */
+    private fun cuesInSubtitleView(view: android.view.View): Int = runCatching {
+        val f = view.javaClass.getDeclaredField("cues").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (f.get(view) as? List<Any?>)?.size ?: -1
+    }.getOrElse { -1 }
+
+    private var liveSubtitleTickCount = 0
+
+    private var subtitleShiftJob: Job? = null
+
+    /** 生成/复用偏移副本；同一份字幕只保留一个偏移档，避免反复微调把缓存撑大 */
+    private fun buildShiftedSubtitle(basePath: String, name: String, offsetMs: Long): File {
+        val source = File(basePath)
+        val ext = name.substringAfterLast('.', "srt").lowercase()
+        val baseKey = MessageDigest.getInstance("SHA-1")
+            .digest(basePath.toByteArray()).joinToString("") { "%02x".format(it) }
+        val out = File(app.cacheDir, "subs/shift_${baseKey}_$offsetMs.$ext")
+        if (out.exists() && out.length() > 0L) return out
+        // 同一份字幕的上一个偏移档已经没用了：它的时间轴是旧值，留着只会占地方
+        runCatching {
+            out.parentFile?.listFiles()?.forEach { old ->
+                if (old.name.startsWith("shift_${baseKey}_") && old.name != out.name) old.delete()
+            }
+        }
+        out.parentFile?.mkdirs()
+        // 字幕文件通常是 UTF-8，但国内片源不少是 GBK。先按 UTF-8 严格解码，
+        // 失败再退 GBK —— 直接当 UTF-8 读会把整片字幕变成问号。
+        val raw = source.readBytes()
+        val text = decodeSubtitle(raw)
+        val shifted = SubtitleShift.shiftText(text, offsetMs, name)
+        out.writeText(shifted, Charsets.UTF_8)
+        return out
+    }
+
+    private fun decodeSubtitle(raw: ByteArray): String {
+        val utf8 = runCatching {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(raw))
+                .toString()
+        }.getOrNull()
+        if (utf8 != null) return utf8
+        return runCatching { String(raw, Charset.forName("GBK")) }.getOrDefault(String(raw, Charsets.ISO_8859_1))
+    }
+
+    private fun resetSubtitleShift() {
+        _subtitleShiftMs.value = 0L
+        subtitleBasePath = null
+        subtitleBaseName = null
+    }
+
+    /**
+     * 按当前设置刷新字幕外观。
+     *
+     * 只影响 Media3 自己渲染的文本字幕；ASS/SSA 走 libass，样式由片源与字幕文件自带，
+     * 这里改不动（面板里也据此写明）。
+     */
+    /**
+     * 把「画面内的高度比例」换算成「相对播放器容器的底部留白」。
+     *
+     * 只在「适应屏幕」（上下或左右有黑边）时补偿：铺满 / 强制比例模式画面本来就填满容器，
+     * 换算没有意义。拿不到尺寸（还没布局、刚起播）时按原值走，不会抖。
+     */
+    private fun captionBottomFraction(inner: Float): Float {
+        val pv = playerView ?: return inner
+        val s = _state.value
+        if (s.scaleMode != 0) return inner
+        val pvW = pv.width
+        val pvH = pv.height
+        if (pvW <= 0 || pvH <= 0 || s.videoWidth <= 0 || s.videoHeight <= 0) return inner
+        val shownH = pvW.toFloat() * s.videoHeight / s.videoWidth
+        if (shownH >= pvH) return inner
+        // 画面居中：上下各留同样高的黑边
+        val gap = (pvH - shownH) / 2f / pvH
+        return (gap + (1f - gap) * inner).coerceIn(0f, 0.9f)
+    }
+
+    /**
+     * 让字幕层跟着画面层一起显隐。
+     *
+     * SubtitleView（含 libass 的 OVERLAY 绘制面）是普通 View，**不依赖 Surface**：
+     * 起播 prepare 之后、首帧到达之前，字幕已经能按时间轴往上贴字。用户看到的就是
+     * 「视频还没出来，字幕先播了一句」。转屏重建画面层时同理 —— 新 Surface 是黑的，
+     * 字幕却已经亮着。
+     *
+     * 所以显隐条件只有一个：画面层真的在屏幕上、并且这块 Surface 上有帧
+     * （[videoFrameLive]）。画面恢复时由首帧回调打开，不丢句；重建后若一直没新帧
+     * （暂停态转屏），由 [resyncVideoSurfaceIfStale] 里的补帧逻辑兜底。
+     */
+    private fun syncSubtitleLayer() {
+        val pv = playerView ?: return
+        val view = runCatching { pv.getSubtitleView() }.getOrNull() ?: return
+        val surface = pv.videoSurfaceView as? View
+        val show = videoFrameLive && pv.visibility == View.VISIBLE &&
+            (surface == null || surface.visibility == View.VISIBLE)
+        val target = if (show) View.VISIBLE else View.INVISIBLE
+        if (view.visibility != target) view.visibility = target
+    }
+
+    private fun applyCaptionStyle() {
+        val view = playerView?.getSubtitleView() ?: return
+        // 会话覆盖优先：播放页的临时调整只作用在这一轮播放上
+        val s = captionStyle()
+        val sizeDp = when (s.size) {
+            0 -> 14f
+            1 -> 18f
+            2 -> 22f
+            else -> 27f
+        }
+        runCatching {
+            view.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, sizeDp)
+            val fg = when (s.color) {
+                1 -> 0xFFFFF176.toInt() // 淡黄：浅色画面里比纯白更不刺眼
+                2 -> 0xFF80DEEA.toInt() // 青
+                3 -> 0xFFA5D6A7.toInt() // 绿
+                else -> android.graphics.Color.WHITE
+            }
+            val edgeType = when (s.edge) {
+                0 -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
+                2 -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                else -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            }
+            view.setStyle(
+                androidx.media3.ui.CaptionStyleCompat(
+                    fg,
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT,
+                    edgeType,
+                    android.graphics.Color.BLACK,
+                    null,
+                )
+            )
+            // 底部留白：默认 8%，再叠加用户设定的位移。
+            //
+            // 之前是 2%（几乎贴着画面底边），结果「往下调」根本没有余量 —— 再往下
+            // 就出画面了，用户看到的是一按就置灰。抬到 8% 之后，默认位置（读数 0）
+            // 上下都有可调空间，字幕也不会被底部控制条压住。
+            //
+            // 关键：这个比例是相对**视频画面底边**算的，不是相对整个播放器容器。
+            // 16:9 的片子放在 20:9 的手机上时，上下各有约 1/4 屏高的黑边，字幕如果按
+            // 容器底边排，默认位置正好落在下方黑边里、还压住进度条（实测就是这样）。
+            // 先量出画面底边到容器底的距离，再把默认位置按"画面内可用高度"换算；
+            // 用户的移量是纯物理位移（dp），直接加在容器比例上，换算成 px 完全对得上。
+            val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
+            // 每一档走多远，上下**用同一个步长**。
+            //
+            // 以前上段按「默认位置→贴顶」等分、下段按「默认位置→贴底」等分，
+            // 两段长度差了十倍（0.82 对 0.08 个屏高），长按往上和往下手感完全不同：
+            // 往上一下跨一大截，往下几乎不动，用户原话「往上和往下速度不一样」。
+            // 现在统一按上段等分，每档位移一致；向下走到容器底边就到底，
+            // 读数下界由 [captionLiftRange] 给界面，不会留一长串按了没反应的死档。
+            // 0.90 而不是更贴近 1：字幕是"底边对齐留白线"排的，留白给到 96% 时整行
+            // 顶到屏幕最上面、上缘被裁掉半行；93% 仍差几像素。90% 时整行完整落在
+            // 画面上沿内侧，仍是"能看到的最靠上位置"。
+            val step = (CAPTION_TOP_FRACTION - base) / 100f
+            val pct = s.liftPct.coerceIn(-100f, 100f)
+            val fraction = (base + step * pct).coerceIn(0f, CAPTION_TOP_FRACTION)
+            view.setBottomPaddingFraction(fraction)
+        }
+    }
+
+    /**
+     * 字幕位置读数的可用区间（含两端）。
+     *
+     * 上界固定 +100（步长就是按「默认位置到 0.90」等分出来的，+100 正好贴到画面上沿）；
+     * 下界按「默认位置到容器底边还剩几档」算出来，通常只有 -8 ~ -12。
+     * 界面必须用这个区间去置灰加减号：写死 ±100 的话，往下走十档就到底了，
+     * 后面九十档全是按了没反应的死档，用户会以为按钮坏了。
+     */
+    fun captionLiftRange(): IntRange {
+        val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
+        val step = (CAPTION_TOP_FRACTION - base) / 100f
+        if (step <= 0f) return 0..100
+        val down = (base / step).toInt().coerceIn(0, 100)
+        return -down..100
+    }
+
+    /** 字幕默认留白（相对视频画面底边） */
+    private const val CAPTION_DEFAULT_INNER = 0.08f
+
+    /** 字幕能升到的最高位置（相对播放器容器高度） */
+    private const val CAPTION_TOP_FRACTION = 0.90f
+
     fun init(
         context: Context,
         servers: ServerRepo,
@@ -359,6 +1341,7 @@ object Playback {
         settingsRepo: SettingsRepo,
         progress: PlaybackProgressRepo,
         local: LocalVideoRepo,
+        folderPrefs: com.yaoahos.mypureplayer.data.PlaybackPrefsRepo,
     ) {
         if (::app.isInitialized) return
         app = context.applicationContext
@@ -368,6 +1351,7 @@ object Playback {
         progressRepo = progress
         queueRepo = queueStore
         this.settingsRepo = settingsRepo
+        this.playbackPrefs = folderPrefs
 
         // 媒体会话服务在进入播放页时启动（见 attach），这里不做：应用冷启动就拉起
         // 前台服务既无必要，也会让「还没播放就出现媒体通知」。
@@ -375,7 +1359,21 @@ object Playback {
         scope.launch {
             settingsRepo.settings.collect {
                 val previousMode = settings.playMode
+                val captionChanged = settings.subtitleSize != it.subtitleSize ||
+                    settings.subtitleColor != it.subtitleColor ||
+                    settings.subtitleEdge != it.subtitleEdge ||
+                    settings.subtitleLiftPct != it.subtitleLiftPct
+                val boostChanged = settings.volumeBoost != it.volumeBoost
                 settings = it
+                // 字幕外观与音量增强都直接作用于已创建的播放器，设置一变就立刻生效，
+                // 不用退出重进播放页
+                if (captionChanged) {
+                    refreshEffectiveCaption()
+                    applyCaptionStyle()
+                }
+                if (boostChanged) applyVolumeBoost()
+                // 静音是应用内播放器音量，不改系统媒体音量；设置变更立即落到当前播放器
+                applyMuted()
                 if (sessionPlayMode == null) {
                     _state.update { s -> s.copy(playMode = it.playMode) }
                     // 全局顺序切到随机时也要开新的一轮；其余设置变化不能打断正在进行的随机轮次
@@ -440,21 +1438,23 @@ object Playback {
                 }
             }
             val subtitleView = playerView?.getSubtitleView()
-            // 字幕默认样式是「白字 + 不透明黑底」，在画面上就是一条突兀的黑带，
-            // 而且会盖住字幕里自带的描边/阴影效果。这里改成透明底 + 细描边：
-            // 亮画面靠描边保证可读，暗画面不会被黑块割断。
-            subtitleView?.setStyle(
-                androidx.media3.ui.CaptionStyleCompat(
-                    /* foregroundColor = */ android.graphics.Color.WHITE,
-                    /* backgroundColor = */ android.graphics.Color.TRANSPARENT,
-                    /* windowColor = */ android.graphics.Color.TRANSPARENT,
-                    /* edgeType = */ androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                    /* edgeColor = */ android.graphics.Color.BLACK,
-                    /* typeface = */ null,
-                )
-            )
-            subtitleView?.setApplyEmbeddedStyles(true)
-            subtitleView?.setApplyEmbeddedFontSizes(true)
+            // 字幕渲染走 CUES：由 libass 解析 ASS/SSA 的事件，但**文字交给
+            // SubtitleView 用我们的样式绘制**。
+            //
+            // 之前用 OVERLAY_OPEN_GL：libass 把整帧字幕画成纹理叠在画面上，字幕的
+            // 字号、颜色、描边、字距全部来自字幕文件本身 —— `setApplyEmbeddedStyles`
+            // 在这个模式下根本不参与（cue 被 AssNoOpSubtitleParser 丢掉了），
+            // 于是「设置里调字号完全没反应」；同时 ASS 的 PlayRes / `\fsp` / ScaleX
+            // 原样生效，在非 16:9 的屏幕上就是字被拉开、行宽超过画面。
+            // 这两条正是用户反馈的「字幕不能调节 + 字幕拉宽」。
+            //
+            // CUES 模式下这两条一起消失：字号/颜色/描边/位置统一走 applyCaptionStyle，
+            // 文本也不再带 ASS 的坐标与缩放。代价是 ASS 的高级排版（卡拉OK、绘图、
+            // 定位到画面里的标语）会退化成居中的普通字幕 —— 与「看得清、调得动」相比，
+            // 这个取舍与设置项本身的设计意图一致。
+            subtitleView?.setApplyEmbeddedStyles(false)
+            subtitleView?.setApplyEmbeddedFontSizes(false)
+            applyCaptionStyle()
             // smb:// 走直连数据源（复用 SMB 句柄、seek 不重新握手），其余走默认源。
             // 注意：buildWithAssSupport 内部会新建 DefaultMediaSourceFactory 并覆盖
             // Builder 上设置的 MediaSourceFactory，所以自定义工厂必须作为参数传入，
@@ -479,11 +1479,30 @@ object Playback {
                 )
                 .buildWithAssSupport(
                     context = app,
-                    renderType = AssRenderType.OVERLAY_OPEN_GL,
+                    // —— 为什么仍然用 libass 的 CUES ——
+                    //
+                    // 试过把整条链路换成 Media3 的文字解析（原生 MatroskaExtractor +
+                    // SsaParser）：ASS 确实能出文本 cue、四项设置真正生效，但同一条
+                    // 播放链路上 PGS 图形字幕会坏掉 —— 实测视频轨与字幕轨都在、cue 也
+                    // 解析出了 407x107 的位图，画面却一个像素都不显示（原生提取器没有
+                    // 把 PGS 的调色板带下来，位图是全透明的）。而 libass 版的
+                    // AssMatroskaExtractor 又会把 ASS 采样直接喂给 libass、Tracks 里
+                    // 干脆没有文字轨。两者不可兼得。
+                    //
+                    // 取舍：保住「PGS 与 ASS 都能正常显示」。代价是这两类字幕的样式
+                    // 由片源渲染成位图，字号/颜色/描边/位置改不动 —— 界面据此把这四项
+                    // 置灰并写明原因，只对真正的文本字幕（SRT / WebVTT / TTML）开放。
+                    renderType = AssRenderType.CUES,
                     // 系统解码器不够用时才走 FFmpeg（DTS / DTS-HD / TrueHD）：
                     // EXTENSION_RENDERER_MODE_ON 把扩展排在所有系统渲染器之后，
                     // AAC/AC3 这些设备自带的编码仍然走硬解，功耗与延迟不变。
-                    renderersFactory = AppRenderersFactory(app)
+                    // 解码方式在**建播放器时**就得定下来：渲染器只在构造时挑一次 codec，
+                    // 运行时改参数不会换解码器。软件模式交给工厂过滤候选，
+                    // 切换开关由 toggleHardwareDecode() 重建播放器生效。
+                    renderersFactory = AppRenderersFactory(
+                        app,
+                        softwareDecode = !(folderPrefs().hardwareDecode ?: settings.hardwareDecode),
+                    ) { bitmap -> noteSubtitleCueKind(bitmap) }
                         .setExtensionRendererMode(
                             androidx.media3.exoplayer.DefaultRenderersFactory
                                 .EXTENSION_RENDERER_MODE_ON,
@@ -504,6 +1523,16 @@ object Playback {
         }
         player = created
         playerView?.setPlayer(created)
+        // 播放器可能是刚为切换解码方式重建的：会话还绑着旧实例，换过去
+        PlaybackSessionService.swapPlayer(created)
+        // 播放器一建好就把音量增强接着用上：优先当前目录的调节，没调过再用全局；
+        // 静音是全局偏好。两者都不该每次起播重设
+        applyVolumeBoost()
+        applyMuted()
+        // 新建的播放器带全新渲染器，把当前字幕偏移重新写进去，否则换片后延迟丢失
+        applySubtitleOffset()
+        // 画面层是新的 View，镜像状态要重新落一次
+        applyMirror()
         startPositionPoller()
         return created
     }
@@ -514,21 +1543,308 @@ object Playback {
      * Media3 的比例框在窗口尺寸变化后偶发只按旧尺寸测量：画面缩在左上，
      * 右侧和底部留黑。切一次比例能强制重测，但过一会又被宽高比回调拉回去。
      * 这里在容器尺寸变化与视频尺寸变化时主动重测，保证内容框始终居中铺满可用区域。
+     *
+     * 分四次重测（立即 / 120ms / 320ms / 800ms）：进入播放页时窗口正在做转屏动画，
+     * 容器这一帧量到的还是旧尺寸；转场落位（300ms）之后 Surface 还可能再被重建一次。
+     * 最后一档 800ms 是「转场结束后的兜底自检」，专门抓 Surface 几何没跟上窗口的情况。
      */
+    /**
+     * 退出小窗后强制重排画面层。
+     *
+     * PIP 期间 PlayerView 挂在小窗容器里（SurfaceControlViewHost，尺寸只有几百像素）。
+     * 系统把 Activity 还原成全屏时，Compose 会重新给 AndroidView 布局，但 SurfaceView
+     * 的 SurfaceControl 有可能仍按小窗矩形合成 —— 真机实测画面停在左上角约 540×300，
+     * 右下整片黑，而字幕层按全屏算，两者位置完全脱节，看起来就像「黑屏」。
+     *
+     * 这里把重建次数清零并按当前容器重排一次、再强制重建一次画面层。
+     * 延迟与窗口还原动画错开，等容器真正拿到全屏尺寸后再动手。
+     */
+    fun forceVideoRelayout() {
+        surfaceResyncCount = 0
+        lastSurfaceResyncAt = 0L
+        lastMismatchAt = 0L
+        requestVideoRelayout()
+        val sv = playerView?.videoSurfaceView
+        sv?.postDelayed({
+            if (sv.isAttachedToWindow) resyncVideoSurfaceIfStale(force = true)
+        }, 260L)
+    }
+
     private fun requestVideoRelayout() {
         val view = playerView ?: return
-        view.post {
-            val frame = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
-            (frame?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                if (lp.gravity == Gravity.NO_GRAVITY) {
-                    lp.gravity = Gravity.CENTER
-                    frame.layoutParams = lp
+        for (delayMs in longArrayOf(0L, 120L, 320L, 800L)) {
+            view.postDelayed({
+                if (!view.isAttachedToWindow) return@postDelayed
+                val frame = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
+                (frame?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                    if (lp.gravity == Gravity.NO_GRAVITY) {
+                        lp.gravity = Gravity.CENTER
+                        frame.layoutParams = lp
+                    }
+                }
+                frame?.requestLayout()
+                view.requestLayout()
+                view.videoSurfaceView?.requestLayout()
+                // 视图重排不发生效的那一类失真，在这里兜住
+                resyncVideoSurfaceIfStale()
+            }, delayMs)
+        }
+    }
+
+    /**
+     * 视频层几何失真自愈。
+     *
+     * 转屏后 SurfaceView 的画面可能只占内容框的一部分：真机实测视频区 1094×605 贴在
+     * 左上角，正好是 1920×1080 内容框的 0.5625 倍 —— 也就是**竖屏窗口宽度 1080**
+     * 除以横屏宽度。这一层失真在 View 上完全看不出来：
+     * - `view.width/height` 是对的（1920×1080）；
+     * - `holder.surfaceFrame` 也是对的（它报的是「请求的」尺寸，不是 SurfaceControl 实际矩形）。
+     *
+     * 所以不能靠比对尺寸来发现，只能**在方向翻转时无条件重建一次**：把可见性翻一下会让
+     * SurfaceView 销毁并按当前窗口重建 SurfaceControl。代价是丢两三帧，因此只在
+     * 「横竖属性变了」或「明确检测到失真」时做，且每次挂载有次数上限。
+     */
+    private fun resyncVideoSurfaceIfStale(force: Boolean = false) {
+        val sv = playerView?.videoSurfaceView as? android.view.SurfaceView ?: return
+        if (!sv.isAttachedToWindow || sv.width <= 0 || sv.height <= 0) return
+        // Surface 本身还没就绪（刚 attach、正在创建）：这时候拆了重挂没有意义，
+        // 只会把 SurfaceView 卡在"一直在建"的状态里。等它建好后的自检再来判断。
+        if (runCatching { sv.holder.surface?.isValid != true }.getOrDefault(true)) {
+            // 强制重建是一次性判定（首帧后只判一次），跳过就再也没机会补 —��
+            // 这里等 Surface 建好再试一次，次数仍受 surfaceResyncCount 约束。
+            if (force && surfaceResyncCount < 8) {
+                sv.postDelayed({
+                    if (sv.isAttachedToWindow) resyncVideoSurfaceIfStale(force = true)
+                }, 200L)
+            }
+            return
+        }
+        if (surfaceResyncing || surfaceResyncCount >= 8) return
+        // 这里的去抖交给 [scheduleSurfaceResync]（removeCallbacks + postDelayed 天然合并），
+        // 不再自己按 600ms 卡：转屏时容器尺寸会连续变好几次，按时间窗卡会让最后一次
+        // 落定后的那次重建被前面的记录挡掉 —— 正是「画面停在左半边」一直修不掉的原因。
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force) {
+            // 判据一（主）：Surface 创建时的 View 尺寸 vs 现在的 View 尺寸。
+            //
+            // 这是唯一可靠的信号。surfaceFrame 报的是「请求的尺寸」，重建后永远看着
+            // 是新的，但 SurfaceControl 的真实矩形可能仍停在创建那一刻 —— 真机日志
+            // 里就是「重建视频层 view=2001x1080 → Surface 就位 view=1080x582」，
+            // 画面缩在竖屏尺寸里（用户说的「视频缩小播放」）。只看 surfaceFrame
+            // 会把这种情况判成正常，于是再也不会纠第二次。
+            val bornStale = surfaceBornW > 0 && surfaceBornH > 0 &&
+                (sv.width != surfaceBornW || sv.height != surfaceBornH)
+            // 判据二（兜底）：surfaceFrame 与 View 尺寸不一致（老路径，保留给
+            // 没走过重建、只在中途改了容器尺寸的场景）。原点不参与判定，
+            // 居中布局本来就有左右黑边。
+            val frame = runCatching { sv.holder.surfaceFrame }.getOrNull()
+            val frameStale = frame != null && frame.width() > 0 && frame.height() > 0 &&
+                (frame.width() != sv.width || frame.height() != sv.height)
+            // Surface 还没建出来时 surfaceFrame 是 0×0（起播的头几百毫秒、刚 attach 时都是）。
+            // 这不是失真，是"还没到时候"：此时重建只会把正在创建的 Surface 反复拆掉，
+            // 白白拖慢首帧（实测把 275ms 拖到 745ms），甚至让 SurfaceControl 真的错位。
+            if (frame != null && frame.width() <= 0 && frame.height() <= 0 && !bornStale) return
+            if (!bornStale && !frameStale) {
+                lastMismatchAt = 0L
+                return
+            }
+            // 起播头一秒不判：这一秒里比例框、内容框、Surface 都还在各自落位，
+            // 单次采样很容易"看着不一致、下一帧又对了"。在这里动手，就是
+            // 「圈刚消失又黑一下」—— 重建本身要拆挂 Surface，代价比等一帧大得多。
+            //
+            // 但**不能就这样 return**：首帧后那次自检（+160ms）正好落在窗口里，
+            // 一 return 这一轮就再也没人采样了。真机复现的「视频缩在左上角」
+            // （11:23:04 Surface 就位 1080x607 → .563 容器 1920x1080，之后再无日志）
+            // 走的就是这条路。窗口里先忍着，到点必须把采样约回来。
+            if (now - startElapsedRealtime < START_SURFACE_QUIET_MS) {
+                scheduleQuietWindowRecheck(START_SURFACE_QUIET_MS - (now - startElapsedRealtime))
+                return
+            }
+            // **连续两次都量到同一组错误尺寸**才动手。一次采样不足以证明失真，
+            // 而重建会丢两三帧，宁可多测一次。两次之间隔 200ms，转屏动画
+            // （300ms）落位后的那次复检正好能确认。
+            // 连续两次都量到「同一组 View 尺寸仍与基线不符」才动手：一次采样不足以
+            // 证明失真，而重建会丢两三帧，宁可多测一次。两次之间隔 200ms，转屏动画
+            // 落位后的那次复检正好能确认。
+            val sameAsBefore = lastMismatchAt > 0L && now - lastMismatchAt in 80L..1_500L &&
+                lastMismatchW == sv.width && lastMismatchH == sv.height
+            if (!sameAsBefore) {
+                lastMismatchAt = now
+                lastMismatchW = sv.width
+                lastMismatchH = sv.height
+                Log.d(
+                    TAG,
+                    "画面层待确认 view=${sv.width}x${sv.height} " +
+                        "born=${surfaceBornW}x${surfaceBornH}",
+                )
+                val view = playerView
+                view?.postDelayed({
+                    if (view.isAttachedToWindow) resyncVideoSurfaceIfStale()
+                }, 200L)
+                return
+            }
+            lastMismatchAt = 0L
+            Log.i(
+                TAG,
+                "画面层失真 view=${sv.width}x${sv.height} " +
+                    "born=${surfaceBornW}x${surfaceBornH}",
+            )
+        }
+        lastSurfaceResyncAt = now
+        surfaceResyncing = true
+        surfaceResyncCount++
+        Log.i(
+            TAG,
+            "重建视频层：force=$force view=${sv.width}x${sv.height} 次数=$surfaceResyncCount",
+        )
+        // 翻可见性、setPlayer(null)/setPlayer(p) 在真机上**都不够**：media3 复用同一个
+        // SurfaceView 实例，图层矩形不会重算。SurfaceFlinger 里能看到真相：
+        //   bounds={210,0,607,1290}  toDisplayTransform scale x=0.5625
+        // —— 1920×1080 的画面被按竖屏坐标塞进一小块，所以只能从"重新挂到父容器"入手：
+        // removeView + addView 会走 onAttachedToWindow，SurfaceControl 按当前窗口重建。
+        val parent = sv.parent as? android.view.ViewGroup
+        val lp = sv.layoutParams
+        if (parent != null) {
+            val index = parent.indexOfChild(sv)
+            // 重建前先藏字幕：新 Surface 从空的开始，字幕层不能抢在画面前面亮。
+            videoFrameLive = false
+            syncSubtitleLayer()
+            runCatching {
+                parent.removeView(sv)
+                parent.addView(sv, index.coerceAtLeast(0), lp)
+            }
+        } else {
+            sv.visibility = View.INVISIBLE
+            sv.postDelayed({ if (sv.isAttachedToWindow) sv.visibility = View.VISIBLE }, 48L)
+        }
+        surfaceResyncing = false
+        // 新建后比例框要按新 Surface 再排一次
+        playerView?.requestLayout()
+        // 新 Surface 上没有旧画面：暂停态转屏时解码器没有新帧可出，画面会一直黑着
+        // 直到用户点播放 —— 这是「横屏切竖屏黑屏」最常见的形态（暂停着转一下屏）。
+        // 播放中偶尔也会遇到 flush 后迟迟不出帧（网络抖动、渲染器换面）。
+        // 400ms 后这块 Surface 还没有画面，就主动 seek 回当前位置让渲染器重吐一帧
+        // （本地/网络都只读关键帧附近一小段），代价远小于让用户对着黑屏手动点一次播放。
+        sv.postDelayed({
+            if (!videoFrameLive) {
+                val pl = player
+                if (pl != null && pl.playbackState == Player.STATE_READY) {
+                    runCatching { pl.seekTo(pl.currentPosition) }
                 }
             }
-            frame?.requestLayout()
-            view.requestLayout()
-            view.videoSurfaceView?.requestLayout()
-        }
+        }, 400L)
+        // 兜底：1.2 秒内还没有新帧（个别 ROM 的 flush 回调丢失），也把字幕层放出来，
+        // 宁可字幕早一帧，也不能整段消失。
+        sv.postDelayed({
+            if (!videoFrameLive && player?.isPlaying == true) {
+                videoFrameLive = true
+                syncSubtitleLayer()
+            }
+        }, 1_200L)
+        // 重建后隔一帧复检：**必须用 born 基线判定，不能走 force=false 的 surfaceFrame
+        // 分支** —— 第一次重建常常发生在窗口刚转、布局还没落位的那一帧，Surface 会按
+        // 竖屏尺寸（实测 1080x582）创建，而窗口已经是 2001x1080。这时 surfaceFrame
+        // 报的是请求尺寸、看着正常，只有「Surface 创建时的 View 尺寸」能发现还差一次。
+        sv.postDelayed({
+            if (sv.isAttachedToWindow) {
+                val stillStale = surfaceBornW > 0 && surfaceBornH > 0 &&
+                    (sv.width != surfaceBornW || sv.height != surfaceBornH)
+                resyncVideoSurfaceIfStale(force = stillStale)
+            }
+        }, 96L)
+    }
+
+    private var surfaceResyncing = false
+    /** 每次挂载最多重建几次：正常一两次就够，多了说明另有原因，继续翻只会闪屏 */
+    private var surfaceResyncCount = 0
+    private var lastSurfaceResyncAt = 0L
+
+    /** 落位窗口到点后的那次补采样是否已经排上（避免同一轮里排出一串回调） */
+    private var quietRecheckPending = false
+
+    /**
+     * 起播落位窗口（[START_SURFACE_QUIET_MS]）结束的那一刻回来再采样一次。
+     *
+     * 窗口内不动手是对的，但"这一轮没人再来看"就是漏洞：首帧后的自检通常落在窗口里，
+     * 于是渲染成小窗的 SurfaceControl 一直没人纠正。这里只排一次，不叠加。
+     */
+    private fun scheduleQuietWindowRecheck(delayMs: Long) {
+        val view = playerView ?: return
+        if (quietRecheckPending || surfaceResyncCount >= 8) return
+        quietRecheckPending = true
+        view.postDelayed({
+            quietRecheckPending = false
+            if (view.isAttachedToWindow) resyncVideoSurfaceIfStale()
+        }, delayMs.coerceAtLeast(60L) + 60L)
+    }
+
+    /**
+     * 这块 Surface **创建那一刻**的 View 尺寸。
+     *
+     * SurfaceControl 的矩形是在 Surface 创建时按当时窗口算死的，之后窗口转了它不会跟着改；
+     * 而 `holder.surfaceFrame` 报的是「请求的尺寸」，永远看起来是对的 —— 所以不能靠它判定。
+     * 唯一可靠的信号是：首帧到达时 View 的尺寸已经和创建时不同，说明窗口在 Surface 建好
+     * 之后变过（竖屏列表点开横屏视频就是这条路），必须强制重建一次。
+     */
+    private var surfaceBornW = 0
+    private var surfaceBornH = 0
+
+    private val surfaceSizeWatcher = object : android.view.SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: android.view.SurfaceHolder) = recordSurfaceBirth()
+
+        // 关键：surfaceChanged **不能**更新基线。
+        // 窗口转过去之后平台会回调 surfaceChanged(2001x1080)，但 SurfaceControl 的矩形
+        // 仍是创建时（竖屏 1080 宽）那一份，画面因此缩在左上角 —— 真机上就是这么复现的。
+        // 所以基线只认 surfaceCreated；下一个 surfaceChanged 之后的画面是否正确，
+        // 由下一次重建后新的 surfaceCreated 重新确立。
+        override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) = Unit
+    }
+
+    private fun recordSurfaceBirth() {
+        val sv = playerView?.videoSurfaceView ?: return
+        surfaceBornW = sv.width
+        surfaceBornH = sv.height
+        Log.i(TAG, "Surface 就位 view=${surfaceBornW}x${surfaceBornH}")
+    }
+    /** 上一次量到「几何对不上」的时刻与尺寸，用来确认不是采样抖动 */
+    private var lastMismatchAt = 0L
+    private var lastMismatchW = 0
+    private var lastMismatchH = 0
+
+    /** 起播后这段时间内不做「判定式」几何重建：布局还在落位，判不准 */
+    private const val START_SURFACE_QUIET_MS = 1_000L
+
+    /**
+     * 起播后多久算「画面几何已经落定」。
+     *
+     * 在这之前 seek 会把比例框按半路尺寸重算，SurfaceControl 停在 0.5625 倍的矩形上。
+     * 8 秒覆盖了转场、比例框落位、首帧后重测这几件事；之后 seek 与它无关，不必重建。
+     */
+    private const val SURFACE_UNSETTLED_MS = 8_000L
+
+    /**
+     * 延迟重建画面层。
+     *
+     * 不能在「尺寸刚变」的那一帧立刻重建：那一刻窗口还在做转屏动画，SurfaceControl
+     * 按半路的窗口矩形建出来，等窗口落位它又过期了 —— 用户看到的要么是缩在角落的一小块
+     * 画面（比例框尺寸变了但图层矩形没变），要么是画面还带着上一次的旋转。
+     * 统一延后到落位之后（400ms 左右）再做一次，才是「按最终窗口重建」。
+     */
+    private var resyncForce = true
+    private val resyncRunnable = Runnable { resyncVideoSurfaceIfStale(force = resyncForce) }
+
+    /**
+     * @param force true 表示"不问几何、直接重建"。只给真出过问题的场景用（横竖翻转、
+     *              首帧迟到）：重建本身要拆挂一次 Surface、重新出一帧，画面会顿一下，
+     *              能靠判定发现的问题就不要强制。
+     */
+    private fun scheduleSurfaceResync(delayMs: Long = 400L, force: Boolean = true) {
+        val view = playerView ?: return
+        resyncForce = force
+        view.removeCallbacks(resyncRunnable)
+        view.postDelayed(resyncRunnable, delayMs)
     }
 
     /**
@@ -539,13 +1855,34 @@ object Playback {
      */
     fun attach(container: android.view.ViewGroup) {
         if (ensurePlayer() == null) return
+        // 重新进播放页：上一次退出留下的承接帧标记必须清掉，
+        // 否则这次退出会被当成"已抓帧"去做缩放，而画面其实还挂在 SurfaceView 上。
+        exitSnapshotReady = false
+        surfaceResyncCount = 0
+        lastSurfaceResyncAt = 0L
         // 有了播放器就拉起媒体会话服务：通知、锁屏控制、蓝牙耳机与车机按钮都由它托管。
         // Media3 的会话在开始播放时才把这个服务提到前台，这里只是把会话建好。
         PlaybackSessionService.start(app)
+        // 容器还没测量出尺寸时**绝不能挂**：SurfaceView 一 attach 就会建 Surface，
+        // 0×0 建出来的 SurfaceControl 之后无论怎么布局都可能停在错误的矩形上 ——
+        // 这正是「冷启动后视频缩在左上角」最常走的那条路（进播放页的第一帧里，
+        // Compose 的 AndroidView 容器还没有尺寸）。等它首次 layout 拿到尺寸再挂。
+        if (container.width <= 0 || container.height <= 0) {
+            waitForContainerSize(container)
+            return
+        }
         if (attachedContainer === container && playerView?.parent === container &&
             playerView?.visibility == android.view.View.VISIBLE
         ) {
             // 容器还是同一个，但窗口尺寸可能转过：主动重测一次，防止画面缩在左上。
+            // 同时兜底恢复内层 SurfaceView：退出转场被取消时它可能被 blankVideoSurface
+            // 置成 INVISIBLE，而外层 PlayerView 已被 600ms 兜底改回 VISIBLE ——
+            // 这个提前 return 若不检查内层，就会停在「有声无画」。
+            val surface = playerView?.videoSurfaceView as? View
+            if (surface != null && surface.visibility != View.VISIBLE) {
+                Log.w(TAG, "attach 提前返回前恢复内层画面层")
+                runCatching { surface.visibility = View.VISIBLE }
+            }
             requestVideoRelayout()
             return
         }
@@ -553,22 +1890,127 @@ object Playback {
         unmountPlayerView()
         val view = playerView ?: return
         view.visibility = android.view.View.VISIBLE
+        // 退出时画面层被置为不可见（见 blankVideoSurface），这里必须恢复，
+        // 否则重进播放页是一块黑底、只有控制条。
+        runCatching { view.videoSurfaceView?.visibility = android.view.View.VISIBLE }
+        // 新挂上来的画面层是空的：字幕层先藏，等首帧回调再亮
+        videoFrameLive = false
+        syncSubtitleLayer()
+        // 首帧回调在「Surface 被复用、渲染器没 flush」时可能不再来（退出播放页再进来
+        // 就属于这一类）。900ms 后只要播放器已经 READY，就认定画面已经在这块 Surface 上，
+        // 否则字幕会整段消失 —— 宁可早一帧，也不能没有字幕。
+        // 暂停态也放行：那说明这一页拿到的就是解好码的那一帧，不是起播前的黑屏。
+        view.postDelayed({
+            if (!videoFrameLive && player?.playbackState == Player.STATE_READY) {
+                videoFrameLive = true
+                syncSubtitleLayer()
+            }
+        }, 900L)
         runCatching { container.addView(view, android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT) }
         attachedContainer = container
+        // 画面层的生命周期必须跟随可见性，不能跟随 attach（见 relaxSurfaceLifecycle）
+        relaxSurfaceLifecycle(view.videoSurfaceView)
+        // 记录 Surface 创建/重建时的 View 尺寸，作为「SurfaceControl 是否按旧窗口建」的基线
+        runCatching {
+            (view.videoSurfaceView as? SurfaceView)?.holder?.addCallback(surfaceSizeWatcher)
+        }
         lastAttachedWidth = container.width
         lastAttachedHeight = container.height
         attachedLayoutListener = ViewTreeObserver.OnGlobalLayoutListener {
             val width = container.width
             val height = container.height
             if (width != lastAttachedWidth || height != lastAttachedHeight) {
+                val hadSize = lastAttachedWidth > 0 && lastAttachedHeight > 0
+                val wasLandscape = lastAttachedWidth > lastAttachedHeight
+                val isLandscape = width > height
                 lastAttachedWidth = width
                 lastAttachedHeight = height
                 requestVideoRelayout()
+                // 容器尺寸一变就自检一次画面层几何，不再只限「横竖翻转」。
+                //
+                // 冷启动首次布局、系统栏显隐、分屏拖动、PIP 展开，都会让比例框在窗口里
+                // 换一个位置/尺寸，而 SurfaceControl 的矩形可能停在上一次算出来的地方 ——
+                // 用户看到的就是「视频缩在左上角」。自检本身很便宜：比对一次 surfaceFrame，
+                // 对得上就什么都不做；对不上才重建（重建会丢两三帧，只在尺寸真变时发生）。
+                if (hadSize && width > 0 && height > 0) {
+                    // 横竖翻转必须强制重建（SurfaceControl 一定按旧窗口算的）；
+                    // 其它尺寸变化（系统栏显隐、分屏拖动、PIP 展开）只做判定式自检 ——
+                    // 几何对就不动。以前这里一律强制，冷启动时系统栏一隐藏容器变高，
+                    // 就平白拆挂一次 Surface，画面刚亮又黑一下。
+                    scheduleSurfaceResync(
+                        delayMs = if (wasLandscape != isLandscape) 400L else 200L,
+                        force = wasLandscape != isLandscape,
+                    )
+                }
             }
         }
         runCatching { container.viewTreeObserver.addOnGlobalLayoutListener(attachedLayoutListener) }
         requestVideoRelayout()
+        // 挂载后**不重建**画面层，也不做任何"延时校正"。
+        //
+        // 几何正确性由播放页保证：那里把窗口尺寸做成了画面宿主的 key，窗口一变就换一个
+        // 新宿主（SurfaceView 被摘掉再挂上，SurfaceControl 按新窗口重建）。所以走到这里时
+        // 的 Surface 一定是按当前窗口建的，再在这里补一次重建只会把首帧往后推两三百毫秒
+        // （用户抱怨过「圈转完了还要卡一下」），换不来任何正确性。
         applyScale()
+        // 画面层是新建的，镜像状态要重新落一次（换集后 PlayerView 复用，但 Surface 会重建）
+        applyMirror()
+    }
+
+    /**
+     * 把画面层的生命周期改回「跟随可见性」。
+     *
+     * Media3 从 1.4 起在 Android 14+ 主动把 SurfaceView 设成
+     * `SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT`（见 `PlayerView$Api34`），本意是转屏时
+     * 不销毁 Surface、少闪一下黑。代价是**一次 attach 期间只有这一个 Surface**：
+     * 无论窗口怎么变、比例框怎么重新布局，SurfaceControl 的矩形都停在首次创建时
+     * 算出来的那一份。真机表现就是画面缩在左上角一块、右侧和底部留黑，而且
+     * View 的宽高与 `holder.surfaceFrame` 往往都报着"正确"的值，从 View 层查不出来。
+     *
+     * 改回跟随可见性之后，[blankVideoSurface] 翻不可见、以及重新 attach，都会真正
+     * 销毁并按当前窗口重建 SurfaceControl —— 这正是 [resyncVideoSurfaceIfStale] 与
+     * 播放页宿主 key 所依赖的重建路径。画中画窗口里画面始终可见，不受影响。
+     */
+    private fun relaxSurfaceLifecycle(host: View?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val sv = host as? SurfaceView ?: return
+        // 只有 setter、没有 getter，没法先读再比；重复设置同一个值是幂等的。
+        runCatching {
+            sv.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_VISIBILITY)
+        }.onFailure { Log.d(TAG, "设置画面层生命周期失败：${it.javaClass.simpleName}") }
+    }
+
+    /** 等容器拿到尺寸再 attach：见 [attach] 里那段说明 */
+    private var pendingAttachContainer: android.view.ViewGroup? = null
+    private var pendingAttachListener: View.OnLayoutChangeListener? = null
+
+    private fun waitForContainerSize(container: android.view.ViewGroup) {
+        if (pendingAttachContainer === container) return
+        clearPendingAttach()
+        val listener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View,
+                left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
+            ) {
+                if (container.width <= 0 || container.height <= 0) return
+                container.removeOnLayoutChangeListener(this)
+                pendingAttachContainer = null
+                pendingAttachListener = null
+                attach(container)
+            }
+        }
+        pendingAttachContainer = container
+        pendingAttachListener = listener
+        container.addOnLayoutChangeListener(listener)
+    }
+
+    private fun clearPendingAttach() {
+        pendingAttachListener?.let { listener ->
+            runCatching { pendingAttachContainer?.removeOnLayoutChangeListener(listener) }
+        }
+        pendingAttachListener = null
+        pendingAttachContainer = null
     }
 
     /**
@@ -581,6 +2023,7 @@ object Playback {
      * 不用 TextureView 替代：那会丢掉 HDR 传递与色彩元数据。
      */
     private fun unmountPlayerView() {
+        clearPendingAttach()
         attachedLayoutListener?.let { listener ->
             runCatching { attachedContainer?.viewTreeObserver?.removeOnGlobalLayoutListener(listener) }
         }
@@ -596,22 +2039,34 @@ object Playback {
     }
 
     private fun blankVideoSurface() {
+        // 不能 lockCanvas 涂黑：Surface 已经交给 MediaCodec 当输出，lockCanvas 会直接抛
+        // "Surface has already been connected to a producer"，异常被 runCatching 吞掉，
+        // 于是**从来没擦掉过**——用户看到的就是退出/重进后角落里残留上一帧的小画面。
+        //
+        // 正确做法是让这一层消失：把 SurfaceView 置为不可见，SurfaceControl 随之销毁；
+        // 重新可见时按当前窗口尺寸新建，不会带着旧矩形。
         val surfaceView = playerView?.videoSurfaceView as? SurfaceView ?: return
-        runCatching {
-            val holder = surfaceView.holder
-            if (holder.surface.isValid) {
-                holder.lockCanvas()?.let { canvas ->
-                    try {
-                        canvas.drawColor(android.graphics.Color.BLACK)
-                    } finally {
-                        holder.unlockCanvasAndPost(canvas)
-                    }
-                }
-            }
-        }
+        runCatching { surfaceView.visibility = android.view.View.INVISIBLE }
+        // 画面层没了，字幕层也必须跟着消失，否则退出转场里会出现「字幕浮在黑底上」
+        videoFrameLive = false
+        syncSubtitleLayer()
     }
 
-    fun detach() {
+    /**
+     * 从播放页的宿主容器上摘下画面。
+     *
+     * [container] 是发起这次释放的宿主。Compose 在 `key(hostKey)` 变化（转屏）时
+     * 会先销毁旧宿主、再建新宿主，两者的顺序在某些版本上不保证：
+     * 旧宿主的 onRelease 晚于新宿主的 attach 时，无条件的 detach 会把刚挂好的
+     * PlayerView 从**新**容器里摘掉，画面直接变黑 —— 而且要等到下一次重组
+     * 才会重新挂上，用户看到的就是「转屏后黑屏，过几秒画面才回来」。
+     * 所以这里按归属判断：不是我挂的那个容器，就当没这回事。
+     */
+    fun detach(container: android.view.ViewGroup? = null) {
+        if (container != null && attachedContainer !== container) {
+            Log.d(TAG, "忽略过期宿主的 detach")
+            return
+        }
         // 只从当前 UI 容器摘下视图，不释放播放器（它是跨页面复用的全局单例）。
         unmountPlayerView()
         // 通知不在这里收：Media3 的会话随播放状态走 —— 还在播就保留（可点回画面），
@@ -628,16 +2083,94 @@ object Playback {
     private var bufferingHintJob: Job? = null
 
     private fun scheduleBufferingHint() {
+        Log.d(
+            TAG,
+            "BUFFERING 事件 silent=${inSilentRestart()} preparing=${_state.value.preparing} " +
+                "+${SystemClock.elapsedRealtime() - startElapsedRealtime}ms",
+        )
+        // 静默重开期间不显示加载圈：换字幕、开镜像都会重开一次承载媒体，
+        // 但用户眼里只是"调了个参数"，不该看到转圈。
+        if (inSilentRestart()) return
         bufferingHintJob?.cancel()
         bufferingHintJob = scope.launch {
             delay(BUFFERING_UI_DELAY_MS)
+            // cancel() 拦不住「刚越过 delay、还没到下一个挂起点」的这一次执行：
+            // 取消来晚一步，下面照样会把 buffering 置回 true，而 READY 回调早已过去，
+            // 再没人把它清掉 —— 用户看到的就是「画面已经在播，圈一直在转」。
+            // 所以这里必须自己复核：任务还活着、播放器也还在缓冲，两个条件都成立才上屏。
+            ensureActive()
+            if (inSilentRestart()) return@launch
+            val p = player ?: return@launch
+            if (p.playbackState != Player.STATE_BUFFERING) return@launch
             _state.update { if (it.error == null && !it.preparing) it.copy(buffering = true) else it }
         }
+    }
+
+    /**
+     * 静默重开窗口：这段时间里的缓冲不上屏、也不改播放状态。
+     *
+     * 「换字幕」和「开镜像」都属于**改渲染参数**，不是换片。用户明确要求：
+     * 视频原来是播放就继续播放，原来是暂停就保持暂停，中间不要转圈。
+     * 但这两件事底层都必须让播放器重新 prepare 一次（视频 sink 与字幕轨只在
+     * prepare 时建立），所以只能把这一次重开的副作用藏起来。
+     */
+    private var silentRestartUntil = 0L
+    /**
+     * 静默窗口还没走完「首帧 + 位置开始前进」这道门槛。
+     *
+     * 以前窗口在首帧那一刻就关了，但首帧只是"第一张画面"，重开后的定位缓冲、
+     * 解码器重建、音频 sink 重启都还在后面 —— 那时候再来一次 STATE_BUFFERING，
+     * 圈就冒出来了（用户：「调字幕又转圈」）。所以窗口要留到播放真的恢复。
+     */
+    private var silentRestartAwaitingResume = false
+
+    private fun inSilentRestart(): Boolean =
+        SystemClock.elapsedRealtime() < silentRestartUntil
+
+    private fun beginSilentRestart(durationMs: Long = SILENT_RESTART_MAX_MS) {
+        silentRestartUntil = SystemClock.elapsedRealtime() + durationMs
+        silentRestartAwaitingResume = true
+    }
+
+    private fun endSilentRestart() {
+        silentRestartUntil = 0L
+        silentRestartAwaitingResume = false
+        // 窗口期间被吞掉的那次 BUFFERING 不会重发（只在状态变化时回调）：
+        // 如果此刻仍然在缓冲，补一次提示，否则会"卡住但一点反应都没有"。
+        val p = player ?: return
+        if (p.playbackState == Player.STATE_BUFFERING) scheduleBufferingHint()
     }
 
     private fun clearBufferingHint() {
         bufferingHintJob?.cancel()
         bufferingHintJob = null
+    }
+
+    /**
+     * 结束「起播等待」并撤掉加载圈。
+     *
+     * 唯一入口，免得三处（开播 / 首帧 / 超时 / 暂停 / 暂停轮询）各写一份，
+     * 各自的判断条件慢慢跑偏 —— 这类"状态由好几处分别收尾"的代码正是
+     * 前几轮「圈已经没了但画面还没出」「圈一直在转」反复出现的来源。
+     */
+    private fun finishStartupWaiting(reason: String) {
+        awaitingPlayStart = false
+        clearBufferingHint()
+        val s = _state.value
+        if (s.buffering || s.preparing) {
+            Log.i(
+                TAG,
+                "起播等待结束：$reason +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms",
+            )
+        }
+        _state.update { it.copy(buffering = false, preparing = false) }
+        // 续播提示跟着「起播等待结束」走：首帧回调、位置前进兜底、首帧超时三条路径
+        // 都会到这里，不会有的起播给提示、有的不给；此时 seek 已完成，位置也不会再弹。
+        val resumeMs = pendingResumeHintMs
+        if (resumeMs > 0L) {
+            pendingResumeHintMs = 0L
+            Notice.info("从 ${Formats.formatDuration(resumeMs)} 继续播放")
+        }
     }
 
     private var positionPoller: Job? = null
@@ -656,7 +2189,64 @@ object Playback {
                 }
                 delay(200L)
                 val pos = p.currentPosition
+                // 这一跳相对上一跳前进了多少。用来区分「自然播放」与「跳转」：
+                // 200ms 轮询、最高 4 倍速时正常前进 0~800ms；快进/拖动会让位置瞬间
+                // 跳出几秒到几十分钟。两种情况对"是否在播"的证据力完全不同。
+                val step = if (lastPolledPos < 0L) 0L else pos - lastPolledPos
+                lastPolledPos = pos
+                val naturalStep = step in 1L..1_400L
+                // 「开始播了」只认位置真的越过起点：续播片源一进来 pos 就等于起点，
+                // 用它判断会把"停在第一帧"也算成已开播（首帧后等几秒的那种场景）
+                val advanced = pos > startBaselinePos + 150L
+                // 只有自然播放的连续前进才算"时钟在跑"。跳转造成的跳变不能计入，
+                // 否则用户刚快进到新位置、缓冲圈刚上屏，这边立刻把它误判成"已恢复"撤掉。
+                if (advanced && naturalStep) playAdvanceStreak++ else playAdvanceStreak = 0
+                if (advanced && !firstProgressLogged) {
+                    firstProgressLogged = true
+                    Log.i(
+                        TAG,
+                        "进度首次前进 pos=${pos}ms +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms",
+                    )
+                }
                 if (pos >= 0L && _positionMs.value != pos) _positionMs.value = pos
+                // 起播等待：位置真的在走，才算"能看了"。isPlaying 不可靠 ——
+                // ExoPlayer 在 READY 时就把它置 true，而音频轨真正出声、时钟开始走
+                // 可能还要几百毫秒；那几百毫秒里画面是冻住的，此时撤圈就是
+                // 用户说的「圈结束了还要等几秒」。
+                if (awaitingPlayStart && advanced &&
+                    (firstFrameShown || playAdvanceStreak >= 2) &&
+                    p.playWhenReady && p.playbackState == Player.STATE_READY
+                ) {
+                    finishStartupWaiting(
+                        "位置前进 pos=${pos}ms base=${startBaselinePos}ms " +
+                            "streak=$playAdvanceStreak firstFrame=$firstFrameShown",
+                    )
+                }
+                // 换字幕/开镜像的重开窗口：等"画面已回来"才算恢复。
+                // 播放态看进度真的往前走；暂停态位置不会动，原来只能等 6 秒硬超时，
+                // 这期间真正卡住也不提示（"卡住但没反应"）。暂停态改为认首帧：
+                // startAt 会重置 firstFrameShown，重开的首帧到了就说明画面已回来。
+                // 到这一步之后如果还有缓冲，那是片源自己在等数据，应该照常提示。
+                if (silentRestartAwaitingResume && p.playbackState == Player.STATE_READY &&
+                    ((p.playWhenReady && pos > 0L) || (!p.playWhenReady && firstFrameShown))
+                ) {
+                    endSilentRestart()
+                }
+                // 残留转圈兜底：位置连续三次（≈600ms）都在前进，说明解码时钟确实在跑、
+                // 画面在动。这时还挂着圈只有两种来路 ——
+                //   ① 首帧回调丢了一次，READY 里的 `buffering && !firstFrameShown` 把它留着；
+                //   ② 播放中重新缓冲已经恢复，但 READY 回调没再发。
+                // 两种都该把圈撤掉：用户能看见画面在播，圈就是噪音。
+                if (playAdvanceStreak >= 3 && _state.value.buffering) {
+                    finishStartupWaiting("位置持续前进，撤掉残留的加载圈")
+                }
+                // A-B 循环：到 B 点就回 A 点。精度取决于这条 200ms 的轮询，
+                // 对"反复看同一段动作/台词"完全够用，也不必额外的定时器。
+                val ab = _abRepeat.value
+                if (ab != null && ab.second > ab.first && pos >= ab.second) {
+                    runCatching { p.seekTo(ab.first) }
+                    _positionMs.value = ab.first
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastHistoryTick > HISTORY_TICK_MS) {
                     lastHistoryTick = now
@@ -677,11 +2267,45 @@ object Playback {
      */
     fun play(items: List<VideoItem>, startIndex: Int, startPositionMs: Long? = null) {
         if (items.isEmpty()) return
+        _pendingItem.value = items[startIndex.coerceIn(0, items.lastIndex)]
         setQueue(items)
         val index = startIndex.coerceIn(0, items.lastIndex)
         val target = items[index]
+        warmUpSmbHandle(target)
         val start = startPositionMs ?: resumePositionOf(target)
         requestStart(index, start)
+    }
+
+    /**
+     * 预热 SMB 句柄：把「服务端往返」挪到起播之前。
+     *
+     * 打开网络视频这条链路上最贵的三步全是往返：建连（TCP + SMB 协商 + 会话）、
+     * 打开文件句柄（CREATE）、问文件长度（QUERY_INFO）。它们逐个排在首帧之前，
+     * 冷启动时占 300~800ms —— 用户看到的就是「网速明明很快，打开还是要转一会」。
+     *
+     * 这里在「决定要播」的一刻就先做一遍，句柄与长度都留在池子里；ExoPlayer 的
+     * 加载线程稍后 open(DataSpec) 时直接命中，这几百毫秒就被藏进页面转场里了。
+     * 失败静默：预热不成说明服务器真有状况，起播会再走一次并把真实原因报到错误态。
+     */
+    private fun warmUpSmbHandle(item: VideoItem) {
+        if (item.source != MediaSource.SMB) return
+        val server = serverFor(item) ?: return
+        val url = SmbClient.nativeUrl(
+            SmbClient.playableUrlWithoutCredentials(SmbClient.playableUrl(server, item)),
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val entry = SmbHandlePool.acquire(url, server)
+                // finally 归还引用：length() 失败（服务器刚睡醒、句柄刚失效）时若不归还，
+                // refs 会永远大于 0，这个句柄之后再也回收不掉
+                try {
+                    // 顺手把长度问一次：mp4 解析 moov 要文件总长，open 时就能省掉这个往返
+                    SmbHandlePool.sizeOf(entry)
+                } finally {
+                    SmbHandlePool.release(entry)
+                }
+            }.onFailure { Log.d(TAG, "SMB 预热失败 ${it.javaClass.simpleName}") }
+        }
     }
 
     fun playSingle(item: VideoItem, startPositionMs: Long? = null) {
@@ -709,13 +2333,22 @@ object Playback {
         if (items.isEmpty()) return
         val index = startIndex.coerceIn(0, items.lastIndex)
         val target = items[index]
+        // 必须在进入协程之前写：文件检查可能要几百毫秒，播放页早就开始按方向排版了
+        _pendingItem.value = target
+        // 预热放在协程之前：这一句只是起个 IO 任务，不阻塞点击反馈，
+        // 却能在导航转场那几百毫秒里把 SMB 建连/打开文件先做完
+        warmUpSmbHandle(target)
         scope.launch {
             // 跳转前只做「不用等网络」的检查：本地看文件在不在，SMB 看配置还覆盖不覆盖。
             // 以前 SMB 会先 probe（冷连接最坏 20s，这里只等 2s 也要白等 2s），
             // 用户感觉就是「点历史没反应 / 超时」；真正打不开由播放页的错误态接管。
             val missing = missingReasonForNavigation(target)
             if (missing != null) {
-                Notice.error(missing)
+                // info 级、release 也保留：用户导出的日志里能直接看出是哪一步把播放拦下的
+                Log.i("MPPplay", "起播被拦下：$missing · ${target.fileName}")
+                // 弹窗而不是顶部提示：提示条在屏幕顶上两秒就没了，用户正看着列表中部，
+                // 很容易以为自己「点了没反应」；弹窗必须点一次才会消失
+                Alerts.error("${target.fileName}：$missing", Alerts.Title.PLAYBACK)
                 return@launch
             }
             setQueue(items)
@@ -725,19 +2358,59 @@ object Playback {
     }
 
     /**
-     * 跳转播放页之前能做的存在性检查：只做不用等网络的那一半。
+     * 只校验、不改动当前播放队列。
      *
-     * 本地看文件是否可读；SMB 只看当前配置是否还覆盖这个 host/share（纯内存）。
-     * 文件在服务器上是否还在，交给播放页的 Media3 错误态判断 —— 以前在这里 probe，
-     * NAS 冷启动首次建连要十几秒，即使只等 2 秒也会让用户觉得「点历史没反应」。
+     * 「正在播放」详情顶部的封面点一下是**回到播放器**，不是重新起播；但同样要先
+     * 确认视频还在，否则就会进播放页再看到失败。以前这里直接 openPlayer，
+     * 用户反馈「播放列表里点击播放页还是会进入播放界面再报错」。
+     */
+    fun ensurePlayable(item: VideoItem, onOk: () -> Unit) {
+        scope.launch {
+            val missing = missingReasonForNavigation(item)
+            if (missing != null) {
+                Alerts.error("${item.fileName}：$missing", Alerts.Title.PLAYBACK)
+            } else {
+                onOk()
+            }
+        }
+    }
+
+    /**
+     * 跳转播放页之前的检查。
+     *
+     * 本地看文件是否可读，网络位置先在后台探一次「这个文件现在能不能打开」：
+     * 账号密码错、没有读权限、文件已被删，都在**列表页顶部**说清楚，不进入播放页 ——
+     * 否则用户会先看到一整块黑屏加「重试」，再退回来，像是应用坏了。
+     *
+     * 探测有 2.5 秒上限：服务器没响应 / Wi-Fi 正在漫游时按「判断不了」放行，
+     * 真正的打不开仍由播放页的错误态接管，不让正常视频卡在点击上。
      */
     private suspend fun missingReasonForNavigation(item: VideoItem): String? = when (item.source) {
         MediaSource.LOCAL -> withContext(Dispatchers.IO) {
-            if (localItemExists(item)) null else "视频文件不存在"
+            if (localItemExists(item)) null else "文件已不存在"
         }
 
-        MediaSource.SMB ->
-            if (serverFor(item) == null) "网络位置已移除" else null
+        MediaSource.SMB -> withContext(Dispatchers.IO) {
+            val server = serverFor(item) ?: return@withContext "所属网络位置已移除"
+            // 已知凭据失效时不要进播放页再失败；与历史「加入列表 / 在文件夹中显示」
+            // 共用同一条记录，重新保存账号密码后立即恢复可播。
+            if (SmbClient.knownAuthFailure(server.id) != null) {
+                return@withContext "网络凭据未通过验证"
+            }
+            when (val probe = SmbClient.probeBounded(server, item.uri)) {
+                // 判断不了（超时）就照常播，错误交给播放页
+                null -> null
+                else -> probe.exceptionOrNull()?.let { t ->
+                    if (SmbErrors.isNotFound(t)) {
+                        // 列表缓存里还留着这条幽灵记录：作废父目录，退回列表时会重列
+                        SmbClient.forgetParentDir(server, item.uri)
+                        "服务器上的文件已不存在"
+                    } else {
+                        SmbErrors.describe(server, t)
+                    }
+                }
+            }
+        }
 
         MediaSource.STREAM -> null
     }
@@ -777,15 +2450,93 @@ object Playback {
     }
 
     fun setQueue(items: List<VideoItem>) {
-        // 换新列表（例如从另一个文件夹打开视频）时，播放页里临时选的顺序不再适用
-        sessionPlayMode = null
-        _state.update { it.copy(playMode = effectivePlayMode()) }
+        // 播放调节按「位置」分组：同目录视频共享一套顺序/倍速/解码/字幕/比例/音量，
+        // 跨目录隔离、不写全局设置。目录键取**当前要播的那条**所在目录，而不是队列第一条
+        // —— 播放列表可以跨目录混装，按第一条取会把调节错误地套到别的目录。
+        // play()/playChecked() 在进入这里之前已经把目标写进 _pendingItem。
+        val key = _pendingItem.value?.folderKey
+            ?.takeIf { it.isNotBlank() }
+            ?: items.firstOrNull()?.folderKey.orEmpty()
+        currentFolderKey = key
+        folderPref = if (key.isEmpty())
+            com.yaoahos.mypureplayer.data.FolderPlaybackPrefs()
+        else playbackPrefs.folder(key)
+        // 该目录调过顺序就用它，没调过则跟随全局默认；不再是「换组一律清空」。
+        sessionPlayMode = folderPrefs().playMode
+        sessionRate = folderPrefs().rate ?: 1f
+        // 画面比例同目录复用；没调过回到默认 0。
+        val scale = folderPrefs().scaleMode ?: 0
+        _state.update {
+            it.copy(
+                playMode = effectivePlayMode(),
+                scaleMode = scale,
+                hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
+            )
+        }
+        refreshEffectiveCaption()
         // 去重兜底：队列 id 直接当播放列表 Lazy 的 key，重复值会抛
         // "Key ... was already used" 把播放页带走，而且队列会落盘、重启后照样崩。
         // 正常入口（addToQueue）已经保证唯一，这里防的是外部数据（备份恢复、旧 json）。
         _queue.value = if (items.size <= 1) items else items.distinctBy { it.id }
         if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) resetShuffleRound()
         persistQueue()
+    }
+
+    /**
+     * 进播放页之前判断「这一条还需要重新起播吗」。
+     *
+     * 退出播放页会把播放器 stop 到 IDLE（为了收起系统播放栏，见 [stopAfterExit]），
+     * 但状态里还留着「刚才播的是哪条、播到哪儿」。从「正在播放」卡片、媒体通知、
+     * 或者冷启动后恢复的播放页回去时，没有任何人再调 [startAt] —— 用户看到的是
+     * 黑底 + 一个点了没反应的播放键（真机复现：进度停在 00:05，点播放毫无变化）。
+     */
+    fun needsRestartFor(item: VideoItem): Boolean {
+        val s = _state.value
+        // 这一条刚刚已经报过错（文件不存在 / 打不开）：别再自动重试一次，
+        // 否则错误页会被"起播失败 → 重试 → 再失败"刷两遍。
+        if (s.item?.id == item.id && s.error != null) return false
+        // 正在起播 / 正在缓冲：别打断，否则起播会被自己的兜底重启吞掉
+        if (s.preparing || s.buffering) return false
+        val p = player ?: return true
+        if (p.mediaItemCount == 0) return true
+        // stop() 之后媒体还在但状态是 IDLE、playWhenReady 已被置 false —— 没有画面
+        if (p.playbackState == Player.STATE_IDLE && !p.playWhenReady) return true
+        // 页面要播的和播放器里放的不是同一条（冷启动后 state 为空就走这里）
+        return s.item?.id != item.id
+    }
+
+    /**
+     * 按「进播放页要播的这一条」补一次起播。
+     *
+     * 先在本轮队列里找它（保留上一集/下一集），找不到（冷启动时队列还没从磁盘恢复完）
+     * 就用单条队列起播 —— 总比停在黑屏上强，队列会在下一次打开目录时重建。
+     */
+    fun playFromEntry(item: VideoItem) {
+        val queue = _queue.value
+        val index = queue.indexOfFirst { it.id == item.id }
+        Log.i(TAG, "进入播放页补起播：${item.fileName} 队列=${queue.size} index=$index")
+        if (index >= 0) {
+            val resume = if (_state.value.item?.id == item.id) _state.value.positionMs else 0L
+            startAt(index, resume, keepSubtitle = true)
+        } else {
+            // 队列还没从磁盘恢复完（冷启动的头几百毫秒）：先按单条起播。
+            // 这里不走 setQueue —— 它会 persistQueue，把用户的播放队列覆盖成一条。
+            _queue.value = listOf(item)
+            startAt(0, 0L)
+        }
+    }
+
+    /**
+     * 播放页挂载后的兜底：播放器被 stop 过就按上次位置重新起播。
+     *
+     * 与 [needsRestartFor] 的分工：[needsRestartFor] 处理「要播的是哪一条」（导航时判断），
+     * 这里处理「已经在播的这一条被停掉了」，覆盖通知栏、画中画展开这类不经过导航入口的路径。
+     */
+    fun ensurePlayableOnEnter() {
+        val s = _state.value
+        val item = s.item ?: return
+        if (!needsRestartFor(item)) return
+        playFromEntry(item)
     }
 
     fun addToQueue(items: List<VideoItem>) {
@@ -961,7 +2712,10 @@ object Playback {
     private fun requestStart(index: Int, startPositionMs: Long = 0L) {
         val items = _queue.value
         if (index !in items.indices) return
+        // 真正换片：上一轮"静默重开"的窗口不能带进来，否则新视频起播时该转圈也不转
+        endSilentRestart()
         val target = items[index]
+        _pendingItem.value = target
         // 随机轮次里，真正开始播的这一集也算「已播」，不再被抽到
         if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE &&
             shufflePool.remove(index)
@@ -974,6 +2728,8 @@ object Playback {
             if (activeDlnaDevice != null) stopCasting()
             forcedSubtitle = null
             forcedSubtitleName = null
+            // 新片子回到"默认开"；同一部片换音轨/换字幕时保留用户手动关的选择
+            subtitleUserDisabled = false
             _subtitleFiles.value = emptyList()
             _subtitleTracks.value = emptyList()
             _audioTracks.value = emptyList()
@@ -987,21 +2743,64 @@ object Playback {
         startMs: Long = 0L,
         keepSubtitle: Boolean = false,
         soft: Boolean = false,
+        /**
+         * 起播后是否自动播放。
+         *
+         * 换字幕、开镜像这类"重开一次同一个视频"的调用要传**重开前是否在播**：
+         * 原来这里硬写 `playWhenReady = true`，暂停状态下调一下字幕延迟，片子自己
+         * 开始播了 —— 用户明确要求"原来是暂停就保持暂停"。
+         */
+        autoPlay: Boolean = true,
         /** 失败重试时传 false：否则这里一清计数，onPlayerError 的「只重试一次」永远生效不了 */
         resetRetry: Boolean = true,
     ) {
         val items = _queue.value
-        if (index !in items.indices) return
+        // I 级：MIUI 上正式包的 D 级日志会被系统丢掉，起播基线必须看得见
+        Log.i(TAG, "startAt index=$index/${items.size} start=${startMs}ms soft=$soft")
+        if (index !in items.indices) {
+            Log.w(TAG, "startAt 放弃：index 不在队列内")
+            return
+        }
         val item = items[index]
-        val p = ensurePlayer() ?: return
+        // 跨目录队列（播放列表可混装）换集时，若这一集换了位置，把目录级调节切过去：
+        // 字幕/画面比例/音量/解码按新目录的偏好生效，绝不把上一个目录的值带过去。
+        val itemFolderKey = item.folderKey.takeIf { it.isNotBlank() }.orEmpty()
+        if (itemFolderKey != currentFolderKey) {
+            currentFolderKey = itemFolderKey
+            folderPref = if (itemFolderKey.isEmpty())
+                com.yaoahos.mypureplayer.data.FolderPlaybackPrefs()
+            else playbackPrefs.folder(itemFolderKey)
+            // 本轮会话里的手动字幕覆盖属于上一个目录，换位置必须丢掉，
+            // 否则 captionStyle() 会拿它盖住新目录的偏好。
+            _captionOverride.value = null
+            refreshEffectiveCaption()
+            applyVolumeBoost()
+        }
+        val p = ensurePlayer() ?: run {
+            Log.w(TAG, "startAt 放弃：播放器没建起来")
+            return
+        }
 
         val sameItem = _state.value.item?.id == item.id
+        // 每次真正换上一次媒体，实时字幕的时间表都可能作废（它绑的是具体一份字幕文件），
+        // 所以先收掉。但**要不要恢复**得看是不是同一份字幕：重开同一个视频
+        // （换音轨 / 换字幕 / 切解码 / 开镜像 / 失败重试）时如果就这么扔了，
+        // 文字轨是关着的、叠加层也停了 —— 字幕会整段消失，直到用户再点一次延迟。
+        val wasLive = liveSubtitleActive
+        exitLiveSubtitle(restoreTrack = false)
         if (!keepSubtitle && !sameItem) {
             forcedSubtitle = null
             forcedSubtitleName = null
+            resetSubtitleShift()
+        }
+        // 换片：上一次的 A-B 区间与双指缩放都属于"这一集",不该带到下一集
+        if (!sameItem) {
+            _abRepeat.value = null
+            resetUserTransform()
         }
 
         recordHistory(force = true)
+        recordLastPlayed(item)
 
         // 播放网络视频时先让封面抽帧停手：两者共用一条 SMB 通道，
         // 边播边抽会让首帧、快进都排在几十张封面后面（就是「打开慢、快进要等」）。
@@ -1020,6 +2819,7 @@ object Playback {
         val server = serverFor(item)
         val mediaItem = buildMediaItem(item, server)
         if (mediaItem == null) {
+            Log.w(TAG, "startAt：媒体构造失败 ${item.fileName} server=${server?.id}")
             // 走到这里说明预检放行了、构造却失败（例如探测之后文件才被删掉）。
             // 提示只说要紧的一句：播放页上就是一块黑底，字数越多越难读。
             _state.update {
@@ -1054,19 +2854,45 @@ object Playback {
             // 不被 STATE_IDLE 清掉，保证任何等待都有加载提示。
             preparing = !soft,
             scaleMode = prev.scaleMode,
-            playbackRate = if (sameItem) prev.playbackRate else 1f,
-            hardwareDecode = settings.hardwareDecode,
+            // 换集保留本列表倍速，换列表（setQueue）才会把它清回 1×
+            playbackRate = if (sameItem) prev.playbackRate else sessionRate,
+            hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
             backgroundAudio = if (sameItem) prev.backgroundAudio else false,
             videoWidth = if (sameItem) prev.videoWidth else 0,
             videoHeight = if (sameItem) prev.videoHeight else 0,
             rendererName = prev.rendererName,
-            playing = soft && sameItem && prev.playing,
+            // 起播就是「要播」：网络片源要连服务器、读片头，这段等待里如果把 playing
+            // 置成 false，控制条会先画成「待播放」，等首帧到了才切成暂停图标 ——
+            // 用户看到的是「网络视频先在暂停状态卡一会」（第 9 条）。
+            // 这里给 true：等待期显示的就是"正在播（只是还在等数据）"，与本地片源一致。
+            // 例外是"重开同一个视频"（换字幕/开镜像）：那时要沿用重开前的状态。
+            playing = if (soft && sameItem) prev.playing else autoPlay,
             positionMs = if (soft && sameItem) prev.positionMs else 0L,
-            autoSubtitleName = if (soft && sameItem) prev.autoSubtitleName else null,
+            autoSubtitleName = when {
+                soft && sameItem -> prev.autoSubtitleName
+                // 起播时就随 MediaItem 挂上的外挂字幕（网络视频、字幕已缓存）：
+                // 它已经在播放器里了，状态里也要写上，否则面板认为「没挂字幕」，
+                // 位置/延迟整块不出现，用户还得手动去选一次。
+                //
+                // forcedSubtitleName 是必须的兜底：用户在面板里选过字幕、或调过延迟
+                // （延迟会用 shift_ 副本走 forcedSubtitle 重挂），退出播放页再进来时
+                // 这条分支不会再碰自动挂载（forcedSubtitle 非空），preAttached 是空的，
+                // 于是 autoSubtitleName 为 null —— 表现就是「调过延迟后重开，延迟按钮全灰」。
+                else -> preAttachedSubtitleName ?: forcedSubtitleName
+            },
             activeSubtitleId = if (soft && sameItem) prev.activeSubtitleId else -1,
             hasSubtitles = if (soft && sameItem) prev.hasSubtitles else false,
             subtitlesEnabled = if (soft && sameItem) prev.subtitlesEnabled else false,
+            // 镜像是一次显示方式，换片也保持；关闭走用户主动操作
+            mirrored = prev.mirrored,
+            // 静音是全局偏好，重建状态必须带上，否则起播一次图标就退回"有声"
+            muted = settings.muted,
         )
+        // 进度条先落到续播点，别等 READY 里 seekTo 时才从 0 跳过去 ——
+        // 用户看到的就是「提示出现了，位置往上弹一下」。
+        if (!soft || !sameItem) setPosition(startMs)
+        // 已经交给这一轮 state 了：下一次重建 MediaItem 要重新判断，不能沿用上一集的字幕名
+        preAttachedSubtitleName = null
         _subtitleTracks.value = emptyList()
         if (!soft) {
             _subtitleFiles.value = emptyList()
@@ -1079,6 +2905,10 @@ object Playback {
             localStrategy = 0
         }
         thumbCaptured = false
+        // 换集 = 换一个画面层比例，重建配额重置（否则第 4 集之后就没法自愈了）
+        surfaceResyncCount = 0
+        lastMismatchAt = 0L
+        quietRecheckPending = false
         pendingSeekMs = startMs
         // 续播提示只在「用户主动点开一条之前看过的视频」时给：
         // soft 是换字幕重开，sameItem 是同集失败重试，两者都不该再提示一次；
@@ -1088,21 +2918,81 @@ object Playback {
         // 新一轮起播：首帧尚未渲染，递增代号让上一集的迟到回调失效
         startSeq++
         firstFrameShown = false
+        // 上一集的画面已经不在屏幕上了：字幕层立刻跟着藏起来，
+        // 否则下一集的第一句字幕会贴在这一集的黑底/上一帧上（见 syncSubtitleLayer）
+        videoFrameLive = false
+        syncSubtitleLayer()
+        firstFrameAt = 0L
+        captureRetryCount = 0
+        playAdvanceStreak = 0
+        lastPolledPos = -1L
+        firstFrameGeomChecked = false
+        pendingSeekGeomFix = false
+        firstProgressLogged = false
+        // 要播的才等"真的开始播"；暂停态起播（调字幕、开镜像后保持暂停）首帧到了就该撤圈
+        awaitingPlayStart = autoPlay
+        startBaselinePos = startMs
         // 起播计时：首帧回调里打一条耗时，用来分辨「第一次打开慢」到底是建连、
         // 读 moov 还是抽帧抢带宽（logcat 过滤 tag=Playback，关键字 首帧）
         startElapsedRealtime = SystemClock.elapsedRealtime()
 
         // 设置媒体并定位到起点
         if (startMs > 0L) p.setMediaItem(mediaItem, startMs) else p.setMediaItem(mediaItem)
-        p.playWhenReady = true
+        p.playWhenReady = autoPlay
         p.playbackParameters = androidx.media3.common.PlaybackParameters(
             _state.value.playbackRate.coerceIn(0.25f, 4f)
         )
+        // 镜像作用在画面层上，起播前落一次（换集后 Surface 会重建，View 还是同一个）
+        applyMirror()
         p.prepare()
         applyScale()
         playerView?.setPlayer(p)
 
+        // 重开媒体前是实时偏移状态：prepare 之后要把它接回去。
+        // 偏移已经清零（换了一份字幕 / 换了片）就把文字轨还给播放器 ——
+        // 否则它仍是"被实时偏移关掉"的状态，新字幕挂上了也不显示。
+        if (wasLive) {
+            if (_subtitleShiftMs.value == 0L) reenableTextTrack()
+            else restoreLiveSubtitle(item.id)
+        }
+
+        // 进度轮询重新起表。
+        //
+        // 空闲时它按 1 秒一跳（没媒体时没必要 5Hz 唤醒），但冷启动恰好落在"空闲"里：
+        // 播放器是空着建的，随后才开始播。轮询要等睡满 1 秒才醒，于是"进度首次前进"
+        // 的观测比真实开播晚了近一秒 —— 表现出来就是「起播提示迟迟不撤」，
+        // 排查时也容易误判成播放器慢。重新起表后第一跳在 +200ms。
+        startPositionPoller()
+
+        // 起播后头两秒探一次主线程卡顿：转圈撤不掉、进度条半天不动，很多时候不是
+        // 播放器慢，而是主线程被别的事占住（布局、解码器初始化、通知刷新）。
+        // 排查期间先留着，问题收敛后可以摘掉。
+        probeMainThreadGaps()
+
         scope.launch { loadSubtitleCandidates(item, server) }
+    }
+
+    /**
+     * 起播后 2.5 秒内每 50ms 打一次点，超过 80ms 没轮到就记一条。
+     *
+     * 只在排查起播卡顿时使用，日志 tag 与播放日志一致，过滤 主线程阻塞 即可。
+     */
+    private fun probeMainThreadGaps() {
+        val handler = Handler(Looper.getMainLooper())
+        val begin = SystemClock.elapsedRealtime()
+        var last = begin
+        val tick = object : Runnable {
+            override fun run() {
+                val now = SystemClock.elapsedRealtime()
+                val gap = now - last
+                if (gap > 80L) {
+                    Log.i(TAG, "主线程阻塞 ${gap}ms @ +${now - begin}ms")
+                }
+                last = now
+                if (now - begin < 2_500L) handler.postDelayed(this, 50L)
+            }
+        }
+        handler.postDelayed(tick, 50L)
     }
 
     private var pendingSeekMs: Long = 0L
@@ -1221,6 +3111,35 @@ object Playback {
         if (forcedSubtitle == null && item.source == MediaSource.LOCAL && settings.autoLoadSubtitle) {
             subtitleChoiceFor(item)?.let { choice ->
                 subs += subtitleConfiguration(choice.target, choice.name, EXTERNAL_SUBTITLE_ID_BASE)
+                // 自动挂载不进 restartWithSubtitle，平移基准得在这里补记：
+                // 否则「自动识别到的同目录字幕」——也就是绝大多数情况——点延迟永远提示不支持
+                if (subtitleBasePath == null) {
+                    subtitleBasePath = choice.target
+                    subtitleBaseName = choice.name
+                }
+                // 同样要回写界面状态：`autoSubtitleName` 是面板判断「这一集有没有字幕、
+                // 能不能整体平移」的唯一依据。少了这一行，退出播放页再进来（startAt 会把
+                // autoSubtitleName 按 preAttachedSubtitleName 重算）就变成空值 ——
+                // 面板虽然还能靠 activeSubtitleId 撑出来，但延迟的两个加减号会全灰。
+                preAttachedSubtitleName = choice.name
+            }
+        }
+        // 3) 网络视频的同名字幕：目录列表还在缓存里（本来就是从那个目录点进来的）、
+        // 且字幕文件已经缓存到本地时，直接跟 MediaItem 一起挂上。
+        //
+        // 不这样做的话，网络起播是「先不带字幕 prepare 一次 → 列目录发现字幕 →
+        // restartWithSubtitle 再 prepare 一次」，两次解码器初始化叠在首帧之前。
+        // 实测同一部片子一次 prepare 871ms、两次 1454~1745ms —— 用户说的
+        // 「网速很快，打开网络视频还是要转一会」主要就是这多出来的一轮。
+        // 字幕没缓存过时不能在这里挂（要读网络），仍交给 loadSubtitleCandidates。
+        if (forcedSubtitle == null && item.source == MediaSource.SMB && settings.autoLoadSubtitle) {
+            cachedSmbSubtitleFor(item)?.let { (path, name) ->
+                subs += subtitleConfiguration(path, name, EXTERNAL_SUBTITLE_ID_BASE)
+                if (subtitleBasePath == null) {
+                    subtitleBasePath = path
+                    subtitleBaseName = name
+                }
+                preAttachedSubtitleName = name
             }
         }
         if (subs.isNotEmpty()) builder.setSubtitleConfigurations(subs)
@@ -1358,11 +3277,40 @@ object Playback {
         return SubtitleChoice(File(dir, match).absolutePath, match)
     }
 
-    private fun releaseMedia() {
+    /**
+     * 停掉播放器并放开抽帧。
+     *
+     * [ensureCover] 只在「用户真的退出这一集」时为 true（返回键、通知栏退出）：
+     * 播放期间抽帧给播放器让路、播放截帧又不再接管未生成的封面，退出时补一次，
+     * 这一集才不会一直空着。队列清空 / 文件被删这类内部停止不补 —— 那些条目
+     * 要么已经不在列表里，要么文件本身已经没了，读一次只是白费带宽。
+     */
+    private fun releaseMedia(ensureCover: Boolean = false) {
         runCatching { player?.stop() }
         // 播放结束后放开抽帧：返回列表页时还能按需补图
         Thumbnails.resumeRemoteThumbs()
+        if (ensureCover) {
+            _state.value.item?.let { item ->
+                Thumbnails.ensureCoverAfterPlayback(app, item, serverFor(item))
+            }
+        }
         holdWifi(false)
+    }
+
+    /**
+     * 收掉媒体会话（通知 + 系统控制中心的卡片）。
+     *
+     * 停播只会让通知消失，会话本身还挂在系统里，控制中心那张卡片不会撤 —— 必须
+     * 把服务停掉，让 `MediaSession.release()` 跑到。只在「真的退出播放」时调用；
+     * 后台音频、画中画都算还在播，不在此列。
+     */
+    private fun releaseSession() {
+        if (_state.value.backgroundAudio || pictureInPicture) return
+        // 从会话自己的回调（通知栏「退出播放」）里同步 stopService 会当场 release 掉
+        // 正在派发这次调用的会话，投递到主线程下一拍更安全
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { PlaybackSessionService.stop(app) }
+        }
     }
 
     /**
@@ -1460,7 +3408,7 @@ object Playback {
     /** 媒体栏「退出播放」：停止播放并释放媒体，通知由会话随播放状态自动收起。 */
     fun stopAndDismiss() {
         recordHistory(force = true)
-        releaseMedia()
+        releaseMedia(ensureCover = true)
         // 通知栏「退出播放」不一定经过播放页的 onDispose（可能正在后台音频 / 画中画），
         // 这条路径也要把最后一帧擦掉，否则退回桌面时会看到定格的视频。
         blankVideoSurface()
@@ -1469,6 +3417,32 @@ object Playback {
         }
         _state.update { it.copy(playing = false, buffering = false, preparing = false, ended = false) }
         setPosition(0L)
+        releaseSession()
+    }
+
+    /**
+     * 退出播放页之后：停播并**收起系统播放栏**（通知 / 媒体卡片 / 锁屏上的控制条）。
+     *
+     * 只 pause 是不够的：暂停属于"会话还活着"，Media3 会继续把通知挂在那里，
+     * 用户退回列表后系统栏还亮着「已暂停」，点进去又是一次重新加载 —— 一个已经
+     * 没人看的视频占着系统控制位。这里直接把播放器打到 IDLE（[releaseMedia]），
+     * 会话随之失去前台资格，通知自动消失。
+     *
+     * 后台音频 / 画中画不算"退出"：那两种模式下画面虽然离开播放页，播放本身还在继续。
+     */
+    fun stopAfterExit() {
+        if (_state.value.backgroundAudio || pictureInPicture) return
+        recordHistory(force = true)
+        runCatching {
+            player?.let {
+                it.playWhenReady = false
+                it.pause()
+            }
+        }
+        releaseMedia(ensureCover = true)
+        _state.update { it.copy(playing = false, buffering = false, preparing = false) }
+        // 停播只收通知，控制中心的卡片要等会话被释放才撤
+        releaseSession()
     }
 
     fun seekTo(ms: Long) {
@@ -1477,30 +3451,157 @@ object Playback {
         val target = ms.coerceAtLeast(0L).let { if (duration > 0) it.coerceAtMost(duration) else it }
         p.seekTo(target)
         setPosition(target)
+        // 起播后这几秒里窗口与比例框还在落位：此刻 seek 会让 SurfaceView 按半路尺寸
+        // 重算 SurfaceControl，画面缩成 0.5625 倍贴在左上（真机实测 1084×610，而屏幕是
+        // 2340×1080），而且不会自愈 —— 只能退出重进。判定式自检在这里也失效：
+        // surfaceFrame 报的是"请求的"尺寸，永远和 view 一致。
+        // 所以只在"还没落定"的窗口里做一次强制重建（丢两三帧，用户正在跳转，察觉不到），
+        // 播放稳定之后 seek 只请求重排，正常快进不受影响。
+        if (SystemClock.elapsedRealtime() - startElapsedRealtime < SURFACE_UNSETTLED_MS) {
+            // 不能立刻重建：那一帧还在定位缓冲里，重建会把这次 seek 的解码链再拆一遍，
+            // 快进要多等两三秒。留个标记，等 seek 后的首帧真的出来再重建 ——
+            // 那时画面已经可见，重建只丢两三帧，看不出停顿。
+            pendingSeekGeomFix = true
+        } else {
+            requestVideoRelayout()
+        }
     }
+
+    /** seek 后是否需要补一次强制重建（只在"画面几何还没落定"的起播窗口里置位） */
+    private var pendingSeekGeomFix = false
 
     fun seekBy(deltaMs: Long) = seekTo(positionMs.value + deltaMs)
 
     fun cycleScale() {
         val next = (_state.value.scaleMode + 1) % scaleModes.size
+        saveFolderPref { it.copy(scaleMode = next) }
         _state.update { it.copy(scaleMode = next) }
         applyScale()
     }
 
-    /** 播放器右上角按钮：与设置页共用同一个开关，并立即重建当前媒体生效 */
+    /**
+     * 镜像画面：只翻视频画面，字幕/图形层不动。
+     *
+     * 只能走 Media3 的视频后处理（GL 矩阵），改 View 变换没用：SurfaceView 的
+     * `performSurfaceTransaction` 只把**位置与正缩放**写进 SurfaceControl
+     * （`onSetSurfacePositionAndScale` 里 `setMatrix(postScaleX, 0, 0, postScaleY)`，
+     * 旋转/斜切分量写死为 0，也不读 `getMatrix()`），所以 `scaleX = -1` 只会把
+     * 挖洞矩形翻过去，画面本身纹丝不动。
+     *
+     * 之前的问题不是这条链选错了，而是**每次开关都重开媒体**：效果列表只在渲染器
+     * 建 video sink 时被消费一次，所以老实现每次切换都要 stop() + startAt()，
+     * 用户看到的就是「开关镜像都要等几秒」。
+     *
+     * 现在效果对象带一个可变矩阵（[mirrorEffect]），GL 线程逐帧读它：
+     * 链路建好之后，切换只是改一个字段，**当帧生效**，播放器完全不动。
+     * 只有「本场会话第一次开启镜像」需要重开一次（那时 sink 还没建在链上）。
+     */
+    fun setMirrored(value: Boolean) {
+        if (_state.value.mirrored == value) return
+        _state.update { it.copy(mirrored = value) }
+        // 链已就绪：改字段即可，逐帧生效
+        mirrorEffect.mirrored = value
+        if (mirrorPipelineReady) {
+            Log.i(TAG, "镜像=$value（链路就绪，即时切换）")
+            return
+        }
+        // 关着的时候本来就没链，什么都不用做
+        if (!value) return
+        // 第一次开：现在把链建起来。sink 只在 prepare 时建，所以这一下必须重开媒体，
+        // 但整场会话只付这一次代价，之后来回切都是瞬时的。
+        mirrorPipelineReady = true
+        applyMirror()
+        val index = _state.value.queueIndex
+        if (index !in _queue.value.indices) return
+        // 位置从播放器读、不能读自己那份 positionMs：进度是轮询写的，
+        // 自然播到片尾后它可能已经被清零，重开就会跳回片头（真机复现过）。
+        val at = player?.currentPosition ?: positionMs.value
+        // 停在片尾时重开会立刻再触发一次「播完」，连着弹两条一样的提示。
+        // 这种重开本来就不是用户点了播放，压掉这一次。
+        val duration = _state.value.durationMs
+        if (duration > 0L && at >= duration - 800L) {
+            finishNoticeQuietUntil = SystemClock.elapsedRealtime() + 1500L
+        }
+        // 同上：开镜像不该把暂停中的片子顶起来播，也不该转圈
+        val wasPlaying = player?.playWhenReady ?: _state.value.playing
+        beginSilentRestart()
+        player?.stop()
+        startAt(index, at, keepSubtitle = true, autoPlay = wasPlaying)
+    }
+
+    /**
+     * 本会话是否已经为镜像建过 GL 通道。
+     *
+     * 视频 sink 一旦建在 GL 链路上，这一集后续就一直走 GL；但只要用户没开过镜像，
+     * 我们就不想把所有视频都塞进 GL —— 那会丢掉解码器直出 SurfaceView 的零拷贝，
+     * HDR 直通也要多绕一层。所以只有开过一次镜像之后才挂效果（关着时挂恒等矩阵）。
+     */
+    private var mirrorPipelineReady = false
+
+    /** 全应用一个实例：矩阵可改，所以链路建好之后开关镜像不用重开媒体 */
+    private val mirrorEffect = MirrorEffect()
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun applyMirror() {
+        mirrorEffect.mirrored = _state.value.mirrored
+        val p = player ?: return
+        if (!mirrorPipelineReady) return
+        // 关着也**照样挂这一条**（矩阵是恒等）：列表一旦换成空，视频 sink 就得重建，
+        // 而重建只发生在 prepare —— 等于关镜像又变回"要重开"。挂恒等矩阵零代价。
+        val ok = runCatching {
+            p.setVideoEffects(listOf(mirrorEffect))
+        }.onFailure { Log.w(TAG, "镜像效果设置失败", it) }.isSuccess
+        Log.i(TAG, "镜像=${mirrorEffect.mirrored} 挂载=$ok 状态=${p.playbackState}")
+    }
+
+    /**
+     * 播放器「更多」里的解码方式开关：只作用于当前视频与同一目录的视频，
+     * 不写全局设置页（设置页的「硬件解码」是全局默认值，供未单独调过的目录使用）。
+     */
     fun toggleHardwareDecode() {
-        val next = !settings.hardwareDecode
-        settings = settings.copy(hardwareDecode = next)
+        val cur = folderPrefs().hardwareDecode ?: settings.hardwareDecode
+        val next = !cur
+        val index = _state.value.queueIndex
+        val position = player?.currentPosition ?: positionMs.value
+        val wasPlaying = player?.playWhenReady ?: _state.value.playing
+        saveFolderPref { it.copy(hardwareDecode = next) }
         _state.update { it.copy(hardwareDecode = next) }
-        scope.launch { settingsRepo?.setHardwareDecode(next) }
-        restartCurrentMedia()
-        Log.i(TAG, "解码方式切换为 ${if (next) "硬件" else "软件"}解码")
+        // 渲染器只在播放器构造那一刻挑一次 codec，改参数不会换解码器：
+        // 所以这里必须把播放器整个重建，而不是 restartCurrentMedia() 重开媒体。
+        beginSilentRestart()
+        releasePlayer()
+        if (index in _queue.value.indices) {
+            startAt(index, position, keepSubtitle = true, autoPlay = wasPlaying)
+        }
+        Log.i(TAG, "解码方式切换为 ${if (next) "硬件" else "软件"}解码（仅当前目录，播放器已重建）")
+    }
+
+    /**
+     * 释放播放器实例（不是停止播放）。
+     *
+     * 只有换渲染器时才用得上：解码方式、音频直通能力都在构造时固定。
+     * 重建后由 [ensurePlayer] 重新建、并把媒体会话指到新实例。
+     */
+    private fun releasePlayer() {
+        runCatching { player?.stop() }
+        playerView?.setPlayer(null)
+        runCatching { player?.release() }
+        player = null
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
+        loudnessSessionId = 0
     }
 
     private fun restartCurrentMedia() {
         val index = _state.value.queueIndex
-        val position = positionMs.value
-        if (index in _queue.value.indices) startAt(index, position, keepSubtitle = true)
+        // 同上：以播放器真实位置为准，自己那份 positionMs 是轮询写的、会滞后
+        val position = player?.currentPosition ?: positionMs.value
+        // 切硬件/软件解码同样是"重开同一个视频"：暂停着切，重开后要还暂停
+        val wasPlaying = player?.playWhenReady ?: _state.value.playing
+        beginSilentRestart()
+        if (index in _queue.value.indices) {
+            startAt(index, position, keepSubtitle = true, autoPlay = wasPlaying)
+        }
     }
 
     // ---------------------------------------------------------------- 投屏
@@ -1645,9 +3746,20 @@ object Playback {
     private val _audioTracks = MutableStateFlow<List<SubtitleTrack>>(emptyList())
     val audioTracks: StateFlow<List<SubtitleTrack>> = _audioTracks.asStateFlow()
 
+    /**
+     * 本列表内的倍速。
+     *
+     * 换集（自动下一集、手点队列）不带字幕、不带缩放，但倍速要带 ——
+     * 用户把一部剧调到 1.5×，不是为了「只看这一集 1.5×」，而是为了把这一部看完。
+     * 只有换一批视频（[setQueue]，即用户重新选了一组）才回到 1×。
+     */
+    private var sessionRate: Float = 1f
+
     /** 设置播放倍速（长按临时 2 倍速、菜单里选固定倍速都走这里） */
     fun setRate(value: Float) {
         val v = value.coerceIn(0.25f, 4f)
+        sessionRate = v
+        saveFolderPref { it.copy(rate = v) }
         runCatching {
             player?.playbackParameters = androidx.media3.common.PlaybackParameters(v)
         }
@@ -1859,6 +3971,9 @@ object Playback {
                 return@launch
             }
             if (settings.autoLoadSubtitle && exact != null && forcedSubtitle == null && server != null) {
+                // 起播时已经把同一份字幕随 MediaItem 挂上了（见 cachedSmbSubtitleFor）：
+                // 再 restart 一次等于白重开一轮媒体，画面会黑一下、首帧还要再等。
+                if (_state.value.autoSubtitleName.equals(exact.name, ignoreCase = true)) return@launch
                 val target = cacheRemoteSubtitle(server, exact.uri, exact.name)
                     ?: smbSubtitleUrl(server, exact.uri)
                 if (!isCurrent(item.id)) return@launch
@@ -1895,6 +4010,40 @@ object Playback {
         return File(app.cacheDir, "subs/remote_$key.$ext")
     }
 
+    /**
+     * 网络视频能「起播即挂」的同名字幕：只用内存里的目录缓存 + 本地已缓存的字幕文件。
+     *
+     * 全程不碰网络：目录缓存没命中、或字幕还没下载过，就返回 null，交回异步的
+     * [loadSubtitleCandidates] 处理。这样起播不会为了找字幕多等一次列目录。
+     */
+    private fun cachedSmbSubtitleFor(item: VideoItem): Pair<String, String>? {
+        val server = serverFor(item) ?: return null
+        val entries = SmbClient.cachedList(server, item.folderKey) ?: return null
+        val best = entries.asSequence()
+            .filter {
+                !it.isDirectory && Formats.isSubtitle(it.name) &&
+                    Formats.matchesVideoStrict(item.fileName, it.name)
+            }
+            .minWithOrNull(
+                compareBy<com.yaoahos.mypureplayer.data.SmbEntry>(
+                    { Formats.subtitlePriority(item.fileName, it.name) },
+                    { it.name.lowercase() },
+                ),
+            ) ?: return null
+        val file = remoteSubtitleFile(best.url, best.name)
+        if (!file.exists() || file.length() <= 0L) return null
+        return file.absolutePath to best.name
+    }
+
+    /**
+     * 起播那一刻就随 MediaItem 挂上的外挂字幕名（网络视频）。
+     *
+     * [buildMediaItemWithSubtitles] 里没有地方回写 [PlayerUiState.autoSubtitleName]，
+     * 而它紧接着就会被 [startAt] 新建的 state 覆盖，所以先在这里过渡一次。
+     * 界面靠它显示「当前字幕」并从状态栏判断能不能做时间轴平移。
+     */
+    private var preAttachedSubtitleName: String? = null
+
     private fun localSiblingSubtitles(item: VideoItem): List<SubtitleFile> {
         val path = item.localPath ?: return emptyList()
         val dir = File(path).parentFile ?: return emptyList()
@@ -1909,6 +4058,8 @@ object Playback {
         name: String,
         expectedItemId: String? = null,
         soft: Boolean = true,
+        /** 由 [shiftSubtitle] 发起时传 false：它本来就是从基准文件重挂载，不能把偏移清零 */
+        resetShift: Boolean = true,
     ) {
         val s = _state.value
         if (expectedItemId != null && s.item?.id != expectedItemId) {
@@ -1917,11 +4068,23 @@ object Playback {
         }
         val index = s.queueIndex
         if (index !in _queue.value.indices) return
+        // 换了一条新字幕，偏移从 0 重新开始：用户换片源字幕时，上一份字幕的
+        // 偏移量套到新字幕上只会更难对，不如回到原始时间轴。
+        if (resetShift && !isShiftedCopy(target)) {
+            _subtitleShiftMs.value = 0L
+            subtitleBasePath = target
+            subtitleBaseName = name
+        }
         forcedSubtitle = target
         forcedSubtitleName = name
         _state.update { it.copy(autoSubtitleName = name, error = null) }
         Log.i(TAG, "挂载外挂字幕：$name")
-        startAt(index, positionMs.value, keepSubtitle = true, soft = soft)
+        // 换字幕在用户眼里只是"调了个参数"：保持播放状态、不出加载圈。
+        // 位置从播放器现读：positionMs 是 200ms 轮询写的，连点几档延迟时会落后。
+        val wasPlaying = player?.playWhenReady ?: _state.value.playing
+        val at = player?.currentPosition ?: positionMs.value
+        beginSilentRestart()
+        startAt(index, at, keepSubtitle = true, soft = soft, autoPlay = wasPlaying)
     }
 
     /** 从网络目录手动挑中任意字幕文件（URL 可来自别的目录） */
@@ -1973,8 +4136,56 @@ object Playback {
 
 
     private var subtitleTrackIdMap = mutableMapOf<Int, Pair<TrackGroup, Int>>()
+    /** 用户在本次播放里主动关过字幕；关过就不再帮他选回来 */
+    private var subtitleUserDisabled = false
+
+    /**
+     * 内嵌字幕默认开：容器里的文字轨通常没有 DEFAULT 标志，Media3 一条都不选，
+     * 用户看到的就是"有的片子字幕默认关着"。这里只在本轮还没被人手动关过、且
+     * 确实没有任何文字轨被选中时，挑一条支持的轨（优先中文）。
+     */
+    private fun autoSelectSubtitleIfNeeded() {
+        val p = player ?: return
+        if (liveSubtitleActive || subtitleUserDisabled) return
+        val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (groups.isEmpty()) return
+        if (groups.any { g -> (0 until g.length).any { g.isTrackSelected(it) } }) return
+
+        var chosen: Pair<androidx.media3.common.Tracks.Group, Int>? = null
+        for (g in groups) {
+            for (i in 0 until g.length) {
+                if (!g.isTrackSupported(i)) continue
+                val lang = g.getTrackFormat(i).language.orEmpty()
+                if (lang.startsWith("zh", ignoreCase = true)) {
+                    chosen = g to i
+                    break
+                }
+                if (chosen == null) chosen = g to i
+            }
+            if (chosen != null && langIsChinese(chosen)) break
+        }
+        val (group, index) = chosen ?: return
+        val params = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+            .build()
+        p.trackSelectionParameters = params
+        Log.i(TAG, "内嵌字幕默认开启：${subtitleTrackLabel(index, group.getTrackFormat(index))}")
+    }
+
+    private fun langIsChinese(pair: Pair<androidx.media3.common.Tracks.Group, Int>): Boolean =
+        pair.first.getTrackFormat(pair.second).language.orEmpty().startsWith("zh", ignoreCase = true)
 
     fun selectSubtitleTrack(id: Int) {
+        // 手动挑轨道 = 用户要的就是这条轨道本身。实时偏移只作用于外挂文本字幕，
+        // 留着它会有两个后果：文字轨仍被它关着（选上了也不显示）、面板还显示着
+        // 一个其实没生效的偏移量。这里收掉它并把读数归零，基准文件留着 ——
+        // 用户再按一次延迟就能照旧在原来那份外挂字幕上偏移。
+        if (liveSubtitleActive) {
+            exitLiveSubtitle(restoreTrack = false)
+            _subtitleShiftMs.value = 0L
+        }
+        subtitleUserDisabled = id < 0
         applyTrackOverride(C.TRACK_TYPE_TEXT, id, subtitleTrackIdMap)
         _state.update { it.copy(activeSubtitleId = id, subtitlesEnabled = id >= 0) }
         refreshSubtitleTracks()
@@ -1982,11 +4193,15 @@ object Playback {
 
     fun disableSubtitles() {
         val p = player ?: return
+        // 实时偏移的叠加层也要一起撤掉，否则关了字幕画面上还挂着最后一句
+        exitLiveSubtitle(restoreTrack = false)
         val params = p.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         p.trackSelectionParameters = params
         forcedSubtitle = null
         forcedSubtitleName = null
+        subtitleUserDisabled = true
+        resetSubtitleShift()
         _state.update {
             it.copy(activeSubtitleId = -1, subtitlesEnabled = false, autoSubtitleName = null)
         }
@@ -1999,17 +4214,38 @@ object Playback {
         val (list, map) = collectTracks(tracks, C.TRACK_TYPE_TEXT)
         subtitleTrackIdMap = map
         _subtitleTracks.value = list
+        // 实时偏移期间文字轨是被主动关掉的（它按原时间轴出句，会和叠加层重复），
+        // 这时 tracks 里"选中"的轨道是空的。若照实写回状态，面板会变成
+        // 「没有字幕 / 延迟按钮全灰」—— 用户刚调过延迟就会以为字幕被弄丢了。
+        if (liveSubtitleActive) {
+            _state.update {
+                it.copy(hasSubtitles = true, subtitlesEnabled = true, subtitleAdjustable = true)
+            }
+            return
+        }
         val activeId = list.firstOrNull { it.selected }?.id ?: -1
+        // 当前字幕是否可调样式：没有选中轨时按可调处理（面板本身会收起），
+        // 选中图形字幕时置灰四项并在面板内说明原因。
+        val adjustable = list.firstOrNull { it.selected }?.adjustable ?: true
+        trackAdjustable = adjustable
         _state.update {
             it.copy(
                 activeSubtitleId = activeId,
                 // 只有「本机能用」的字幕才算有字幕，否则按钮亮着却没有可选项
                 hasSubtitles = list.any { it.supported },
                 subtitlesEnabled = activeId >= 0,
+                subtitleAdjustable = adjustable && !bitmapCueSeen,
             )
         }
         if (list.isNotEmpty()) {
-            Log.d(TAG, "字幕列表: " + list.joinToString(" | ") { it.name + if (it.supported) "" else "(不支持)" })
+            Log.w(TAG, "字幕列表: " + list.joinToString(" | ") {
+                // 括号别省：不加括号时 Kotlin 会把 "+ if (...) ..." 解析成
+                // 「前者 + (整个 if 链)」，supported 为 true 时后半段直接被跳过，
+                // 「(图形)」永远不会打印。
+                it.name +
+                    (if (it.supported) "" else "(不支持)") +
+                    (if (it.adjustable) "" else "(图形)")
+            })
         }
     }
 
@@ -2032,9 +4268,26 @@ object Playback {
                     else -> "${format.label ?: format.language ?: "轨道"} ${id + 1}"
                 }
                 val selected = group.isTrackSelected(i)
-                // 不支持的轨也列出来：直接从列表里消失，用户只会以为片源没这条音轨，
-                // 反而查不出是设备缺解码器。UI 会给它加标注并禁用点击。
-                result += SubtitleTrack(id, name, selected, supported)
+                // 只有真正的图形字幕（PGS / VobSub / DVB / 位图 cue）不可调。
+                // 内嵌 SubRip / SSA 的文本 cue 走的是 SubtitleView，字号和颜色都生效，
+                // 不能因为「由片源携带」就整组置灰 —— 那样会把本来能调的也锁死。
+                val adjustable = type != C.TRACK_TYPE_TEXT || !isGraphicSubtitle(format)
+                if (type == C.TRACK_TYPE_TEXT) {
+                    // 排查「调了没反应」用：mime / codecs 就是判定的全部输入，
+                    // 打出来才能区分「片源是 ASS（libass 接管）」还是「SRT（文本 cue）」
+                    Log.i(
+                        TAG,
+                        "文字轨[$id] mime=${format.sampleMimeType} codecs=${format.codecs}" +
+                            " 可调=$adjustable",
+                    )
+                }
+                result += SubtitleTrack(
+                    id = id,
+                    name = name,
+                    selected = selected,
+                    supported = supported,
+                    adjustable = adjustable,
+                )
                 map[id] = group.mediaTrackGroup to i
                 id++
             }
@@ -2042,8 +4295,50 @@ object Playback {
         return result to map
     }
 
-    private fun applyTrackOverride(type: Int, id: Int, map: Map<Int, Pair<TrackGroup, Int>>) {
-        val p = player ?: return
+    /**
+     * 这条字幕是否由片源渲染成图像（因此样式不可调）。
+     *
+     * 两类：
+     *  - 图形字幕（PGS / VobSub / DVB）：本来就是一张张图片；
+     *  - ASS / SSA：走 libass 渲染，整行按片源样式画成位图（Cue.setBitmap），
+     *    字号、颜色、描边、位置都烘焙进像素，SubtitleView 的样式设置对它无效。
+     *
+     * 只有真正的文本字幕（SRT / WebVTT / TTML）由播放器排版，四项才可调。
+     * 未知格式一律按可调处理：误把可调字幕置灰，比留几个无效按钮更让人困惑。
+     */
+    /**
+     * 这是不是「同目录外挂字幕」。
+     *
+     * 外挂轨在 [subtitleConfiguration] 里被显式写了 `setId("128")` 起的编号，
+     * 内嵌轨由容器提取器生成、没有这个 id。判断它能区分两条完全不同的渲染路径：
+     * 外挂文本字幕由我们自己排版（样式可调），内嵌字幕则统一交给 libass
+     * （见 [isGraphicSubtitle] 的说明），SubtitleView 的字号/颜色/描边根本不参与。
+     */
+    private fun isExternalSubtitle(format: Format): Boolean =
+        format.id?.toIntOrNull()?.let { it >= EXTERNAL_SUBTITLE_ID_BASE } == true
+
+    private fun isGraphicSubtitle(format: Format): Boolean {
+        val mime = format.sampleMimeType ?: return false
+        val codec = format.codecs.orEmpty()
+        // 字幕被 parser 解析之后，Format.sampleMimeType 会统一变成
+        // application/x-media3-cues，原始格式挪到 codecs 里（例如 application/pgs）。
+        // 只看 sampleMimeType 会把图形字幕误判成可调。
+        val raw = if (mime == MimeTypes.APPLICATION_MEDIA3_CUES) codec else mime
+        if (raw == MimeTypes.APPLICATION_PGS ||
+            raw == MimeTypes.APPLICATION_VOBSUB ||
+            raw == MimeTypes.APPLICATION_DVBSUBS ||
+            raw == MimeTypes.TEXT_SSA
+        ) {
+            return true
+        }
+        val lowered = codec.lowercase()
+        // ass-media 的解析器也可能把原始 MIME 写成 "text/x-ass" / "ass"；
+        // 这些 cue 同样是 libass 画好的位图，不能只认 "ssa" 就放行。
+        return "pgs" in lowered || "vobsub" in lowered || "dvbsub" in lowered ||
+            "ssa" in lowered || "ass" in lowered
+    }
+
+    private fun applyTrackOverride(type: Int, id: Int, map: Map<Int, Pair<TrackGroup, Int>>) {        val p = player ?: return
         if (id < 0) {
             val params = p.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(type, true).build()
@@ -2062,14 +4357,19 @@ object Playback {
     // ---------------------------------------------------------------- 事件
 
     private var thumbCaptured = false
+    /** PixelCopy 失败后的重试次数（SurfaceView 刚重建时易失败），换片时清零 */
+    private var captureRetryCount = 0
 
     /**
-     * 播放出第一帧后，顺手把这一帧截下来当列表缩略图。
+     * 播放出第一帧后截一帧备着。
      *
-     * 网络视频抽帧要下载片头若干 MB，而这台 NAS 实测只有 ~1MB/s，加上字幕组 MKV
-     * 把字体附件堆在文件头（片头 6MB 内一个视频块都没有），一张图能挖掉十几 MB、
-     * 十几秒。播放时画面本就已解码上屏，这里直接拷一份 —— 零流量、零等待，
-     * 而且是用户真正看到的那一帧。
+     * 只在「列表抽帧已确认取不到封面」时才会真正落盘（判定在
+     * [Thumbnails.saveCaptured] 里）：网络视频抽帧要下载片头若干 MB，而这台服务器
+     * 实测只有 ~1MB/s，加上字幕组 MKV 把字体附件堆在文件头（片头 6MB 内一个视频块
+     * 都没有），一张图能挖掉十几 MB、十几秒。截帧是零流量、零等待的最后兜底。
+     * 封面还在生成时不接管 —— 播放位置那一帧（续播时可能是第 40 分钟）会和其它集
+     * 不是同一类画面，正常封面统一由 [Thumbnails.ensureCoverAfterPlayback] 在
+     * 离开播放页后按列表策略生成。
      */
     private fun captureThumbnail(retry: Boolean = false) {
         val item = _state.value.item ?: return
@@ -2104,6 +4404,15 @@ object Playback {
                                     onFrameCaptured(item, target, retry)
                                 } else {
                                     runCatching { target.recycle() }
+                                    // SurfaceView 刚重建（转屏 / 起播）或正在被转场隐藏时，
+                                    // PixelCopy 常返回 ERROR。原来这里只 recycle，而
+                                    // thumbCaptured 已经是 true —— 本集再也不会抓，
+                                    // 于是「明明播放过了，缩略图还是缺一张」。
+                                    // 复位标记并排一次延迟重试，最多两次，避免死循环。
+                                    if (_state.value.item?.id == itemId && captureRetryCount < 2) {
+                                        captureRetryCount++
+                                        host.postDelayed({ captureThumbnail(retry = true) }, 700L)
+                                    }
                                 }
                             },
                             Handler(Looper.getMainLooper()),
@@ -2117,16 +4426,20 @@ object Playback {
         }, if (retry) THUMB_RETRY_DELAY_MS else THUMB_CAPTURE_DELAY_MS)
     }
 
-    /** 把截到的一帧落成列表缩略图；过黑（夜景/黑场）时安排重截一次。 */
+    /** 把截到的一帧交给缩略图缓存；过黑（夜景/黑场）时安排重截一次。 */
     private fun onFrameCaptured(item: VideoItem, bmp: Bitmap, retry: Boolean) {
         // 缩放 + JPEG 压缩 + 写盘是纯 CPU/磁盘工作（几十 ms 量级），留在主线程会跟
         // 控制条动画、手势抢帧；截帧的 bitmap 尚未上屏，跨线程使用安全。
         scope.launch(Dispatchers.IO) {
-            val luma = runCatching { Thumbnails.saveCaptured(app, item, bmp) }
+            val result = runCatching { Thumbnails.saveCaptured(app, item, bmp) }
                 .onFailure { Log.d(TAG, "截帧落盘失败 ${it.javaClass.simpleName}") }
-                .getOrDefault(255)
+                .getOrNull()
             withContext(Dispatchers.Main.immediate) {
-                if (luma < 40 && !retry && _state.value.item?.id == item.id) {
+                // 只有真的存下去了、且过黑，才换一个时间点重截。
+                // EXISTS / PENDING 都说明封面归抽帧管，这一帧本来就没用上。
+                if (result?.outcome == Thumbnails.CaptureOutcome.SAVED &&
+                    result.luma < 40 && !retry && _state.value.item?.id == item.id
+                ) {
                     captureThumbnail(retry = true)
                 }
             }
@@ -2141,6 +4454,11 @@ object Playback {
                 Player.STATE_READY -> {
                     clearBufferingHint()
                     val p = player ?: return
+                    Log.i(
+                        TAG,
+                        "READY +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms " +
+                            "firstFrame=$firstFrameShown playing=${p.isPlaying}",
+                    )
                     _state.update {
                         it.copy(
                             // 用 playWhenReady 兜底：seek 期间 isPlaying 会短暂为 false，
@@ -2163,17 +4481,35 @@ object Playback {
                     // 还要时间（网络片源尤其明显）。这里早先一律 1.2s 撤圈，结果就是
                     // 「转圈闪一下 → 黑屏 → 几秒后画面才出来」，用户以为卡住了。
                     // 有视频轨时改成等首帧，最长到 FIRST_FRAME_MAX_WAIT_MS 才放弃。
+                    //
+                    // 这里**不再重建画面层**。以前"首帧迟到 2.5 秒就拆一次 SurfaceView"，
+                    // 理由是"播放器拿不到可用的 output surface"；但真机上这一拆会把
+                    // 正在创建的 Surface 一起拆掉，首帧反而更晚，而且拆挂本身要丢掉
+                    // 两三帧 —— 用户看到的就是「圈转完了又黑一下」。几何对不对由
+                    // [resyncVideoSurfaceIfStale] 按证据判定，不靠"等久了"来猜。
                     if (!firstFrameShown) {
                         val seq = startSeq
                         val hasVideoTrack = runCatching {
                             p.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
                         }.getOrDefault(false)
-                        val wait = if (hasVideoTrack) FIRST_FRAME_MAX_WAIT_MS else FIRST_FRAME_FALLBACK_MS
-                        scope.launch {
-                            delay(wait)
-                            if (seq == startSeq && !firstFrameShown) {
-                                firstFrameShown = true
-                                _state.update { it.copy(buffering = false, preparing = false) }
+                        // 纯音频没有首帧回调：把"有画面"当成已满足，由"位置前进"收尾，
+                        // 否则只能等 12 秒硬上限
+                        if (!hasVideoTrack) {
+                            firstFrameShown = true
+                            firstFrameAt = SystemClock.elapsedRealtime()
+                        } else {
+                            // 要播的片子靠"位置连续前进"兜底（回调丢了也能撤）；
+                            // 暂停态没有位置可看，只在短窗口内等回调。
+                            val waitMs =
+                                if (awaitingPlayStart) FIRST_FRAME_MAX_WAIT_MS
+                                else FIRST_FRAME_PAUSED_WAIT_MS
+                            scope.launch {
+                                delay(waitMs)
+                                if (seq == startSeq && !firstFrameShown) {
+                                    Log.w(TAG, "首帧等待超时（${waitMs}ms），先撤加载圈")
+                                    firstFrameShown = true
+                                    finishStartupWaiting("首帧等待超时")
+                                }
                             }
                         }
                     }
@@ -2227,34 +4563,133 @@ object Playback {
             // 也没播完，就保持「正在播放」这一态。
             val p = player
             val held = p != null && p.playWhenReady && p.playbackState != Player.STATE_ENDED
+            if (isPlaying) {
+                Log.i(
+                    TAG,
+                    "isPlaying=true +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms " +
+                        "firstFrame=$firstFrameShown state=${p?.playbackState}",
+                )
+                // 开播回调只作记录：真正的"能看了"由位置前进判定（isPlaying 在
+                // READY 时为 true，但音频轨起振、时钟走动可能还在后面）。
+                if (awaitingPlayStart) {
+                    Log.i(
+                        TAG,
+                        "isPlaying 开始：pos=${p?.currentPosition}ms firstFrame=$firstFrameShown",
+                    )
+                }
+            }
             _state.update { it.copy(playing = isPlaying || held) }
+            // 等开播的途中用户自己按了暂停：要立刻撤圈，否则会停在"暂停 + 转圈"
+            if (!isPlaying && awaitingPlayStart && p?.playWhenReady == false) {
+                finishStartupWaiting("用户暂停")
+            }
             // 暂停 / 恢复都要重算让路条件：暂停时继续抽帧，续播时重新让路
             syncThumbAccess()
         }
 
         override fun onRenderedFirstFrame() {
-            // 画面真的画出来了——这才是撤掉转圈的正确时机。
-            // 之前用 STATE_READY 撤圈，而 READY 与首帧的先后在不同视频/网络下会翻转；
-            // READY 先到时就会出现「转圈没了、画面还没出」的空窗。
+            // 首帧只代表"第一张画面到了"。声音起振、A/V 同步可能还要几秒，
+            // 所以这里**不无条件撤圈**：还在等真正开播就继续转，由
+            // onIsPlayingChanged / 位置前进 / 3 秒兜底来收（见 [awaitingPlayStart]）。
             if (!firstFrameShown) {
                 val cost = SystemClock.elapsedRealtime() - startElapsedRealtime
                 val item = _state.value.item
                 Log.i(TAG, "首帧 ${cost}ms source=${item?.source} ${item?.fileName.orEmpty()}")
             }
             firstFrameShown = true
-            clearBufferingHint()
-            _state.update { it.copy(buffering = false, preparing = false) }
-            // 续播提示等到画面真的出来再给：起播失败/回退时不该出现「从 12:34 继续」，
-            // 那时用户要看的是错误原因。位置在跳转前就设好了，这里只负责说出来。
-            val resumeMs = pendingResumeHintMs
-            pendingResumeHintMs = 0L
-            if (resumeMs > 0L) {
-                Notice.info("从 ${Formats.formatDuration(resumeMs)} 继续播放")
+            videoFrameLive = true
+            syncSubtitleLayer()
+            firstFrameAt = SystemClock.elapsedRealtime()
+            // 首帧出来后再自检一次几何：冷启动时 Surface 可能是在宿主还没拿到最终尺寸
+            // 的那一帧建出来的，画面会渲染成「左上角一小块」。此时比对 surfaceFrame
+            // 就能发现，对得上则什么都不做，不会平白闪一下。
+            //
+            // **每轮起播只做一次**：重建会重新触发首帧回调，若这里再调度重建，
+            // 就变成「重建 → 首帧 → 重建」的无限循环（真机实测 300ms 一次连打 8 次）。
+            if (!firstFrameGeomChecked) {
+                firstFrameGeomChecked = true
+                // Surface 建好之后窗口又变过（竖屏列表点开横屏视频）：SurfaceControl 的
+                // 矩形停在旧尺寸上，画面会缩在左上角或只占半边。surfaceFrame 查不出来，
+                // 只能拿「首帧时的 View 尺寸」和「Surface 创建时的尺寸」比，不等就强制重建。
+                val sv = playerView?.videoSurfaceView as? SurfaceView
+                val bornStale = sv != null && surfaceBornW > 0 &&
+                    (sv.width != surfaceBornW || sv.height != surfaceBornH)
+                if (bornStale) {
+                    Log.i(
+                        TAG,
+                        "Surface 建于 ${surfaceBornW}x${surfaceBornH}，" +
+                            "首帧时已是 ${sv?.width}x${sv?.height}：强制重建画面层",
+                    )
+                }
+                playerView?.postDelayed({
+                    // 这里**必须在回调时刻重新取一次尺寸**：首帧回调往往比窗口转完早几十毫秒
+                    // （真机日志：11:23:04.556 首帧，.563 容器才从 1080x607 变成 1920x1080），
+                    // 上面那一次判定量到的还是旧尺寸，被当成"正常"。等 160ms 后宿主已经转完，
+                    // 此时再比一次才是真相 —— 不一致就强制重建。
+                    val late = playerView?.videoSurfaceView as? SurfaceView
+                    val stillStale = late != null && surfaceBornW > 0 &&
+                        (late.width != surfaceBornW || late.height != surfaceBornH)
+                    if (stillStale && !bornStale) {
+                        Log.i(
+                            TAG,
+                            "Surface 建于 ${surfaceBornW}x${surfaceBornH}，" +
+                                "此时已是 ${late?.width}x${late?.height}：补一次强制重建",
+                        )
+                    }
+                    resyncVideoSurfaceIfStale(force = bornStale || stillStale)
+                }, 160L)
             }
+            // 起播窗口内的 seek（见 seekTo）：画面已经出来了，这时候才重建。
+            // 放在首帧之后而不是 seek 那一刻，快进不用多等一轮解码重建。
+            if (pendingSeekGeomFix) {
+                pendingSeekGeomFix = false
+                playerView?.postDelayed({ resyncVideoSurfaceIfStale(force = true) }, 120L)
+            }
+            // 换字幕 / 开镜像触发的那次重开：**不在这里结束静默窗口**。
+            // 首帧只说明画面回来了，定位缓冲与音频重建还在后面；窗口留到
+            // 「位置真的开始前进」为止（见位置轮询），那才是用户眼里的"恢复了"。
+            val p = player
+            // 播放中 seek 也会让渲染器重新吐一次 RenderedFirstFrame。那时缓冲提示
+            // 归 BUFFERING / READY 管，这里若照旧收尾，会把「数据还没到、画面还没出来」
+            // 的加载圈提前撤掉 —— 用户看到的就是「快进后一片黑，圈也没了」。
+            val startupPhase = awaitingPlayStart || _state.value.preparing
+            if (!startupPhase) {
+                // seek 后的首帧：只做几何自检与截帧，不碰加载状态
+                Log.d(TAG, "首帧（seek 后），缓冲状态交给 BUFFERING/READY")
+            } else {
+                // 首帧已渲染 = 画面真的在屏幕上。此前这里还要等「位置前进」才撤圈，
+                // 理由是怕「圈撤了画面还没出」；但那个问题发生在首帧之前（READY 就撤）。
+                // 真机连续抓帧看到的是反过来的现象：画面已经出（恐龙在动），圈还压在中央，
+                // 实测首帧 1762ms、位置前进 2066ms —— 多转了三百毫秒到几秒。
+                // 现在首帧就到了就撤：用户看见画面，圈立刻消失，不用再对着圈看画面。
+                // 「位置前进」仍留作兜底：首帧回调丢失时（Surface 复用）由它来收。
+                Log.i(
+                    TAG,
+                    "起播撤圈：首帧已出 playing=${p?.isPlaying} " +
+                        "pos=${p?.currentPosition}ms +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms",
+                )
+                finishStartupWaiting("首帧已出")
+            }
+            // 续播提示统一由 finishStartupWaiting 发出（见那里），首帧回调丢失时也不会漏
             captureThumbnail()
         }
 
+        /**
+         * 音频会话变了（切音轨、重建内核）：LoudnessEnhancer 绑的是旧的 sessionId，
+         * 不重建的话音量增强会静默失效 —— 用户只会觉得"开着增强却没效果"。
+         */
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            onAudioSessionChanged()
+        }
+
         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            // 换字幕重开（soft）时 Media3 会先回调一次 UNKNOWN(0,0) 再报真实尺寸。
+            // 若照单全收，播放页的「按视频宽高决定横竖屏」会瞬间变成"尺寸未知 → 跟随设备朝向"，
+            // 横屏视频就当场转一次竖屏再转回来 —— 用户看到的是「调个字幕屏幕闪一下方向」。
+            // 尺寸未知的回调直接忽略，保留上一次的已知尺寸。
+            if (videoSize.width <= 0 || videoSize.height <= 0) return
+            val sizeChanged = _state.value.videoWidth != videoSize.width ||
+                _state.value.videoHeight != videoSize.height
             _state.update {
                 it.copy(
                     videoWidth = videoSize.width,
@@ -2268,6 +4703,15 @@ object Playback {
             }
             // 宽高比更新会改变比例框的测量结果，跟容器尺寸变化同样需要重测一次
             requestVideoRelayout()
+            // 真实尺寸落地 = 比例框要换一个比例。**起播这一轮不重建画面层**：
+            // 这条 320ms 的强制重建正好落在首帧刚出来的时候（实测起播 980ms，
+            // 重建在 1.3s），画面刚亮就换一次 SurfaceControl，看起来就是「圈转完了
+            // 又卡好几秒」。起播时比例框与 Surface 是同一轮布局建出来的，不会留在旧比例。
+            // 只有「已经在播、尺寸又变了」（切集首帧后换轨、片源动态改分辨率）才补一次，
+            // 而且只做**判定式**自检：几何对就不动，别为了"保险"平白黑一帧。
+            if (sizeChanged && firstFrameShown) scheduleSurfaceResync(500L, force = false)
+            // 黑边高度变了，字幕的底部留白要跟着重算，否则从横屏切竖屏后字幕会掉回黑边里
+            applyCaptionStyle()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -2322,6 +4766,9 @@ object Playback {
 
         override fun onTracksChanged(tracks: Tracks) {
             refreshSubtitleTracks()
+            // Media3 只会自动选带 SELECTION_FLAG_DEFAULT 的轨，内嵌字幕多数没有这个
+            // 标志，于是"片子里明明有字幕却默认不显示"。在轨道就绪后主动选一条。
+            autoSelectSubtitleIfNeeded()
             refreshAudioTracks()
             refreshVideoSize()
             refreshMediaProfile(tracks)
@@ -2383,7 +4830,9 @@ object Playback {
     private fun finishQueue() {
         runCatching { player?.playWhenReady = false }
         // 停在最后一帧也要让用户知道「播完了」，否则和手动暂停看起来一样。
-        Notice.info("已播放完毕")
+        // [finishNoticeQuietUntil] 窗口内不弹：那是切换镜像 / 重开媒体导致的瞬间播完，
+        // 不是用户等到的一轮结束，弹出来只会和镜像提示叠成两条。
+        if (SystemClock.elapsedRealtime() > finishNoticeQuietUntil) Notice.info("已播放完毕")
         // 用户开了开关才退出：退出由导航层 popBackStack 完成，这里只发一次性信号。
         // 关着的时候什么都不做，播放器保持原样，画面停在最后一帧。
         //
@@ -2444,8 +4893,15 @@ object Playback {
 
     private fun dynamicRangeOf(format: Format): String {
         if (format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION) {
-            val profile = format.codecs?.split('.')?.getOrNull(1)
-            return if (profile.isNullOrBlank()) "杜比视界" else "杜比视界 $profile"
+            // codecs 形如 `dvhe.08.06`：第二段是 profile，去掉前导零显示成 P8。
+            // 直接写 "08" 用户看不懂；P8 是「HDR10 兼容基座 + 动态元数据」那一档，
+            // 不支持 DV 的屏幕也能退化成 HDR10 正常显示。
+            val profile = format.codecs
+                ?.split('.')
+                ?.getOrNull(1)
+                ?.trimStart('0')
+                ?.ifBlank { "8" }
+            return if (profile.isNullOrBlank()) "杜比视界" else "杜比视界 P$profile"
         }
         return when (format.colorInfo?.colorTransfer) {
             C.COLOR_TRANSFER_ST2084 -> "HDR10"
@@ -2468,7 +4924,13 @@ object Playback {
             MimeTypes.AUDIO_AC4 -> C.ENCODING_AC4
             else -> -1
         }
-        val mode = if (encoding >= 0 && audioCapabilities?.supportsEncoding(encoding) == true) "直通" else "解码"
+        // 「直通」= 原始位流原样交给 HDMI 功放；「软件解码」= 本机解成 PCM 再输出。
+        // 只写「解码」容易被理解成「这条轨需要解码才能播」，写全才不会误读。
+        val mode = if (encoding >= 0 && audioCapabilities?.supportsEncoding(encoding) == true) {
+            "直通"
+        } else {
+            "软件解码"
+        }
         return "$label · $mode"
     }
 
@@ -2489,6 +4951,30 @@ object Playback {
             return progressRepo?.durationOf(item.id) ?: 0L
         }
         return historyRepo?.historyDuration(item.id, item.source) ?: 0L
+    }
+
+    /**
+     * 记住「最近播放的是哪一条」，供列表页给这条视频和它所在的各层级目录上色。
+     *
+     * 与观看历史是两件事：历史是明细，这里只是一个指针。写入前比对一次，
+     * 同一集反复起播（换字幕会重走 startAt）不会反复落盘。
+     */
+    private fun recordLastPlayed(item: VideoItem) {
+        val path = item.localPath ?: item.uri
+        // 本地与远程各存一份：看了网络视频不该把本地列表的高亮顶掉，反之亦然。
+        val remote = item.source != MediaSource.LOCAL
+        val same = if (remote) {
+            settings.lastRemotePlayedId == item.id && settings.lastRemotePlayedPath == path
+        } else {
+            settings.lastLocalPlayedId == item.id && settings.lastLocalPlayedPath == path
+        }
+        if (same) return
+        settings = if (remote) {
+            settings.copy(lastRemotePlayedId = item.id, lastRemotePlayedPath = path)
+        } else {
+            settings.copy(lastLocalPlayedId = item.id, lastLocalPlayedPath = path)
+        }
+        scope.launch { runCatching { settingsRepo?.setLastPlayed(item.id, path, remote) } }
     }
 
     private fun recordHistory(force: Boolean) {
@@ -2560,6 +5046,7 @@ object Playback {
                 it.pause()
             }
         }
+        autoPausedAt = SystemClock.elapsedRealtime()
         _state.update { it.copy(playing = false) }
     }
 }
