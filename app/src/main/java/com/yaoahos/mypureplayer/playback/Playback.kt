@@ -34,6 +34,7 @@ import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.HistoryRepo
 import com.yaoahos.mypureplayer.data.LocalVideoRepo
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.NetworkState
 import com.yaoahos.mypureplayer.data.PlaybackProgressRepo
 import com.yaoahos.mypureplayer.data.QueueRepo
 import com.yaoahos.mypureplayer.data.ServerRepo
@@ -47,6 +48,7 @@ import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.data.PlayerUiState
 import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.components.Alerts
+import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.Notice
 import io.github.peerless2012.ass.media.kt.buildWithAssSupport
 import io.github.peerless2012.ass.media.type.AssRenderType
@@ -84,10 +86,22 @@ object Playback {
 
     private const val TAG = "Playback"
     private const val HISTORY_TICK_MS = 30_000L
+
+    /**
+     * 起播后最多在地后台校正多少条队列条目的显示宽高。
+     *
+     * 每条要读一次文件元数据（约 20~50ms），只修当前这一条的话，切到下一集
+     * 又会按旧快照先横一下。取 12 条与一屏可见量相当，再多就会和缩略图、
+     * 起播本身抢 IO。
+     */
+    private const val QUEUE_SIZE_PROBE_LIMIT = 12
     /** 换片时应用的起点位置容差；偏差内不再补 seek */
     private const val START_TIME_TOLERANCE_MS = 2_000L
     /** 字幕外挂轨道的最小自定义 id，避开媒体内嵌轨道 id */
     private const val EXTERNAL_SUBTITLE_ID_BASE = 128
+
+    /** cue 先于轨道选择到来时的占位轨道 id（负值不可能是真实轨道） */
+    private const val PROVISIONAL_TRACK = -2
 
     /**
      * 进小窗后仍然认「刚才的自动暂停是误判」的时间窗。
@@ -154,6 +168,14 @@ object Playback {
 
     /** 首帧上屏后等这么久再截缩略图：跳过片头黑场、台标与开场字幕 */
     private const val THUMB_CAPTURE_DELAY_MS = 2_500L
+
+    /**
+     * 同一视频的重复起播请求在这个窗口内被丢弃。
+     *
+     * 比转场（300ms）略长：用户真实意图里的"再点一次"不会是 300ms 内的事，
+     * 而连点全落在这个区间。
+     */
+    private const val PLAY_GUARD_MS = 700L
     /** 截到黑场（夜景/淡入）时补截一次的间隔 */
     private const val THUMB_RETRY_DELAY_MS = 6_000L
 
@@ -471,6 +493,10 @@ object Playback {
     val queue: StateFlow<List<VideoItem>> = _queue.asStateFlow()
 
     /** 递增计数：界面观察到变化就跳到播放页（用于「用其它应用打开」） */
+    /** 上一次起播请求的条目与时刻，用于丢弃转场期间的连点（见 playChecked） */
+    private var lastPlayRequestId: String? = null
+    private var lastPlayRequestAt = 0L
+
     private val _openPlayerSignal = MutableStateFlow(0)
     val openPlayerSignal: StateFlow<Int> = _openPlayerSignal.asStateFlow()
 
@@ -980,21 +1006,98 @@ object Playback {
     @Volatile
     private var bitmapCueSeen = false
     private var trackAdjustable = true
+    /** 当前选中的字幕轨描边是否可调；与 [trackAdjustable] 分开，ASS 只灰描边 */
+    private var trackEdgesAdjustable = true
+
+    /**
+     * [bitmapCueSeen] 这个结论是哪条轨道给出的。
+     *
+     * 这个字段是「描边一会灰一会不灰」的真正原因所在：`bitmapCueSeen` 原来是一个
+     * 全局布尔，**换集、换轨都不重置**。于是——
+     *  - 上一集是 ASS（位图 cue）→ `true`；换到内嵌 SRT 的一集，第一句文本 cue
+     *    到来之前那段时间，四项仍然灰着，用户看到的就是「刚才还能调，怎么又变灰了」；
+     *  - 反过来，切到 ASS 轨后要等到第一句字幕出现才置灰，中间那几秒是**可点的假象**，
+     *    点了当然没反应。
+     *
+     * 现在把结论和轨道绑在一起：只有「给出这个结论的轨道」正是当前选中轨时才生效，
+     * 换轨/换集一律作废重判。这样任何一个时刻的置灰状态都只有一种解释。
+     */
+    private var cueKindTrackId = -1
+
 
     private fun noteSubtitleCueKind(bitmap: Boolean) {
-        if (bitmapCueSeen == bitmap) return
+        // 轨道还没选出来（Tracks 尚未回调）时先用 -2 占位：cue 是真实观测结果，
+        // 丢了它就只能靠 MIME 猜。等轨道确定后由 refreshSubtitleTracks 认领。
+        val trackId = _state.value.activeSubtitleId.let { if (it < 0) PROVISIONAL_TRACK else it }
+        if (cueKindTrackId == trackId && bitmapCueSeen == bitmap) return
+        cueKindTrackId = trackId
         bitmapCueSeen = bitmap
-        // I 级：libass 在 CUES 模式下把 ASS 渲成位图 cue（Cue.setBitmap），
-        // 这种字幕的字号/颜色/描边/位置全部无效。留一行日志便于确认置灰判定是否真的触发。
-        Log.i(TAG, "字幕 cue 形态：${if (bitmap) "位图（样式不可调，置灰）" else "文本（样式可调）"}")
+        // I 级：留一行日志便于确认置灰判定是否真的触发。
+        // 文案要区分两种位图 cue，否则日志本身会误导排查：
+        //  · 图形字幕（PGS/VobSub/DVB）：四周全灰；
+        //  · ASS/SSA：字号与颜色仍由我们排版（生效），只有描边被 cue 自带样式接管。
+        Log.i(
+            TAG,
+            "字幕 cue 形态：轨道=$trackId " +
+                if (bitmap) {
+                    if (trackAdjustable) "位图（ASS/SSA：字号颜色放行，仅描边置灰）"
+                    else "位图（图形字幕：四项全灰）"
+                } else {
+                    "文本（四项可调）"
+                },
+        )
         syncSubtitleAdjustable()
     }
 
+    /**
+     * 换了视频或换了字幕轨：之前那条轨的 cue 形态结论作废。
+     *
+     * 不作废就会出现「同一部剧里，播过 ASS 那集之后，SRT 那集也灰着」这种串味，
+     * 而这正是用户反复看到的「一会灰一会正常」。
+     */
+    private fun resetCueKind() {
+        bitmapCueSeen = false
+        cueKindTrackId = -1
+    }
+
+    /**
+     * 合成最终的可调状态。
+     *
+     * 两个依据，优先级不能混：
+     *  1. **观测**（[bitmapCueSeen]）：真的送出了位图 cue —— 这是硬事实，四/单项全灰；
+     *  2. **格式**（[trackAdjustable] / [trackEdgesAdjustable]）：只用来在观测到来前
+     *     给出初始值，并解释「为什么灰」。
+     *
+     * 旧实现把两者用 `&&` 直接叠加，等于「猜的」也有权置灰。结果是同一部剧里
+     * 只要有一集被判成 ASS，后面几集在观测到来前一直灰着 —— 用户看到的就是
+     * 「一会儿能调一会儿不能」。现在的规则是：**看到位图就灰，没看到就按格式说**。
+     */
     private fun syncSubtitleAdjustable() {
+        // 位图 cue 分两种，不能一律按"整组不可调"处理：
+        //  - PGS/VobSub/DVB：`trackAdjustable` 已经是 false，四项本来就灰，到这里仍灰；
+        //  - ASS/SSA：`trackAdjustable` 是 true（字号/颜色由我们排版），但 libass 也可能
+        //    把整行画成位图 cue。这时**字号与颜色仍然生效**（SubtitleView 排版的是我们
+        //    的字号/颜色，只是描边来自 cue 样式），所以只要灰描边这一项。
+        //
+        // 旧实现这里是 `trackAdjustable && !bitmapCueSeen`，位图 cue 一来就把四项全关 ——
+        // 用户在"模范出租车"这类片源上看到的就是「明明能调大小和颜色，却全灰」。
+        val assFamily = bitmapCueSeen && trackAdjustable
         val value = trackAdjustable && !bitmapCueSeen
-        if (_state.value.subtitleAdjustable != value) {
-            _state.update { it.copy(subtitleAdjustable = value) }
+        val edgeValue = trackEdgesAdjustable && !bitmapCueSeen
+        // ASS 家族遇到位图 cue：字号/颜色放行，只灰描边
+        val resolvedAdjustable = if (assFamily) trackAdjustable else value
+        val resolvedEdge = if (assFamily) false else edgeValue
+        if (_state.value.subtitleAdjustable != resolvedAdjustable ||
+            _state.value.subtitleEdgeAdjustable != resolvedEdge
+        ) {
+            _state.update {
+                it.copy(
+                    subtitleAdjustable = resolvedAdjustable,
+                    subtitleEdgeAdjustable = resolvedEdge,
+                )
+            }
         }
+        return
     }
 
     /** 实时字幕的刷新间隔。比进度轮询（200ms）细，免得一句台词晚小半拍才出来 */
@@ -1253,6 +1356,10 @@ object Playback {
         val view = playerView?.getSubtitleView() ?: return
         // 会话覆盖优先：播放页的临时调整只作用在这一轮播放上
         val s = captionStyle()
+        // 每次应用都重申一次：一次性在 buildPlayer 里设过，但重开字幕 / 换轨之后
+        // SubtitleView 可能按片源重置，内嵌样式一旦生效就会把 CaptionStyleCompat 顶掉。
+        runCatching { view.setApplyEmbeddedStyles(false) }
+        runCatching { view.setApplyEmbeddedFontSizes(false) }
         val sizeDp = when (s.size) {
             0 -> 14f
             1 -> 18f
@@ -1281,6 +1388,11 @@ object Playback {
                     android.graphics.Color.BLACK,
                     null,
                 )
+            )
+            Log.i(
+                TAG,
+                "字幕样式应用：字号=${sizeDp}dp 颜色=${s.color} 描边=${s.edge}" +
+                    " → edgeType=$edgeType directDir=${view.hashCode()}",
             )
             // 底部留白：默认 8%，再叠加用户设定的位移。
             //
@@ -2267,13 +2379,23 @@ object Playback {
      */
     fun play(items: List<VideoItem>, startIndex: Int, startPositionMs: Long? = null) {
         if (items.isEmpty()) return
-        _pendingItem.value = items[startIndex.coerceIn(0, items.lastIndex)]
-        setQueue(items)
         val index = startIndex.coerceIn(0, items.lastIndex)
-        val target = items[index]
+        val original = items[index]
+        // 保险箱在 `play()` 之后**立刻**导航（`openPlayer()` 是同一段同步代码），
+        // 没有留给协程的窗口，所以这里同步读一次文件方向（解密出的临时文件通常
+        // 20ms 内读完）。其它入口走 [playChecked]，那边在 IO 协程里做同一件事。
+        val size = probeDisplaySize(original)
+        val target = if (size != null && (size.first != original.width || size.second != original.height)) {
+            original.copy(width = size.first, height = size.second)
+        } else {
+            original
+        }
+        _pendingItem.value = target
+        setQueue(if (target === original) items else items.map { if (it.id == target.id) target else it })
         warmUpSmbHandle(target)
         val start = startPositionMs ?: resumePositionOf(target)
         requestStart(index, start)
+        correctQueueSizesAsync()
     }
 
     /**
@@ -2333,27 +2455,189 @@ object Playback {
         if (items.isEmpty()) return
         val index = startIndex.coerceIn(0, items.lastIndex)
         val target = items[index]
+        // **同一条视频的重复起播请求直接丢弃**。
+        //
+        // 这是「连续点击进入视频」的根因所在：列表卡片在转场那两三百毫秒里仍可点，
+        // 每点一次都会完整走一遍「预检 → setQueue → requestStart → 导航」。
+        // 而播放页那边 `route != PLAYER` 的判断在转场途中可能还是"不在播放页"，
+        // 于是第二次点击又压一层播放页 —— 屏幕上是两层播放页叠着（录屏里有重影，
+        // 返回还得按两次）。之前只在 `navigateOnce` 里挡导航，挡不住"状态被重入"。
+        //
+        // 判定用「同一个 id + 短时间内」：换集（不同 id）不受影响，
+        // 用户真的想重播同一条（隔了一会儿再点）也不受影响。
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (target.id == lastPlayRequestId && now - lastPlayRequestAt < PLAY_GUARD_MS) {
+            Log.i("MPPplay", "起播请求去重（${now - lastPlayRequestAt}ms 内重复）· ${target.fileName}")
+            return
+        }
+        lastPlayRequestId = target.id
+        lastPlayRequestAt = now
+        // 网络条目先做两条「不发请求就能确定」的判断：断网、或当前网段里根本没有这台服务器。
+        // 结论在发请求之前就成立，读本机状态只要毫秒级，所以放在同步段 —— 弹窗与点击
+        // 同帧出现，这两种情况连转圈都不需要给。
+        //
+        // 以前是直接进播放页：列表页先顿 2.5 秒（预检超时被当成「判断不了」放行），
+        // 黑屏再转 3 秒（播放侧建连超时），最后才报错。同一段等待被拆成两截，
+        // 中间还多赔上一次进出播放页。
+        networkGate(target)?.let { reason ->
+            Log.i("MPPplay", "起播被拦下（网络）：$reason · ${target.fileName}")
+            Alerts.error(reason, Alerts.Title.PLAYBACK)
+            return
+        }
         // 必须在进入协程之前写：文件检查可能要几百毫秒，播放页早就开始按方向排版了
         _pendingItem.value = target
         // 预热放在协程之前：这一句只是起个 IO 任务，不阻塞点击反馈，
         // 却能在导航转场那几百毫秒里把 SMB 建连/打开文件先做完
         warmUpSmbHandle(target)
         scope.launch {
-            // 跳转前只做「不用等网络」的检查：本地看文件在不在，SMB 看配置还覆盖不覆盖。
-            // 以前 SMB 会先 probe（冷连接最坏 20s，这里只等 2s 也要白等 2s），
-            // 用户感觉就是「点历史没反应 / 超时」；真正打不开由播放页的错误态接管。
-            val missing = missingReasonForNavigation(target)
-            if (missing != null) {
-                // info 级、release 也保留：用户导出的日志里能直接看出是哪一步把播放拦下的
-                Log.i("MPPplay", "起播被拦下：$missing · ${target.fileName}")
-                // 弹窗而不是顶部提示：提示条在屏幕顶上两秒就没了，用户正看着列表中部，
-                // 很容易以为自己「点了没反应」；弹窗必须点一次才会消失
-                Alerts.error("${target.fileName}：$missing", Alerts.Title.PLAYBACK)
-                return@launch
+            // 远程条目每次都要过一次预检（可达 + 文件还在不在）：局域网里命中已有连接
+            // 是毫秒级，冷连接 200~600ms。只有超过 250ms 才出现「正在连接」——
+            // 秒连的场景不该闪一下提示条。
+            val connecting = showConnectingNotice(target)
+            try {
+                val missing = missingReasonForNavigation(target)
+                if (missing != null) {
+                    // info 级、release 也保留：用户导出的日志里能直接看出是哪一步把播放拦下的
+                    Log.i("MPPplay", "起播被拦下：$missing · ${target.fileName}")
+                    // 先撤转圈再弹窗：clearProgress 只清进度那一条，不会把错误一起清掉
+                    Notice.clearProgress()
+                    // 弹窗而不是顶部提示：提示条在屏幕顶上两秒就没了，用户正看着列表中部，
+                    // 很容易以为自己「点了没反应」；弹窗必须点一次才会消失。
+                    // 文案直接来自 missingReasonForNavigation，与「在文件夹中显示」
+                    // 逐字一致 —— 同一条记录不该在两张入口说两种话。
+                    Alerts.error(missing, Alerts.Title.PLAYBACK)
+                    return@launch
+                }
+                // 本地条目：读一次文件自身的旋转角，把「显示宽高」校正后再入队。
+                // 必须赶在 onStart（导航）之前完成 —— 播放页第一帧就会按 pendingItem 的宽高
+                // 决定方向，晚一步就又变成「先横一下再竖过来」。
+                //
+                // 为什么不能只靠扫描：MediaStore 的 WIDTH/HEIGHT 是编码尺寸（竖屏视频记成
+                // 1920×1080），而 MediaStore.ORIENTATION 在部分 ROM 上缺失或恒为 0，
+                // 扫描时换不过来；播放列表里存的还是加入时的快照。这里直接问文件本身，
+                // 与数据来源无关，历史、播放列表、本地目录三条入口一次覆盖。
+                val corrected = correctLocalDisplaySize(target)
+                if (corrected != null) {
+                    _pendingItem.value = corrected
+                    setQueue(items.map { if (it.id == corrected.id) corrected else it })
+                } else {
+                    setQueue(items)
+                }
+                requestStart(index, startPositionMs ?: resumePositionOf(target))
+                onStart()
+                // 队列里接下来几条也修好，切集时才不会再横一下
+                correctQueueSizesAsync()
+            } finally {
+                connecting?.cancel()
+                // 成功时播放页自己会转圈，失败时错误弹窗已经接管；进度条不该留到下一屏
+                Notice.clearProgress()
             }
-            setQueue(items)
-            requestStart(index, startPositionMs ?: resumePositionOf(target))
-            onStart()
+        }
+    }
+
+    /**
+     * 不联网就能回答的两类失败，返回拦下的整句；null 表示可以继续。
+     *
+     * 只覆盖「结论确定」的情况：没连局域网、以及服务器是私有 IPv4 但不在当前网段。
+     * 主机名、公网地址、VPN 一律放行，交给真实的连接去判断 —— 宁可多试一次，
+     * 也不能把可用配置误判成不可用。
+     */
+    private fun networkGate(item: VideoItem): String? {
+        if (item.source != MediaSource.SMB) return null
+        val server = serverFor(item) ?: return "${item.fileName} 所属网络位置已移除"
+        // 与网络位置页、加入列表共用同一条合并判定，三处口径完全一致。
+        return NetworkState.unreachableReason(server.name, server.host)
+    }
+
+    /**
+     * 预检超过 [BUSY_SHOW_DELAY_MS] 才出现的「正在连接」提示。
+     *
+     * 返回的 Job 由调用方在预检结束（成功或失败）时取消，取消即表示「这一条还没发出去」。
+     * 本地条目直接返回 null，不给进度条 —— 读文件不需要等网络。
+     */
+    private fun showConnectingNotice(item: VideoItem): Job? {
+        if (item.source != MediaSource.SMB) return null
+        val server = serverFor(item) ?: return null
+        return scope.launch {
+            delay(BUSY_SHOW_DELAY_MS)
+            Notice.progress("正在连接「${server.name}」")
+        }
+    }
+
+    /**
+     * 同步读一次文件的显示宽高。只给「读完必须立刻导航」的入口用（保险箱在
+     * `play()` 之后紧跟 `openPlayer()`，没有异步窗口）。
+     */
+    private fun probeDisplaySize(item: VideoItem): Pair<Int, Int>? {
+        if (item.source != MediaSource.LOCAL) return null
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            if (!item.localPath.isNullOrBlank()) {
+                retriever.setDataSource(item.localPath)
+            } else {
+                retriever.setDataSource(app, android.net.Uri.parse(item.uri))
+            }
+            val w = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
+            )?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
+            )?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION,
+            )?.toIntOrNull() ?: 0
+            if (w <= 0 || h <= 0) {
+                null
+            } else if (rotation % 180 != 0) {
+                h to w
+            } else {
+                w to h
+            }
+        } catch (t: Throwable) {
+            // 读不出来就沿用快照：宁可方向按老数据排，也不能因此起播失败
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private suspend fun correctLocalDisplaySize(item: VideoItem): VideoItem? =
+        withContext(Dispatchers.IO) {
+            val size = probeDisplaySize(item) ?: return@withContext null
+            if (size.first == item.width && size.second == item.height) {
+                null
+            } else {
+                item.copy(width = size.first, height = size.second)
+            }
+        }
+
+    /**
+     * 起播后顺手校正队列里接下来几条本地视频的显示宽高（不阻塞导航）。
+     *
+     * 只修当前这一条的话，切到下一集仍会按加入队列时的旧快照先横一下。
+     * 写回前比对队列引用，期间用户换了队列（切目录、清空重排）就直接丢弃结果。
+     */
+    private fun correctQueueSizesAsync() {
+        scope.launch(Dispatchers.IO) {
+            val snapshot = _queue.value
+            if (snapshot.size <= 1) return@launch
+            var changed = false
+            val fixed = snapshot.mapIndexed { i, item ->
+                if (i >= QUEUE_SIZE_PROBE_LIMIT || item.source != MediaSource.LOCAL) {
+                    return@mapIndexed item
+                }
+                val size = probeDisplaySize(item) ?: return@mapIndexed item
+                if (size.first == item.width && size.second == item.height) {
+                    item
+                } else {
+                    changed = true
+                    item.copy(width = size.first, height = size.second)
+                }
+            }
+            if (changed && _queue.value === snapshot) {
+                _queue.value = fixed
+                persistQueue()
+            }
         }
     }
 
@@ -2386,27 +2670,43 @@ object Playback {
      * 真正的打不开仍由播放页的错误态接管，不让正常视频卡在点击上。
      */
     private suspend fun missingReasonForNavigation(item: VideoItem): String? = when (item.source) {
+        // 文案与「在文件夹中显示」「加入列表」逐字一致：同一个事实不该有两句话。
+        // 以前这里是「文件已不存在」、历史页是「原文件已不存在」，用户会怀疑
+        // 两者说的不是同一件事。
         MediaSource.LOCAL -> withContext(Dispatchers.IO) {
-            if (localItemExists(item)) null else "文件已不存在"
+            if (localItemExists(item)) null else "${item.fileName} 已删除"
         }
 
         MediaSource.SMB -> withContext(Dispatchers.IO) {
-            val server = serverFor(item) ?: return@withContext "所属网络位置已移除"
+            val server = serverFor(item) ?: return@withContext "${item.fileName} 所属网络位置已移除"
             // 已知凭据失效时不要进播放页再失败；与历史「加入列表 / 在文件夹中显示」
             // 共用同一条记录，重新保存账号密码后立即恢复可播。
             if (SmbClient.knownAuthFailure(server.id) != null) {
-                return@withContext "网络凭据未通过验证"
+                return@withContext "${item.fileName} 的网络凭据未通过验证"
             }
             when (val probe = SmbClient.probeBounded(server, item.uri)) {
-                // 判断不了（超时）就照常播，错误交给播放页
-                null -> null
+                // 超时不再放行。
+                //
+                // 以前这里是 null（「判断不了就照常播，错误交给播放页」）。实际效果是：
+                // 用户点一条服务器关机 / 网络半死的记录，列表页先白等 2.5 秒，进了播放页
+                // 黑屏再等 3 秒建连，最后才报错 —— 同一段等待做两次，还多赔一次进出
+                // 播放页。预检的职责就是回答「现在能不能打开」，答不出来本身就是答案。
+                //
+                // 顺手作废连接池：超时的那条 TCP 多半已经是半开的，而本机 socket 仍是
+                // ESTABLISHED、isAlive 照样 true。不丢的话，下一次点击还会复用它、
+                // 再白等一次超时 —— Wi-Fi 切换后「怎么点都打不开」就是这么来的。
+                null -> {
+                    SmbClient.dropConnections(server.id)
+                    // 文案给的是「接下来能做什么」（查网络或服务器），不是只报一个超时。
+                    "连接「${server.name}」超时，请检查网络或服务器状态"
+                }
                 else -> probe.exceptionOrNull()?.let { t ->
                     if (SmbErrors.isNotFound(t)) {
                         // 列表缓存里还留着这条幽灵记录：作废父目录，退回列表时会重列
                         SmbClient.forgetParentDir(server, item.uri)
-                        "服务器上的文件已不存在"
+                        "${item.fileName} 已删除"
                     } else {
-                        SmbErrors.describe(server, t)
+                        "${item.fileName}：${SmbErrors.describe(server, t)}"
                     }
                 }
             }
@@ -2415,19 +2715,11 @@ object Playback {
         MediaSource.STREAM -> null
     }
 
-    private fun localItemExists(item: VideoItem): Boolean {
-        val live = localEntryFor(item)
-        live.localPath?.takeIf { it.isNotBlank() }?.let { return File(it).canRead() }
-        val uri = runCatching { Uri.parse(live.uri) }.getOrNull() ?: return false
-        return when (uri.scheme) {
-            "content" -> runCatching {
-                app.contentResolver.openFileDescriptor(uri, "r")?.use { }
-            }.getOrNull() != null
-
-            "file" -> File(uri.path.orEmpty()).canRead()
-            else -> false
-        }
-    }
+    private fun localItemExists(item: VideoItem): Boolean =
+        // 与「在文件夹中显示」「加入列表」共用同一个判定：能打开才算在。
+        // 以前这里自己写了一套（localEntryFor + canRead / content uri），
+        // 和历史页的 File.exists() 对不上，同一条记录两种结论。
+        localRepo?.isAlive(item) ?: false
 
     /** 读取观看历史里的续播点；看到结尾（剩不到 5 秒）就当已看完，下次从头播。 */
     private fun resumePositionOf(item: VideoItem): Long {
@@ -2797,6 +3089,9 @@ object Playback {
         if (!sameItem) {
             _abRepeat.value = null
             resetUserTransform()
+            // 上一集的字幕 cue 形态结论也属于"那一集"：ASS 那集判过位图之后，
+            // 不解掉会把下一集的内嵌 SRT 也一起置灰（用户看到「一会灰一会正常」）。
+            resetCueKind()
         }
 
         recordHistory(force = true)
@@ -2854,12 +3149,27 @@ object Playback {
             // 不被 STATE_IDLE 清掉，保证任何等待都有加载提示。
             preparing = !soft,
             scaleMode = prev.scaleMode,
+            // 换片（不是重开同一视频）就回到自动朝向：手动横屏/竖屏属于"这一条"，
+            // 不能带到下一集。这一句是「竖屏视频被强制横屏」的结构性修复 ——
+            // 以前朝向记在播放页的局部状态里，换集时它不会重置。
+            orientationLock = if (sameItem) prev.orientationLock else 0,
             // 换集保留本列表倍速，换列表（setQueue）才会把它清回 1×
             playbackRate = if (sameItem) prev.playbackRate else sessionRate,
             hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
             backgroundAudio = if (sameItem) prev.backgroundAudio else false,
-            videoWidth = if (sameItem) prev.videoWidth else 0,
-            videoHeight = if (sameItem) prev.videoHeight else 0,
+            // 起播前就用**已知的显示尺寸**播种，而不是一律归零。
+            //
+            // 归零的后果在真机上很具体（VID_20260924_083110.mp4 实测）：
+            // 播放页拿不到尺寸就退回「跟随窗口朝向」，于是先在竖屏窗口里把 Surface
+            // 按 1920x1080 建出来；解码器随后报 1080x1920，页面才发现该竖着放，
+            // 重排一次并把 Surface 重建到 1080x1920。日志就是
+            //   Surface 就位 view=1920x1080 → 视频尺寸 1080x1920 → Surface 就位 view=1080x1920
+            // 用户看到的是「一会横一会竖、竖向播放」。
+            //
+            // 条目自带尺寸来自 MediaStore（已按旋转角换回显示宽高），起播前就准确；
+            // 解码器首帧到达后由 onVideoSizeChanged 覆盖成真实值，有偏差也能纠回来。
+            videoWidth = if (sameItem) prev.videoWidth else item.width,
+            videoHeight = if (sameItem) prev.videoHeight else item.height,
             rendererName = prev.rendererName,
             // 起播就是「要播」：网络片源要连服务器、读片头，这段等待里如果把 playing
             // 置成 false，控制条会先画成「待播放」，等首帧到了才切成暂停图标 ——
@@ -3471,6 +3781,18 @@ object Playback {
     private var pendingSeekGeomFix = false
 
     fun seekBy(deltaMs: Long) = seekTo(positionMs.value + deltaMs)
+
+    /**
+     * 手动朝向：0 自动 / 1 横屏 / 2 竖屏。
+     *
+     * 只改状态，真正的 `requestedOrientation` 仍由播放页写入 —— 那里才持有 Activity
+     * 与系统栏/小窗的判断。分成两段是为了让「换片自动复位」发生在数据层，界面层
+     * 只负责跟随，不再自己维护一份会串味的副本。
+     */
+    fun setOrientationLock(mode: Int) {
+        val v = mode.coerceIn(0, 2)
+        if (_state.value.orientationLock != v) _state.update { it.copy(orientationLock = v) }
+    }
 
     fun cycleScale() {
         val next = (_state.value.scaleMode + 1) % scaleModes.size
@@ -4186,6 +4508,8 @@ object Playback {
             _subtitleShiftMs.value = 0L
         }
         subtitleUserDisabled = id < 0
+        // 换轨 = 换一条字幕渲染路径，上一条轨的 cue 形态结论必须作废
+        resetCueKind()
         applyTrackOverride(C.TRACK_TYPE_TEXT, id, subtitleTrackIdMap)
         _state.update { it.copy(activeSubtitleId = id, subtitlesEnabled = id >= 0) }
         refreshSubtitleTracks()
@@ -4201,6 +4525,7 @@ object Playback {
         forcedSubtitle = null
         forcedSubtitleName = null
         subtitleUserDisabled = true
+        resetCueKind()
         resetSubtitleShift()
         _state.update {
             it.copy(activeSubtitleId = -1, subtitlesEnabled = false, autoSubtitleName = null)
@@ -4219,15 +4544,31 @@ object Playback {
         // 「没有字幕 / 延迟按钮全灰」—— 用户刚调过延迟就会以为字幕被弄丢了。
         if (liveSubtitleActive) {
             _state.update {
-                it.copy(hasSubtitles = true, subtitlesEnabled = true, subtitleAdjustable = true)
+                it.copy(
+                    hasSubtitles = true,
+                    subtitlesEnabled = true,
+                    subtitleAdjustable = true,
+                    subtitleEdgeAdjustable = true,
+                )
             }
             return
         }
         val activeId = list.firstOrNull { it.selected }?.id ?: -1
         // 当前字幕是否可调样式：没有选中轨时按可调处理（面板本身会收起），
         // 选中图形字幕时置灰四项并在面板内说明原因。
-        val adjustable = list.firstOrNull { it.selected }?.adjustable ?: true
+        val activeTrack = list.firstOrNull { it.selected }
+        val adjustable = activeTrack?.adjustable ?: true
+        // 描边比其它三项更严：ASS/SSA 的字号颜色能调，描边由 cue 自带样式决定。
+        val edgeAdjustable = activeTrack?.edgesAdjustable ?: true
         trackAdjustable = adjustable
+        trackEdgesAdjustable = edgeAdjustable
+        // cue 形态的结论如果来自另一条轨（或来自"轨道还没选出来"的占位），就作废。
+        // 这一句是「描述」与「实际」对齐的关键：轨道列表每次刷新都会走到这里，
+        // 换轨后立刻按新轨的 MIME 重判，不必等第一句字幕出现才更新置灰状态。
+        if (bitmapCueSeen && activeId >= 0 && cueKindTrackId != activeId) {
+            bitmapCueSeen = false
+            cueKindTrackId = activeId
+        }
         _state.update {
             it.copy(
                 activeSubtitleId = activeId,
@@ -4235,6 +4576,7 @@ object Playback {
                 hasSubtitles = list.any { it.supported },
                 subtitlesEnabled = activeId >= 0,
                 subtitleAdjustable = adjustable && !bitmapCueSeen,
+                subtitleEdgeAdjustable = edgeAdjustable && !bitmapCueSeen,
             )
         }
         if (list.isNotEmpty()) {
@@ -4272,13 +4614,29 @@ object Playback {
                 // 内嵌 SubRip / SSA 的文本 cue 走的是 SubtitleView，字号和颜色都生效，
                 // 不能因为「由片源携带」就整组置灰 —— 那样会把本来能调的也锁死。
                 val adjustable = type != C.TRACK_TYPE_TEXT || !isGraphicSubtitle(format)
+                // 描边单独判：ASS/SSA 即使字号、颜色能调，描边也来自 cue 自带的
+                // SsaStyle，切「无 / 描边 / 阴影」画面不变。上一版把它跟着
+                // adjustable 一起放开，用户点了几次发现没效果 —— 比置灰更糟。
+                // 描边**初始一律放开**，靠真实观测收紧。
+                //
+                // 之前这里用 `!looksLikeAss(format)` 按 MIME 猜：只要 codecs 里带 ssa/ass
+                // 就先置灰。问题是这条判据只能看"片源标什么"，看不出"我们实际走哪条
+                // 渲染路径" —— 同一个 ASS 文件，有的走 libass 位图（描边无效）、
+                // 有的仍由 SubtitleView 排版（描边有效），猜错就会出现
+                // 「明明能调却被灰掉」或「能点但没反应」两个方向的错。
+                 //
+                // 现在改成：初始放开 → 观测到位图 cue 就收紧（见 syncSubtitleAdjustable
+                 // 的 assFamily 分支）→ 换轨/换片时重新放开再观测。
+                 // 观感上"打开面板那一刻可能还没收到 cue"，但只需等第一句字幕，
+                 // 而猜错是永久错的。
+                val edgesAdjustable = type != C.TRACK_TYPE_TEXT || adjustable
                 if (type == C.TRACK_TYPE_TEXT) {
                     // 排查「调了没反应」用：mime / codecs 就是判定的全部输入，
                     // 打出来才能区分「片源是 ASS（libass 接管）」还是「SRT（文本 cue）」
                     Log.i(
                         TAG,
                         "文字轨[$id] mime=${format.sampleMimeType} codecs=${format.codecs}" +
-                            " 可调=$adjustable",
+                            " 可调=$adjustable 描边可调=$edgesAdjustable",
                     )
                 }
                 result += SubtitleTrack(
@@ -4287,6 +4645,7 @@ object Playback {
                     selected = selected,
                     supported = supported,
                     adjustable = adjustable,
+                    edgesAdjustable = edgesAdjustable,
                 )
                 map[id] = group.mediaTrackGroup to i
                 id++
@@ -4317,6 +4676,23 @@ object Playback {
     private fun isExternalSubtitle(format: Format): Boolean =
         format.id?.toIntOrNull()?.let { it >= EXTERNAL_SUBTITLE_ID_BASE } == true
 
+    /**
+     * 是不是**真·图形字幕**（逐帧图片，没有文字层）。
+     *
+     * 只有 PGS / VobSub / DVB 这三种：它们的 cue 本身就是位图，字号、颜色、描边、
+     * 位置全部烘焙在像素里，任何播放器都改不了 —— 四项一起置灰是对的。
+     *
+     * **ASS / SSA 不算**。这是之前最要命的一处误判：
+     * 旧实现把 `TEXT_SSA` 和 `"ssa"/"ass"` 子串都算进图形字幕，于是"模范出租车"
+     * 这类多轨片源里，只要当前选的是 ASS 轨，字号 / 颜色 / 描边 / 位置**四项全灰**；
+     * 用户切到同一文件里的 SRT 轨（轨[1]，`application/x-subrip`）四项又能调 ——
+     * 观感就是「有的视频能调、有的不能，像被一棒子打死」。
+     *
+     * 实际上 ASS 走 libass 的 CUES 模式时，字幕是**我们**用 SubtitleView 排版的
+     * （见 [applyCaptionStyle]，`setApplyEmbeddedStyles(false)` 已显式关掉内嵌样式），
+     * 字号和颜色确实生效；只有描边被 cue 自带的 SsaStyle 接管。
+     * 所以 ASS 要「字号/颜色/位置可调、仅描边置灰」，这一档由 [looksLikeAss] 表达。
+     */
     private fun isGraphicSubtitle(format: Format): Boolean {
         val mime = format.sampleMimeType ?: return false
         val codec = format.codecs.orEmpty()
@@ -4326,16 +4702,54 @@ object Playback {
         val raw = if (mime == MimeTypes.APPLICATION_MEDIA3_CUES) codec else mime
         if (raw == MimeTypes.APPLICATION_PGS ||
             raw == MimeTypes.APPLICATION_VOBSUB ||
-            raw == MimeTypes.APPLICATION_DVBSUBS ||
-            raw == MimeTypes.TEXT_SSA
+            raw == MimeTypes.APPLICATION_DVBSUBS
         ) {
             return true
         }
         val lowered = codec.lowercase()
-        // ass-media 的解析器也可能把原始 MIME 写成 "text/x-ass" / "ass"；
-        // 这些 cue 同样是 libass 画好的位图，不能只认 "ssa" 就放行。
-        return "pgs" in lowered || "vobsub" in lowered || "dvbsub" in lowered ||
-            "ssa" in lowered || "ass" in lowered
+        // 只认图形字幕家族的标识；SSA/ASS 交给 [looksLikeAss] 单独处理
+        return "pgs" in lowered || "vobsub" in lowered || "dvbsub" in lowered
+    }
+
+    /**
+     * 是不是 ASS / SSA 字幕（不管它现在被标成什么 MIME）。
+     *
+     * 走 libass 的 CUES 模式后，`Format.sampleMimeType` 会变成
+     * `application/x-media3-cues`，原始格式缩进 `codecs`，个别片源连 codecs 都是
+     * "cues"。所以 mime 与 codecs 两处一起看，任一带 ssa / substation / x-ass
+     * 就认作 ASS 家族。
+     *
+     * 只用来决定「描边」这一行开不开：字号与颜色在这类字幕上是真能调的
+     * （CUES 模式下文字由我们排版），只有描边被 cue 的 SsaStyle 接管。
+     */
+    private fun looksLikeAss(format: Format): Boolean {
+        // 只认明确的 ASS / SSA 标识。
+        //
+        // 旧实现里有一条 `/ass` 子串匹配，看起来"更宽容"，实际会误伤：
+        // Media3 的 cue MIME 是 `application/x-media3-cues`，codecs 字段可能被写成
+        // `application/x-subrip`、`text/vtt`，甚至某些片源给 `ttml` —— 这些串里都可能
+        // 出现连续字符，一旦被当成 ASS，「描边」这一行就会被无理由置灰，
+        // 而画面上的描边其实是可调的（用户看到的正是"明明能调，偏说不能"）。
+        // 现在只接受语义明确的三种写法：规范 MIME、x-ass、以及 ssa/substation。
+        val values = listOfNotNull(format.sampleMimeType, format.codecs).map { it.lowercase() }
+        if (values.any { v ->
+                v == "ass" || v == "ssa" ||
+                    v == "text/x-ssa" || v == "text/x-ass" ||
+                    v == "application/x-ass" || v == "application/x-ssa" ||
+                    "substation" in v
+            }
+        ) {
+            return true
+        }
+        // 再一层：ASS/SSA 提取器会把「[Script Info]」「[V4+ Styles]」这类头部
+        // 放进 initializationData。有些片源的 MIME 已经被改写成 cues、codecs 也丢了，
+        // 只剩这里还能认出是 ASS。
+        return format.initializationData.any { bytes ->
+            val head = runCatching {
+                String(bytes, 0, minOf(bytes.size, 512), Charsets.UTF_8)
+            }.getOrDefault("")
+            "Script Info" in head || "[V4+ Styles]" in head || "[V4 Styles]" in head
+        }
     }
 
     private fun applyTrackOverride(type: Int, id: Int, map: Map<Int, Pair<TrackGroup, Int>>) {        val p = player ?: return
@@ -4688,18 +5102,45 @@ object Playback {
             // 横屏视频就当场转一次竖屏再转回来 —— 用户看到的是「调个字幕屏幕闪一下方向」。
             // 尺寸未知的回调直接忽略，保留上一次的已知尺寸。
             if (videoSize.width <= 0 || videoSize.height <= 0) return
-            val sizeChanged = _state.value.videoWidth != videoSize.width ||
-                _state.value.videoHeight != videoSize.height
+            // 解码器报的是**编码尺寸**，旋转角单独放在 unappliedRotationDegrees 里。
+            // SurfaceView 输出不会替我们转画面，所以竖屏视频（1920×1080 + 旋转 90°）
+            // 会一直以「宽 > 高」的形式回调 —— 播放页据此判方向，就成了
+            // 「竖屏视频先横屏、再靠别的信号转回竖屏」。
+            // 起播前虽然在数据层读过旋转角，但首帧一到这里的原始尺寸又把状态盖掉，
+            // 这就是前两轮修了数据层、真机仍然先横的原因。
+            val swap = videoSize.unappliedRotationDegrees % 180 != 0
+            var displayWidth = if (swap) videoSize.height else videoSize.width
+            var displayHeight = if (swap) videoSize.width else videoSize.height
+            // 还有一种解码器把旋转做进了 Surface transform：unapplied 是 0，宽高却仍
+            // 按编码尺寸报。此时只要「条目在起播前从文件读到的显示尺寸」与回调方向
+            // 相反，就以后者为准 —— 那是 MediaMetadataRetriever 根据 ROTATION 算的，
+            // 比「解码器报的原始尺寸」更接近屏幕上看到的方向。
+            if (!swap) {
+                val item = _state.value.item
+                if (item != null && item.width > 0 && item.height > 0 &&
+                    (item.height > item.width) != (displayHeight > displayWidth)
+                ) {
+                    displayWidth = item.width
+                    displayHeight = item.height
+                }
+            }
+            Log.i(
+                TAG,
+                "视频尺寸：回调 ${videoSize.width}x${videoSize.height}" +
+                    " rotation=${videoSize.unappliedRotationDegrees} → 显示 ${displayWidth}x$displayHeight",
+            )
+            val sizeChanged = _state.value.videoWidth != displayWidth ||
+                _state.value.videoHeight != displayHeight
             _state.update {
                 it.copy(
-                    videoWidth = videoSize.width,
-                    videoHeight = videoSize.height,
+                    videoWidth = displayWidth,
+                    videoHeight = displayHeight,
                 )
             }
             // 把真实分辨率记进缩略图缓存：网络视频列目录拿不到宽高，
             // 信息页/详情弹窗此前一直显示「未知」。这份缓存落盘，杀进程后仍有效。
             _state.value.item?.let { item ->
-                Thumbnails.rememberSize(app, item, videoSize.width, videoSize.height)
+                Thumbnails.rememberSize(app, item, displayWidth, displayHeight)
             }
             // 宽高比更新会改变比例框的测量结果，跟容器尺寸变化同样需要重测一次
             requestVideoRelayout()

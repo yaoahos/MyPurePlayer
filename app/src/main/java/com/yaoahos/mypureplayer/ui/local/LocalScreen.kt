@@ -1163,12 +1163,10 @@ fun LocalScreen(
                 pendingAdd = null
                 if (targetId.isEmpty()) {
                     Playback.addToQueue(items)
-                    Notice.success("已加入「正在播放」${items.size} 个视频")
+                    Notice.queueAdd(items.size)
                 } else {
                     scope.launch {
-                        val n = Graph.playlists.addVideos(targetId, items)
-                        if (n > 0) Notice.success("已加入「$name」$n 个视频")
-                        else Notice.error("「$name」没有新增视频")
+                        Notice.playlistAdd(name, Graph.playlists.addVideos(targetId, items))
                     }
                 }
             },

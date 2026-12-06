@@ -73,7 +73,7 @@ fun ConfirmDialog(
         return
     }
     AlertDialog(
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         // 玻璃底：与全站弹窗同一套渐变面板；容器色必须透明，否则会盖住这层渐变
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         tonalElevation = 0.dp,
@@ -138,7 +138,7 @@ private fun ConfirmBody(
                 }
                 // 与其它弹窗统一为首页渐变面板：淡底色 + 上亮下暗描边 + 轻投影，
                 // 不再用平涂的 panelStrong。elevation 保持轻，避免首帧大范围模糊。
-                .appDialogSurface(RoundedCornerShape(26.dp), elevation = 6.dp),
+                .appDialogSurface(RoundedCornerShape(PageMetrics.PanelRadius), elevation = 6.dp),
         ) {
             Column(Modifier.padding(top = 24.dp, start = 24.dp, end = 24.dp, bottom = 12.dp)) {
                 Text(title, style = MaterialTheme.typography.headlineSmall)

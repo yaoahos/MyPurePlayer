@@ -174,11 +174,14 @@ fun NetworkScreen(navController: NavHostController) {
     fun openServer(server: SmbServer) {
         // 600ms 的转场闸门内的连点：转场正在进行，不需要任何提示。
         if (navigationPending || probingServer) return
-        // 断网时不让进：进去也只能看到错误态，不如在门口直接说清楚。
-        if (!com.yaoahos.mypureplayer.data.NetworkState.hasLan()) {
-            Alerts.error("当前未连接局域网，无法访问网络共享", Alerts.Title.NETWORK)
-            return
-        }
+        // 门口就把两种不可达挡掉：没有局域网链路（含「只有 VPN、没有 Wi-Fi」），
+        // 或服务器不在当前网段。进去也只能看到错误态，不如在这里直接说清楚。
+        com.yaoahos.mypureplayer.data.NetworkState
+            .unreachableReason(server.name, server.host)
+            ?.let { reason ->
+                Alerts.error(reason, Alerts.Title.NETWORK)
+                return
+            }
         navigationPending = true
         fun go() = navController.navigateOnce(Routes.smb(server.id, server.rootPath))
         if (SmbClient.cachedList(server, server.rootPath) != null) {

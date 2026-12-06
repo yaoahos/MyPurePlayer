@@ -3,8 +3,13 @@ package com.yaoahos.mypureplayer.ui
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.IssueText
+import com.yaoahos.mypureplayer.data.LanMismatchException
 import com.yaoahos.mypureplayer.data.MediaSource
+import com.yaoahos.mypureplayer.data.NetworkState
+import com.yaoahos.mypureplayer.data.NoLanException
 import com.yaoahos.mypureplayer.data.SmbClient
+import com.yaoahos.mypureplayer.data.SmbErrors
 import com.yaoahos.mypureplayer.data.SmbPath
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.ui.components.Alerts
@@ -41,7 +46,9 @@ object FileLocation {
      */
     fun unavailableReason(item: VideoItem): String? = when (item.source) {
         MediaSource.LOCAL ->
-            if (localGone(item)) "${item.fileName} 的原文件已不存在" else null
+            // 文案直接说「已删除」：之前写「原文件已不存在」，用户看到的第一反应是
+            // 「不存在和删除了是不是两回事」，还得再确认一次。结论就是没了。
+            if (localGone(item)) "${item.fileName} 已删除" else null
 
         MediaSource.SMB -> {
             val server = Graph.servers.forSmbItem(item.serverId, item.uri)
@@ -69,11 +76,14 @@ object FileLocation {
      * 历史 / 播放列表里的记录只存路径，文件可能被别的应用删掉、被清理软件扫走、
      * 或者整张卡拔了。**任何操作动手之前都要先问一句**：不查的话，用户会看到
      * 「加入列表成功」，点播放才发现根本没有这个文件。
+     *
+     * 判定统一交给 [LocalVideoRepo.isAlive]：能打开才算在。以前这里用
+     * `File.exists()`、播放那边用 `canRead()` / content uri，同一条记录会得出
+     * 两种结论 —— 用户看到「播放说已删除、加入列表却成功」。
      */
     fun localGone(item: VideoItem): Boolean {
         if (item.source != MediaSource.LOCAL) return false
-        val path = item.localPath
-        return path.isNullOrBlank() || !java.io.File(path).exists()
+        return !Graph.local.isAlive(item)
     }
 
     /**
@@ -99,24 +109,223 @@ object FileLocation {
             item.fileName.equals(focus, true)
     }
 
+    /**
+     * 动手前的一次真实检查：返回不可达的原因，null 表示可以继续。
+     *
+     * [unavailableReason] 只看配置与路径，回答的是「这条记录还有没有归属」；这里再往下
+     * 走一步，确认目标此刻真的还在 —— 网络条目列一次目录（`SmbClient.list` 自带缓存，
+     * 刚浏览/刚播过就不会再连服务器），目录打不开、或列表里已经找不到这个文件，都算失效。
+     *
+     * 之所以要「先查再跳」：以前点「在文件夹中显示」直接进目录，进去才由目录页报
+     * 「列目录失败」或显示一个空文件夹，用户白跑一趟还分不清是网络问题还是文件没了。
+     * 本地只补一项文件夹归属检查（媒体库按 bucket 归类，bucket 号为空就无处可去）。
+     */
+    suspend fun verify(item: VideoItem): String? {
+        unavailableReason(item)?.let { return it }
+        return when (item.source) {
+            MediaSource.LOCAL ->
+                if (item.folderKey.isBlank()) "${item.fileName} 缺少所在文件夹的信息" else null
+
+            MediaSource.SMB -> {
+                val server = Graph.servers.forSmbItem(item.serverId, item.uri)
+                    ?: return "${item.fileName} 所属网络位置已移除"
+                val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
+                if (folder.isBlank()) return "${item.fileName} 没有可用的目录信息"
+                val entries = runCatching { SmbClient.list(server, folder) }.getOrElse { e ->
+                    // 打不开目录时也要说清是谁的问题：只写「无法访问该目录」，
+                    // 用户不知道是哪一条记录，还得回头再找一遍。
+                    return if (e is NoLanException) {
+                        "${item.fileName}：当前没有连接局域网"
+                    } else {
+                        "${item.fileName}：${SmbErrors.describe(server, e)}"
+                    }
+                }
+                val present = SmbClient.toVideoItems(server, entries, folder)
+                    .any { it.id == item.id || matches(it, focusKeyOf(item)) }
+                // 目录能列出、里面没有它 —— 就是被删了。以前写「已不在该目录」，
+                // 用户以为是记录和目录对不上，实际文件已经没了。
+                if (present) null else "${item.fileName} 已删除"
+            }
+
+            MediaSource.STREAM -> null
+        }
+    }
+
+    /**
+     * 只看内存缓存的快速判定，供「批量加入列表」这种不适合逐条联网的场合使用。
+     *
+     * 与 [verify] 的区别：缓存里没有这份目录列表时**放行**（当作未知），不主动连服务器。
+     * 理由是一次加入可能带几十条，逐条列目录会把界面拖住几十秒；而刚刚浏览过、
+     * 刚播过的目录几乎一定在缓存里（5 分钟内），足以挡住「文件刚被删、马上加入」的场景。
+     */
+    fun unavailableInCache(item: VideoItem): String? {
+        unavailableReason(item)?.let { return it }
+        if (item.source != MediaSource.SMB) return null
+        val server = Graph.servers.forSmbItem(item.serverId, item.uri) ?: return null
+        // 网络不通时不必再查缓存：**加入列表本身不需要联网，但加入后一定播不了**。
+        // 以前这里只看目录缓存，断网时缓存还在，于是「网络视频能被加进列表，
+        // 点开却报超时」。与起播预检用同一口径，两个动作给出同一个结论。
+        // 判定是纯本机的（读 LinkProperties），不联网，批量也不会卡。
+        NetworkState.unreachableReason(server.name, server.host)?.let { return it }
+        val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
+        if (folder.isBlank()) return null
+        val entries = SmbClient.cachedList(server, folder) ?: return null
+        val present = SmbClient.toVideoItems(server, entries, folder)
+            .any { it.id == item.id || matches(it, focusKeyOf(item)) }
+        return if (present) null else "${item.fileName} 已删除"
+    }
+
+    /**
+     * 批量加入列表前的**真实**校验：返回每条的失败原因（null = 可以加入）。
+     *
+     * 为什么不能只查缓存：[unavailableInCache] 在「这份目录没缓存」时是放行的（当作未知），
+     * 于是 Wi-Fi 正常、但刚在 NAS 上删掉文件、应用这边还没重新列过目录时，条目照样
+     * 能加进播放列表 —— 用户点开才发现没了，且过程中**没有任何提示**。
+     * 这条路径以前为了不卡界面而选择"宁可放过"，代价正好落在这类场景上。
+     *
+     * 现在的做法：**按目录分组，每个目录只真实列一次**（force 绕过 5 分钟缓存）。
+     * 一次加入通常来自同一个目录，代价就是一次列目录的网络往返；跨多个目录时最多
+     * 每目录一次，仍然远小于「逐条探测」。调用方应同时显示进度提示。
+     *
+     * 目录列不出来（服务器关机、超时）时把原因给这一组的每一条：用户至少知道
+     * 现在加不进去，而不是加进去一堆打不开的东西。
+     */
+    suspend fun verifyBatch(items: List<VideoItem>): Map<VideoItem, String> {
+        val out = HashMap<VideoItem, String>()
+        // 先做零成本判定：配置层（服务器移除、越界）、网络层（断网、网段不符）、本地文件。
+        val rest = ArrayList<VideoItem>()
+        items.forEach { item ->
+            val quick = unavailableReason(item) ?: networkOnlyReason(item)
+            if (quick != null) out[item] = quick else rest += item
+        }
+        if (rest.isEmpty()) return out
+
+        // 本地条目：真的去打开一次（isAlive 已经是唯一口径）。
+        rest.filter { it.source == MediaSource.LOCAL }.forEach { item ->
+            if (localGone(item)) out[item] = IssueText.gone(item.fileName)
+        }
+
+        // 网络条目：按「服务器 + 目录」分组，每组列一次。
+        rest.filter { it.source == MediaSource.SMB }
+            .groupBy { item ->
+                val server = Graph.servers.forSmbItemWithin(item.serverId, item.uri, item.folderKey)
+                val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
+                (server?.id ?: -1L) to folder
+            }
+            .forEach { (groupKey, group) ->
+                val (serverId, folder) = groupKey
+                val server = group.firstNotNullOfOrNull { item ->
+                    Graph.servers.forSmbItemWithin(item.serverId, item.uri, item.folderKey)
+                }
+                if (server == null || serverId < 0L) {
+                    group.forEach { out[it] = IssueText.serverRemoved(it.fileName) }
+                    return@forEach
+                }
+                if (folder.isBlank()) {
+                    group.forEach { out[it] = IssueText.noDirInfo(it.fileName) }
+                    return@forEach
+                }
+                val entries = runCatching { SmbClient.list(server, folder, force = true) }
+                    .getOrElse { e ->
+                        // 缺共享名 / 越界等已经在前面的零成本判定里拦掉了，走到这里
+                        // 基本都是网络类失败：整组给同一个原因（网络问题不属于某一条）。
+                        val reason = if (e is NoLanException) {
+                            IssueText.noLan(server.name)
+                        } else if (e is LanMismatchException) {
+                            IssueText.notInLan(server.name)
+                        } else {
+                            SmbErrors.describe(server, e)
+                        }
+                        group.forEach { out[it] = reason }
+                        return@forEach
+                    }
+                val present = SmbClient.toVideoItems(server, entries, folder)
+                val ids = present.mapTo(HashSet()) { it.id }
+                val keys = present.mapTo(HashSet()) { focusKeyOf(it).lowercase() }
+                group.forEach { item ->
+                    val hit = item.id in ids ||
+                        focusKeyOf(item).takeIf { it.isNotBlank() }?.lowercase()?.let {
+                            it in keys || present.any { p -> matches(p, focusKeyOf(item)) }
+                        } == true
+                    if (!hit) out[item] = IssueText.gone(item.fileName)
+                }
+            }
+        return out
+    }
+
+    /**
+     * 只看网络可达性（不发请求）：断网、或服务器不在当前网段。
+     *
+     * 单独抽出来是因为加入列表、起播、目录页三处都要用同一句话，
+     * 而它们各自对「还有没有别的毛病」的关心程度不同。
+     */
+    fun networkOnlyReason(item: VideoItem): String? {
+        if (item.source != MediaSource.SMB) return null
+        val server = Graph.servers.forSmbItem(item.serverId, item.uri) ?: return null
+        return NetworkState.unreachableReason(server.name, server.host)
+    }
+
+    /**
+     * 一句原因该配哪个弹窗标题。
+     *
+     * 以前每处调用自己 if/else 猜：`reason.contains("Wi-Fi")||contains("局域网")` 命中
+     * 网络类，其余条目只要来源是 SMB 就给「网络位置无法访问」—— 于是「〈文件名〉已删除」
+     * 被配上了「网络位置无法访问」，标题和正文互相打脸（真机上就是这样弹的）。
+     *
+     * 标题存在的意义是让人一眼知道该做什么，所以按**原因语义**判，而不是按条目来源：
+     *  - 与网络有关（网段、连接、超时、凭据）→ NETWORK / LOCATION；
+     *  - 文件本身没了 / 缺目录信息 → FILE；
+     *  - 其余 → OPERATION。
+     */
+    fun titleFor(reason: String, item: VideoItem?): String = when {
+        reason.contains(IssueText.GONE_SHORT) ||
+            reason.contains("已删除") ||
+            reason.contains("缺少") ||
+            reason.contains("没有可用的目录") ||
+            reason.contains("已不在当前共享目录内") -> Alerts.Title.FILE
+
+        reason.contains("Wi-Fi") ||
+            reason.contains("局域网") ||
+            reason.contains("凭据") ||
+            reason.contains("超时") ||
+            reason.contains("无法连接") ||
+            reason.contains("网络不通") -> Alerts.Title.NETWORK
+
+        item?.source == MediaSource.SMB -> Alerts.Title.LOCATION
+        else -> Alerts.Title.OPERATION
+    }
+
     fun open(navController: NavHostController, item: VideoItem) {
         // 一律先判可用性再跳：以前 SMB 走顶部提示条、本地走弹窗，同一个动作两种反馈；
         // 而且调用方可能没经过 available() 就进来（例如直接点详情里的入口）。
         val reason = unavailableReason(item)
         if (reason != null) {
-            Alerts.error(
-                reason,
-                if (item.source == MediaSource.LOCAL) Alerts.Title.FILE else Alerts.Title.LOCATION,
-            )
+            Alerts.error(reason, titleFor(reason, item))
             return
         }
         // 统一只做两件事：算好「垫底标签页 + 从外到内的目录目的地链」，然后共用一段压栈。
         // 返回时全交给 NavHost 逐级 pop；本地链长 1、网络链长 N，机制完全一致。
         val (tabRoute, folderChain) = when (item.source) {
             MediaSource.SMB -> {
-                val server = Graph.servers.forSmbItem(item.serverId, item.uri) ?: return
+                // 这几处以前是裸 return：条件不满足时点了毫无反应，用户以为按钮坏了。
+                // 能走到这里说明 unavailableReason 没拦住，但配置信息仍可能不全，
+                // 一律给一句明确的失败原因，不再静默退出。
+                val server = Graph.servers.forSmbItem(item.serverId, item.uri)
+                if (server == null) {
+                    Alerts.error(
+                        IssueText.serverRemoved(item.fileName),
+                        titleFor(IssueText.serverRemoved(item.fileName), item),
+                    )
+                    return
+                }
                 val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
-                if (folder.isBlank()) return
+                if (folder.isBlank()) {
+                    Alerts.error(
+                        IssueText.noDirInfo(item.fileName),
+                        titleFor(IssueText.noDirInfo(item.fileName), item),
+                    )
+                    return
+                }
                 // focus 带的是目标视频的稳定标识（uri / 真实路径 / 文件名），只有最深的
                 // 目标目录那一层需要高亮；中间的各级目录传空，避免返回时父目录也亮着。
                 val chain = SmbPath.chainFromRoot(server.rootPath, folder)
@@ -128,11 +337,20 @@ object FileLocation {
 
             MediaSource.LOCAL -> {
                 val folder = item.folderKey
-                if (folder.isBlank()) return
+                if (folder.isBlank()) {
+                    Alerts.error(
+                        IssueText.noFolder(item.fileName),
+                        titleFor(IssueText.noFolder(item.fileName), item),
+                    )
+                    return
+                }
                 Routes.LOCAL to listOf(Routes.localFolder(folder, focus = focusKeyOf(item)))
             }
 
-            MediaSource.STREAM -> return
+            MediaSource.STREAM -> {
+                Alerts.error("串流地址没有可定位的文件夹", Alerts.Title.LOCATION)
+                return
+            }
         }
 
         // 先把对应标签垫在栈底并把来源页剔掉，落点固定在该标签页。

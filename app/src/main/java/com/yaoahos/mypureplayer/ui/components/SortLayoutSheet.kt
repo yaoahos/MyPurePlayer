@@ -304,7 +304,10 @@ private fun TextIconToggle(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = Modifier.padding(horizontal = 2.dp),
+        // 不再加 2dp 水平留白：整块面板（标题、分隔线、分段按钮）都是同一个左缘，
+        // 只有这一排芯片多缩 2dp，第一个图标会比上面的标题向右探出一点。
+        // 按钮自带 40dp 的可点区，靠 spacedBy(4dp) 已经够分开。
+        modifier = Modifier,
     ) {
         FilledIconToggleButton(checked = selected, onCheckedChange = { onClick() }) {
             Icon(

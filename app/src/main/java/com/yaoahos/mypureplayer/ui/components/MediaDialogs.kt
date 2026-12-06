@@ -68,7 +68,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.focusProperties
@@ -108,7 +107,9 @@ fun MediaActionSheet(
     AdaptiveSheet(onDismiss = onDismiss) {
         Column(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+                // 与 ActionRow / ActionDivider 同一个左缘（24dp）：之前这里是 22dp，
+                // 标题比下面每一行都向左凸 2dp，看着像整块内容没摆正。
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
@@ -205,7 +206,8 @@ fun FolderActionSheet(
 ) {
     AdaptiveSheet(onDismiss = onDismiss) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+            // 与 ActionRow / ActionDivider 同左缘，理由同视频操作面板
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -278,7 +280,7 @@ fun FolderInfoDialog(
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.alertDialogGlassSurface(),
         tonalElevation = 0.dp,
@@ -474,12 +476,12 @@ fun SelectionMoreSheet(
     title: String = "更多操作",
 ) {
     AdaptiveSheet(onDismiss = onDismiss) {
-        // 之前这里没有水平内边距：AdaptiveSheet 只管整体宽度与底部留白，
-        // 于是标题与图标行贴着面板左边，和全站其它面板的 22dp 内缩明显不一致。
+        // 左缘统一 24dp：标题、图标、按压片从同一条竖线开始。
+        // 之前外层 22 + 行内 4 = 图标在 26dp，标题却在 22dp，缩进看不出规律。
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 22.dp)
+                .padding(horizontal = 24.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium)
@@ -498,7 +500,7 @@ fun SelectionMoreSheet(
                                 Modifier.glassPressable(role = Role.Button, onClick = action.onClick)
                             } else Modifier,
                         )
-                        .padding(vertical = 13.dp, horizontal = 4.dp),
+                        .padding(vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(action.icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
@@ -540,7 +542,7 @@ fun RenameDialog(
     }
 
     AlertDialog(
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.alertDialogGlassSurface(),
         tonalElevation = 0.dp,
@@ -598,7 +600,7 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
     val added = formatTime(item.dateAdded)
 
     AlertDialog(
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.alertDialogGlassSurface(),
         tonalElevation = 0.dp,
@@ -621,8 +623,10 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                 // 和时长一样做一次兜底读取，否则信息页永远是「未知」。
                 // 读缓存文件拿宽高是磁盘操作，不能在组合期同步做（SMB 条目还会触发读盘），
                 // 先给「未知」，拿到结果再刷新这一行
-                var size by remember(item.id) { mutableStateOf<Pair<Int, Int>?>(null) }
-                LaunchedEffect(item.id) {
+                // key 带 uri：后台迁移把历史里的本机中转地址改写成 smb:// 之后 id 不变、
+                // 地址变了，只按 id 记忆会继续拿旧地址去查分辨率（永远「未知」）。
+                var size by remember(item.id, item.uri) { mutableStateOf<Pair<Int, Int>?>(null) }
+                LaunchedEffect(item.id, item.uri) {
                     size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         Thumbnails.cachedSize(context, item)
                     }
@@ -721,7 +725,7 @@ fun DirPickerDialog(
     }
 
     AlertDialog(
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.alertDialogGlassSurface(),
         tonalElevation = 0.dp,
@@ -812,8 +816,9 @@ fun PlaylistTargetSheet(
     // 之前用贴底的 AdaptiveSheet，内容没有水平内边距，列表一路贴到屏幕左边；
     // GlassChoiceDialog 自带 0.86 宽 + 20dp 内边距，既不贴边也与其他弹窗材质一致。
     GlassChoiceDialog(title = "加入播放列表", onDismiss = onDismiss) {
-        Text("加入播放列表", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(8.dp))
+        // 标题只由 GlassChoiceDialog 画一次：这里原来又写了一句 headlineSmall 的
+        // 「加入播放列表」，于是弹窗里出现两个同名标题、字号还不一样，
+        // 看着像标题没对齐，其实是同一句话画了两遍。
         Text(
             "选择要把视频加入哪个列表",
             style = MaterialTheme.typography.bodySmall,
@@ -895,10 +900,9 @@ fun GlassChoiceRow(
                         .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), shape)
                 }
             )
-            // 双保险：先按圆角裁切，再关闭 M3 默认 ripple。此前只在 clickable 上关
-            // indication，某些系统/焦点态仍会在选中条内部画出直角半透明矩形；
-            // 这里让任何后续绘制都被 16dp 圆角限制，选中反馈仍由变色 + 打勾承担。
-            .clip(shape)
+            // 不再用 Modifier.clip() 做圆角：它会多建一层离屏图层（项目约定里卡片一类的
+            // 高频道组件一律不这么画），而这里的底与按压层都已按 Outline 画成圆角。
+            // M3 默认 ripple 早就在 clickable 上关掉了，下面是焦点态的最后一道闸。
             // 部分系统会给带 Role.Button 的焦点节点画一个直角白色高亮框，
             // 即使 indication=null 也照画。选项只靠点按使用，禁掉焦点即可彻底消失。
             .focusProperties { canFocus = false }

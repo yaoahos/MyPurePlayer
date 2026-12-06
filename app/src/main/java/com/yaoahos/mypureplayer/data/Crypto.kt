@@ -459,7 +459,9 @@ object Crypto {
         true
     }.getOrElse { t ->
         Log.e(TAG, "encrypt failed: ${src.name}", t)
+        // tmp 与 dst 同目录：中途失败会留下半截文件，必须一起清
         runCatching { dst.delete() }
+        runCatching { File(dst.parentFile, "${dst.name}.tmp").delete() }
         false
     }
 
@@ -474,7 +476,11 @@ object Crypto {
         true
     }.getOrElse { t ->
         Log.e(TAG, "decrypt failed: ${src.name}", t)
+        // tmp 里是已经解出来的明文：磁盘满、密文损坏、源文件读失败都会走到这里，
+        // 只删 dst 会把一份完整/半截明文留在用户目录里（资产在 .tmp 后没有扩展名，
+        // 却照样能被播放器和相册扫到）。
         runCatching { dst.delete() }
+        runCatching { File(dst.parentFile, "${dst.name}.tmp").delete() }
         false
     }
 

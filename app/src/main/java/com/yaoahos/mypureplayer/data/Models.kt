@@ -145,6 +145,15 @@ data class HistoryEntry(
 /** 播放器 UI 状态 */
 data class PlayerUiState(
     val item: VideoItem? = null,
+    /**
+     * 用户在当前这条视频上手动指定的朝向：0 = 自动，1 = 强制横屏，2 = 强制竖屏。
+     *
+     * 必须放在**播放器状态**里，而不是播放页的局部 `remember`。原因：
+     * 手动朝向天然属于「这一条视频」，换集就该回到自动；而换集走的是
+     * `Playback.startAt`，它拿不到播放页的局部状态。之前把它放在界面层，
+     * 换集后旧值仍生效 —— 用户看到的就是「竖屏视频被强制横屏，切换了也不恢复」。
+     */
+    val orientationLock: Int = 0,
     val playing: Boolean = false,
     val buffering: Boolean = false,
     /**
@@ -192,6 +201,14 @@ data class PlayerUiState(
      * 而不是让用户对着按不动的按钮反复试。
      */
     val subtitleAdjustable: Boolean = true,
+    /**
+     * 描边能不能调。
+     *
+     * ASS/SSA 即使字号和颜色可调，描边也由字幕文件自带（cue 的 SsaStyle），
+     * 播放器切「无 / 描边 / 阴影」不会改变画面 —— 这一行要单独置灰，
+     * 不能跟着 [subtitleAdjustable] 一起亮。
+     */
+    val subtitleEdgeAdjustable: Boolean = true,
     /** 当前播放倍速（1.0 = 原速） */
     val playbackRate: Float = 1f,
     /** 解码出来的真实视频尺寸，用于按画面比例自动旋转 */
@@ -236,6 +253,14 @@ data class SubtitleTrack(
     val supported: Boolean = true,
     /** 文本字幕可调样式；图形字幕（PGS 等）置灰相关设置 */
     val adjustable: Boolean = true,
+    /**
+     * 描边这一项能不能调。
+     *
+     * 与 [adjustable] 分开：ASS/SSA 即使走 CUES 模式、字号和颜色确实能改，
+     * 描边也仍由 cue 自带的 SsaStyle.borderStyle 决定，切「无 / 描边 / 阴影」
+     * 在画面上没有变化。字号颜色可调、描边不可调，是这两类字幕的真实差别。
+     */
+    val edgesAdjustable: Boolean = true,
 )
 
 /** 同目录下的字幕候选文件 */

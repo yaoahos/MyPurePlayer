@@ -45,6 +45,20 @@ object SmbClient {
     private val connections = ConcurrentHashMap<Key, SmbConnection>()
 
     /**
+     * 建连时所在的网络代次（[NetworkState.generation]）。
+     *
+     * 切 Wi-Fi / 断网重连之后，旧 TCP 在本机仍是 `ESTABLISHED`，`isAlive` 照样 true，
+     * 于是连接池把死连接交给调用方，一次读写要等满 60 秒才报错 —— 用户看到的是
+     * 「换了网络之后 SMB 进不去，也没有任何提示」。代次一比不一致就丢掉重建，
+     * 不需要等超时，也不需要在界面上解释什么。
+     */
+    private val connectionGeneration = ConcurrentHashMap<Key, Int>()
+
+    /** 上一次取连接时看到的网络代次；与 [NetworkState.generation] 不等就整池作废 */
+    @Volatile
+    private var cachedGeneration: Int = NetworkState.generation
+
+    /**
      * 预览专用连接（抽帧、读封面）。
      *
      * smbj 本身支持一条连接上并发多请求，理论上不必再拆。但抽帧是一屏十几个文件
@@ -52,6 +66,14 @@ object SmbClient {
      * 拆成两条连接后，抽帧再密也不会影响起播与快进，代价只是一条空闲 TCP。
      */
     private val previewConnections = ConcurrentHashMap<Key, SmbConnection>()
+
+    /**
+     * 关闭连接用的单线程。半死连接上的 close 可能要等共享锁很久，
+     * 放到这里执行就不会把起播预检、列表刷新这些调用方一起拖住。
+     */
+    private val closer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "smb-close").apply { isDaemon = true }
+    }
 
     private fun keyOf(server: SmbServer) =
         Key(server.id, server.host, server.username, server.password, server.domain)
@@ -70,11 +92,36 @@ object SmbClient {
         preview: Boolean,
         block: (SmbConnection) -> T,
     ): T {
+        // 两条「不用发请求就已经确定失败」的判断，必须在取连接之前：
+        //  - 没有局域网承载：移动数据给不出通往 192.168.x.x 的路由；
+        //  - 有 Wi-Fi 但网段里不含这台服务器（出门连了酒店 / 公司 Wi-Fi）：
+        //    SYN 必然无人应答，只能等 3 秒建连超时。
+        // 两者都是读本机 LinkProperties 就能回答的，耗时可忽略。放在这里而不是
+        // 各个调用方，是为了让列表、探测、播放、缩略图所有入口口径一致 ——
+        // 以前只有 list() 判了断网，probe/播放那条路照旧白等。
+        if (!NetworkState.hasLan()) throw NoLanException()
+        if (NetworkState.lanMismatch(hostOf(server))) {
+            throw LanMismatchException(server.name)
+        }
         val map = if (preview) previewConnections else connections
         val key = keyOf(server)
+        // 网络换过一代（切 Wi-Fi、断网重连、VPN 上下线）就把旧连接全部作废：
+        // 它在本机还是 ESTABLISHED，但包已经送不到对端，读写要等满 60 秒超时。
+        // 只清这台服务器的没有必要 —— 换代是全网络的事件，顺手把两张表都扫一遍。
+        val gen = NetworkState.generation
+        if (cachedGeneration != gen) {
+            cachedGeneration = gen
+            dropAllConnections()
+        }
         // 建连（最长 20s 的 TCP 握手）放在 map 之外做，再用 putIfAbsent 原子登记：
         // computeIfAbsent 会把建连关进桶锁，同 key 并发请求会被一起阻塞到超时。
         var conn = map[key]
+        if (conn != null && connectionGeneration[key] != gen) {
+            // 兜底：池子里还有换代之前建的连接（dropAll 之前已被别的线程取出）
+            map.remove(key)?.let { closeLater(it) }
+            connectionGeneration.remove(key)
+            conn = null
+        }
         if (conn == null || !conn.isAlive) {
             // 缓存的连接可能已被 NAS 单方面断开（休眠唤醒、Wi-Fi 切换）。
             // 拿这种「死连接」去做读写，要等满读写超时（几十秒）才抛 TransportException，
@@ -84,16 +131,19 @@ object SmbClient {
             val raced = if (stale == null) {
                 map.putIfAbsent(key, fresh)
             } else if (map.replace(key, stale, fresh)) {
-                runCatching { stale.close() }
+                // 同样不能在调用线程上 close：死连接上的共享锁可能正被另一个
+                // 阻塞在读写超时的线程持有，同步关会把取连接这一步一起拖住
+                closeLater(stale)
                 null
             } else {
                 map[key]
             }
             if (raced != null) {
-                runCatching { fresh.close() }
+                closeLater(fresh)
                 conn = raced
             } else {
                 conn = fresh
+                connectionGeneration[key] = gen
             }
         }
         return try {
@@ -195,12 +245,59 @@ object SmbClient {
 
     /** 服务器信息变更后清掉连接与各类缓存 */
     fun invalidate(serverId: Long) {
-        connections.keys.filter { it.id == serverId }.forEach { connections.remove(it)?.close() }
-        previewConnections.keys.filter { it.id == serverId }
-            .forEach { previewConnections.remove(it)?.close() }
+        dropConnections(serverId)
         dirCache.keys.filter { it.first == serverId }.forEach { dirCache.remove(it) }
         previewHandles.keys.filter { it.startsWith("$serverId|") }.forEach { evictPreviewHandle(it) }
         authFailures.remove(serverId)
+    }
+
+    /**
+     * 只丢连接，[invalidate] 的轻量版。
+     *
+     * 预检超时说明这条 TCP 很可能已经是半开的（Wi-Fi 切换、路由器重启、NAS 休眠后
+     * 对端不再应答，但本机 socket 状态还是 ESTABLISHED，`isAlive` 照样返回 true）。
+     * 不清掉的话，下一次点击仍然会复用这条死连接，再等满一次超时 ——
+     * 用户看到的是「切了 Wi-Fi 之后怎么点都打不开」，只能杀掉应用才恢复。
+     *
+     * **关闭必须异步**：`SmbConnection.close()` 要拿共享锁，而半死连接上另一个线程
+     * （预热、抽帧）可能正持着这把锁等 60 秒读写超时。同步 close 会让调用方
+     * —— 也就是起播预检 —— 一起被按在这里，2.5 秒的超时变成一分钟。
+     * 实测过一次：预检在 67 秒后才弹「连接超时」，就是这一句造成的。
+     *
+     * 不动目录缓存：缓存内容本身与连接健康无关，留着才能让返回列表时秒开。
+     */
+    /**
+     * 网络换代后作废全部连接。
+     *
+     * 与 [dropConnections] 的区别：这是「网络本身变了」，所有服务器都不再可信。
+     * 关闭一律走 [closeLater] —— 死连接上的共享锁可能正被别的线程持有。
+     */
+    private fun dropAllConnections() {
+        connections.keys.forEach { key -> connections.remove(key)?.let { closeLater(it) } }
+        previewConnections.keys.forEach { key ->
+            previewConnections.remove(key)?.let { closeLater(it) }
+        }
+        connectionGeneration.clear()
+        // 目录缓存也一起清：换了网络之后，同一路径下的可读内容可能完全不同
+        // （公司 Wi-Fi 与家里 NAS 撞了同一个 IP 时尤其明显）。
+        dirCache.clear()
+    }
+
+    fun dropConnections(serverId: Long) {
+        connections.keys.filter { it.id == serverId }
+            .forEach { connections.remove(it)?.let { c -> closeLater(c) } }
+        previewConnections.keys.filter { it.id == serverId }
+            .forEach { previewConnections.remove(it)?.let { c -> closeLater(c) } }
+    }
+
+    /**
+     * 后台关闭一条连接。
+     *
+     * 单线程就够：关闭只是收尾，不该并发；用独立线程而不是协程，是因为调用方
+     * 可能正处在阻塞的 IO 线程里，不能再往同一个调度器里塞任务。
+     */
+    private fun closeLater(connection: SmbConnection) {
+        runCatching { closer.execute { runCatching { connection.close() } } }
     }
 
     fun normalizeDir(path: String): String {

@@ -222,16 +222,14 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                 pendingAdd = null
                 if (targetId.isEmpty()) {
                     Playback.addToQueue(items)
-                    com.yaoahos.mypureplayer.ui.components.Notice.success("已加入「正在播放」${items.size} 个视频")
+                    com.yaoahos.mypureplayer.ui.components.Notice.queueAdd(items.size)
                     navController.popBackStack()
                 } else {
                     scope.launch {
-                        val n = Graph.playlists.addVideos(targetId, items)
-                        if (n > 0) {
-                            com.yaoahos.mypureplayer.ui.components.Notice.success("已加入「$name」$n 个视频")
-                        } else {
-                            com.yaoahos.mypureplayer.ui.components.Notice.error("「$name」没有新增视频")
-                        }
+                        com.yaoahos.mypureplayer.ui.components.Notice.playlistAdd(
+                            name,
+                            Graph.playlists.addVideos(targetId, items),
+                        )
                         navController.popBackStack()
                     }
                 }

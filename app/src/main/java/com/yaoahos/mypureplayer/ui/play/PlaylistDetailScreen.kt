@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.play
 
+import com.yaoahos.mypureplayer.ui.PageMotion
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -11,6 +12,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -110,7 +112,10 @@ import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.rememberMediaDuration
 import com.yaoahos.mypureplayer.ui.components.rememberResumePosition
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
+import com.yaoahos.mypureplayer.media.Thumbnails
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
@@ -179,8 +184,21 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     val appSettings by Graph.settings.settings.collectAsStateWithLifecycle(
         initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
     )
+    val context = androidx.compose.ui.platform.LocalContext.current
     var gridMode by remember { mutableStateOf(appSettings.playlistGrid) }
     LaunchedEffect(appSettings.playlistGrid) { gridMode = appSettings.playlistGrid }
+    // 进入本页就清掉「取不出画面」的判定并恢复抽帧排队。
+    //
+    // 历史页早就这么做了，播放列表页一直没有 —— 同一批网络视频在这里永远只剩图标，
+    // 在历史里却能出图，用户看到的就是「播放列表的缩略图总是缺几张」。
+    // 清的是内存计数（重进页面本就该再试一次），不会额外读服务器；
+    // 真正的抽帧仍由卡片可见时按需触发，不会一进来就打满带宽。
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            Thumbnails.allowRetry(context, allMembers)
+            Thumbnails.resumeRemoteThumbs()
+        }
+    }
     var previewSort by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
     var previewGrid by remember { mutableStateOf<Boolean?>(null) }
     var addSheetOpen by remember { mutableStateOf(false) }
@@ -295,8 +313,26 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 "在文件夹中显示",
                                 enabled = soloItem?.let { FileLocation.available(it) } == true,
                             ) {
-                                soloItem?.let { FileLocation.open(navController, it) }
-                                selection.exit()
+                                soloItem?.let { item ->
+                                    // 与历史页同一套：先确认真能定位，再压目录栈。
+                                    // 这里以前直接 open，文件被删时进去只剩一个空目录。
+                                    scope.launchUi {
+                                        val reason = FileLocation.verify(item)
+                                        if (reason != null) {
+                                            com.yaoahos.mypureplayer.ui.components.Alerts.error(
+                                                reason,
+                                                if (item.source == com.yaoahos.mypureplayer.data.MediaSource.LOCAL) {
+                                                    com.yaoahos.mypureplayer.ui.components.Alerts.Title.FILE
+                                                } else {
+                                                    com.yaoahos.mypureplayer.ui.components.Alerts.Title.LOCATION
+                                                },
+                                            )
+                                        } else {
+                                            FileLocation.open(navController, item)
+                                            selection.exit()
+                                        }
+                                    }
+                                }
                             },
                         ),
                         forceMore = true,
@@ -437,15 +473,24 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 }
                                 item(span = { GridItemSpan(maxLineSpan) }, key = "play-all") { playAll() }
                                 items(shownMembers, key = { it.id }) { item ->
-                                    VideoGridCard(
-                                        item = item,
-                                        onClick = {
-                                            if (selection.active) selection.toggle(item.id) else playAt(item)
-                                        },
-                                        onLongClick = { selection.enter(item.id) },
-                                        selected = selection.contains(item.id),
-                                        selecting = selection.active,
-                                    )
+                                    // 与列表视图同一套增删动画：移除条目后下方卡片平滑补位
+                                    Box(
+                                        Modifier.animateItem(
+                                            fadeInSpec = tween(180, easing = PageMotion.Easing),
+                                            placementSpec = tween(220, easing = PageMotion.Easing),
+                                            fadeOutSpec = tween(150, easing = PageMotion.Easing),
+                                        ),
+                                    ) {
+                                        VideoGridCard(
+                                            item = item,
+                                            onClick = {
+                                                if (selection.active) selection.toggle(item.id) else playAt(item)
+                                            },
+                                            onLongClick = { selection.enter(item.id) },
+                                            selected = selection.contains(item.id),
+                                            selecting = selection.active,
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -491,6 +536,12 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            // 移除条目后下方平滑补位，曲线与页面转场同一套
+                                            .animateItem(
+                                                fadeInSpec = tween(180, easing = PageMotion.Easing),
+                                                placementSpec = tween(220, easing = PageMotion.Easing),
+                                                fadeOutSpec = tween(150, easing = PageMotion.Easing),
+                                            )
                                             .then(
                                                 if (selection.active) {
                                                     Modifier.selectionCardOutline(

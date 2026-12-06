@@ -77,7 +77,7 @@ fun AlertHost() {
     val message by Alerts.current.collectAsStateWithLifecycle()
     val m = message ?: return
     AlertDialog(
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         tonalElevation = 0.dp,
         modifier = Modifier.alertDialogGlassSurface(),

@@ -844,7 +844,30 @@ fun PlayerScreen(navController: NavHostController) {
     // 页面中央的提示在这种情况下会被整个盖住，没有显示意义，统一据此判断。
     val modalOpen = showTracks || showQueue || showQueuePlayMode || showSpeed || showCast ||
         showDecode || showInfo || showBarMore || showBarEditor || showNetSubs || showLocalSubs
-    var rotationMode by remember { mutableStateOf<RotationMode?>(null) }
+    /**
+     * 用户手动指定的朝向（旋转按钮 / 双指）。
+     *
+     * **必须跟着视频走**。原来是一个裸 `remember`，整个播放页存活期间都不重置 ——
+     * 于是在竖屏视频上点了一次「旋转横屏」，之后换到别的视频、甚至退出再进来，
+     * 它仍然是 LANDSCAPE：新视频明明该竖着放，却被强制横屏。用户看到的正是
+     * 「强制横屏，切换了也会回弹」。
+     *
+     * key 用「即将播的这一条」而不是 `state.item`：点击到起播之间有异步窗口，
+     * 那时 state 还停在上一条，用它做 key 会把刚设的手动朝向在新视频上丢掉。
+     */
+    /**
+     * 手动朝向不再由界面自己记。
+     *
+     * 它存在 [Playback] 的播放器状态里（`orientationLock`），理由见那里的注释：
+     * 手动朝向属于「这一条视频」，换集必须回自动，而换集发生在 `Playback.startAt`
+     * —— 界面层的局部状态根本收不到这个事件。实机表现就是「竖屏视频被上一条的
+     * 手动横屏锁住、切换了也不恢复」。
+     */
+    val rotationMode: RotationMode? = when (state.orientationLock) {
+        1 -> RotationMode.LANDSCAPE
+        2 -> RotationMode.PORTRAIT
+        else -> null
+    }
 
     /**
      * 页面版式跟随「视频朝向」，不跟随「当前窗口朝向」。
@@ -986,7 +1009,8 @@ fun PlayerScreen(navController: NavHostController) {
 
     fun rotateScreen() {
         // 按当前屏幕方向切到另一档，不依赖上一次按钮状态
-        rotationMode = if (landscape) RotationMode.PORTRAIT else RotationMode.LANDSCAPE
+        val target = if (landscape) 2 else 1
+        Playback.setOrientationLock(target)
         seekHint = if (landscape) "旋转：竖屏" else "旋转：横屏"
     }
 
@@ -1107,23 +1131,56 @@ fun PlayerScreen(navController: NavHostController) {
     // 方向判定要用「即将播的这一条」，而不是 [state] 里的 item —— 点开视频到真正起播
     // 之间有异步窗口，state 里的 item 还是上一条，按它判方向会先转错一次再转回来。
     val pending by Playback.pendingItem.collectAsStateWithLifecycle()
-    val orientationItem = pending ?: state.item
-    val orientedWidth = if (state.videoWidth > 0) state.videoWidth else orientationItem?.width ?: 0
-    val orientedHeight = if (state.videoHeight > 0) state.videoHeight else orientationItem?.height ?: 0
+    // pending 是「点击时记下的目标」，而且不会自动清空：换集后它还停在上一条。
+    // 只有 pending 与当前条目是同一条时才用它（那时它带着起播前从文件读到的校正宽高）；
+    // 否则以 state 里的当前条目为准。以前无条件 `pending ?: state.item`，换集时会
+    // 按上一条的方向先摆一次 —— 用户看到的就是「先进横屏、再转竖屏」。
+    val orientationItem = when {
+        pending == null -> state.item
+        state.item == null -> pending
+        pending?.id == state.item?.id -> pending
+        else -> state.item
+    }
+    // 尺寸优先级：当前条目的解码器尺寸 > 条目自身尺寸（本地起播前已按文件旋转角校正）
+    // > 媒体库同 id 条目的尺寸 > 0（未知，不猜方向）。
+    //
+    // 媒体库那一档只能垫底：它是扫描结果，部分 ROM 的 MediaStore.ORIENTATION 缺失或
+    // 恒为 0，扫出来仍是编码尺寸（竖屏视频记成 1920×1080）。上一版把媒体库排在
+    // 校正值前面，于是「扫描已经修过、仍然先横一下」—— 校正值被旧扫描值盖掉了。
+    val liveLocal = orientationItem
+        ?.takeIf { it.source == MediaSource.LOCAL }
+        ?.let { item -> Graph.local.videos.value.firstOrNull { it.id == item.id } }
+    // state 里的尺寸只属于 state.item；两者不是同一条时那是上一条的残留，不能拿来判方向。
+    val stateIsCurrent = state.item != null && state.item?.id == orientationItem?.id
+    val itemWidth = orientationItem?.width ?: 0
+    val itemHeight = orientationItem?.height ?: 0
+    val orientedWidth = when {
+        stateIsCurrent && state.videoWidth > 0 -> state.videoWidth
+        itemWidth > 0 -> itemWidth
+        liveLocal != null && liveLocal.width > 0 -> liveLocal.width
+        else -> 0
+    }
+    val orientedHeight = when {
+        stateIsCurrent && state.videoHeight > 0 -> state.videoHeight
+        itemHeight > 0 -> itemHeight
+        liveLocal != null && liveLocal.height > 0 -> liveLocal.height
+        else -> 0
+    }
     // 这一条已经应用过的「方向类别」：0 未知 / 1 横屏 / 2 竖屏。
     //
     // 进入播放页时，方向会连续被算好几次：列表项带宽高 → 播放器状态落地 → 解码器报真实尺寸
     // → 设置（landscapeFlip / 手动朝向）从 DataStore 回流。同一类别的重复写入在部分 ROM
     // 上会再放一遍旋转动画（值没变也走一次 window 转场），用户看到的就是「转了两次、
     // 中间还有一次方向不对」。所以只有「类别真的变了」才再请求一次。
-    // key 用条目 id：换集时重新开始计数。
-    var appliedOrientationClass by remember(state.item?.id) { mutableStateOf(-1) }
+    // key 用「即将播的这一条」而不是 state.item：点下去到起播之间，state 还停在
+    // 上一条，用它做 key 会让记账跟着上一条重置，新一集反而被当成「类别没变」跳过。
+    var appliedOrientationClass by remember(orientationItem?.id) { mutableStateOf(-1) }
     // 记录本片最后一次请求的方向：从后台回来时若系统把方向放回竖屏，重新锁回去
-    var lastRequestedOrientation by remember(state.item?.id) {
+    var lastRequestedOrientation by remember(orientationItem?.id) {
         mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
     }
     LaunchedEffect(
-        state.item?.id,
+        orientationItem?.id,
         orientedWidth,
         orientedHeight,
         rotationMode,
@@ -1174,6 +1231,13 @@ fun PlayerScreen(navController: NavHostController) {
         // 再取 activity，activity 为空时这一次白算，后面的重组又因为「类别没变」直接 return，
         // 方向就永远停在进页时的样子 —— 用户看到的是「有时候不转屏，横屏视频在竖屏里看」。
         val act = activity ?: return@LaunchedEffect
+        // 提前返回只在「这一条视频的目标朝向已经写进 Activity」时成立。
+        //
+        // 换集时 `cls` 往往和上一集相同（都是横屏视频），但 Activity 此刻可能仍被
+        // **上一条的手动朝向**锁着（例如上一集用户点了"锁横屏"、这一集是竖屏）。
+        // 只看 `cls == appliedOrientationClass` 会直接 return，Activity 就永远停在
+        // 那个横屏上 —— 用户看到的就是「换集后强制横屏、怎么点都不恢复」。
+        // 所以必须同时比 `act.requestedOrientation`，它才是"系统那边现在是什么"。
         if (rotationMode == null && cls == appliedOrientationClass &&
             act.requestedOrientation == requested
         ) {
@@ -1182,6 +1246,11 @@ fun PlayerScreen(navController: NavHostController) {
         appliedOrientationClass = cls
         // 值相同就别再写：部分 ROM 对同一个 requestedOrientation 的重复设置
         // 也会重放一次旋转转场
+        android.util.Log.i(
+            "MPPplay",
+            "方向请求 requested=$requested cls=$cls mode=$rotationMode " +
+                "cur=${act.requestedOrientation} lock=${state.orientationLock}",
+        )
         if (act.requestedOrientation != requested) {
             act.requestedOrientation = requested
         }
@@ -1190,7 +1259,15 @@ fun PlayerScreen(navController: NavHostController) {
     // 从后台/锁屏回来、或 MIUI 在播放中途自行放开方向锁时，都会把横屏视频掰回竖屏。
     // 播放页存活期间每秒校正一次；用户点旋转按钮会先更新 lastRequestedOrientation，
     // 看门狗只认最新值，不会和手动选择打架。
-    LaunchedEffect(activity, pipActive) {
+    // 看门狗只在「自动朝向」时守。用户点过旋转按钮（rotationMode != null）之后，
+    // 系统那边方向已经是用户要的，再按 lastRequestedOrientation 每秒纠一次
+    // 等于把用户的选择当成了错误 —— 表现就是「切了又回弹」。
+    //
+    // 另外它还必须在**页面销毁时立刻停**：LaunchedEffect 的 while(true) 里 delay 期间
+    // 页面被销毁时协程会被取消，但如果这一秒内正好跑过一轮，就会对已经离开播放页的
+    // Activity 再写一次横屏 —— 这正是「退出播放页时列表页先横一下」的来源之一。
+    LaunchedEffect(activity, pipActive, rotationMode) {
+        if (rotationMode != null) return@LaunchedEffect
         while (true) {
             delay(1_000L)
             val desired = lastRequestedOrientation
@@ -1209,6 +1286,8 @@ fun PlayerScreen(navController: NavHostController) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
                 !Playback.orientationReleaseRequested &&
+                rotationMode == null &&
+                Playback.playerScreenVisible &&
                 lastRequestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED &&
                 activity?.requestedOrientation != lastRequestedOrientation
             ) {
@@ -1226,7 +1305,17 @@ fun PlayerScreen(navController: NavHostController) {
         onDispose {
             Playback.playerScreenVisible = false
             com.yaoahos.mypureplayer.MainActivity.syncAutoEnterPip(activity)
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            // 方向**只在 AppNav 的 route 变化里放开**，这里不再重复下发。
+            //
+            // 两处都写会造成同一件事做两遍，而且时机不同：
+            // AppNav 那一步在 route 刚离开播放页时立刻放开（让系统尽早开始转竖，
+            // 用户看不到横屏中间态）；这里的 onDispose 却发生在转场进行中，
+            // 如果也写一次，就变成"先放开→系统开始转→再写一次同样的值"，
+            // 部分 ROM 会因此重放一次旋转 —— 表现为退出时又抖一下。
+            //
+            // 只保留标记：万一 AppNav 那条路径没走到（比如进程内直接 pop），
+            // 看门狗也会因为标记而停手，不会把方向再纠回横屏。
+            Playback.orientationReleaseRequested = true
             Playback.stopDlnaDiscovery()
         }
     }
@@ -2170,7 +2259,7 @@ fun PlayerScreen(navController: NavHostController) {
     PlayerPopupCard(visible = showDecode, onDismiss = { showDecode = false }) {
         // 短菜单与长面板共用同一个标题组件（compact 只收窄留白，字号不变），
         // 这样「解码方式」和「播放列表」的标题读起来是同一个东西
-        GlassPanelHeader("解码方式", onClose = { showDecode = false }, compact = true, inset = 10.dp)
+        GlassPanelHeader("解码方式", onClose = { showDecode = false }, compact = true)
         Spacer(Modifier.height(4.dp))
         listOf(true to "硬件解码", false to "软件解码").forEach { (hardware, label) ->
             GlassRow(
@@ -2203,7 +2292,6 @@ fun PlayerScreen(navController: NavHostController) {
             subtitle = "长按拖动可调整顺序",
             onClose = { showBarMore = false },
             compact = true,
-            inset = 10.dp,
         )
         Spacer(Modifier.height(2.dp))
         ReorderableActionRows(
@@ -2271,7 +2359,6 @@ fun PlayerScreen(navController: NavHostController) {
             subtitle = "长按拖动排序，每行可切换栏位",
             onClose = { showBarEditor = false },
             compact = true,
-            inset = 10.dp,
         )
         Spacer(Modifier.height(2.dp))
         var topDraft by remember(showBarEditor) {
@@ -2367,7 +2454,7 @@ fun PlayerScreen(navController: NavHostController) {
     }
 
     PlayerPopupCard(visible = showSpeed, onDismiss = { showSpeed = false }) {
-        GlassPanelHeader("播放速度", onClose = { showSpeed = false }, compact = true, inset = 10.dp)
+        GlassPanelHeader("播放速度", onClose = { showSpeed = false }, compact = true)
         Spacer(Modifier.height(4.dp))
         listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { rate ->
             GlassRow(
@@ -2407,7 +2494,6 @@ fun PlayerScreen(navController: NavHostController) {
             subtitle = "仅当前列表生效，不影响设置页",
             onClose = { showQueuePlayMode = false },
             compact = true,
-            inset = 10.dp,
         )
         Spacer(Modifier.height(4.dp))
         listOf(
@@ -2517,6 +2603,9 @@ fun PlayerScreen(navController: NavHostController) {
             // 图形字幕（PGS 等）的样式烘焙在像素里，四项设置对它无效：置灰并说明原因，
             // 不让用户对着按不动的按钮反复试
             subtitleAdjustable = state.subtitleAdjustable,
+            // 描边单独判：ASS/SSA 的字号、颜色能调，描边由字幕文件自带样式决定，
+            // 跟着 adjustable 一起放开只会得到「能点、没效果」。
+            subtitleEdgeAdjustable = state.subtitleEdgeAdjustable,
             subtitleShiftMs = subtitleShift,
             canShiftSubtitle = canShiftSubtitle,
             // 字幕外观按当前视频所在目录保存（见 Playback.setSessionCaption）：
@@ -3091,6 +3180,8 @@ private fun TrackSheet(
     subtitleActive: Boolean,
     /** 当前这条字幕能否调整样式；图形字幕为 false，四项设置整体置灰 */
     subtitleAdjustable: Boolean,
+    /** 描边这一项能否调整；ASS/SSA 字号颜色可调、描边不可调，所以单独一个开关 */
+    subtitleEdgeAdjustable: Boolean,
     subtitleShiftMs: Long,
     canShiftSubtitle: Boolean,
     onSubtitleSize: (Int) -> Unit,
@@ -3199,13 +3290,15 @@ private fun TrackSheet(
                         subtitleColor, onSubtitleColor, enabled = subtitleAdjustable,
                     )
                     SubtitleStyleRow(
-                        // 描边恒为不可调：Media3 的 SubtitlePainter 把描边宽度写死成
-                        // 2dp（outlineWidth = round(2 * densityDpi / 160)），
-                        // CaptionStyleCompat 只给类型不给宽度，于是「描边」和「阴影」
-                        // 在画面上几乎看不出差别。留着能点只会让人反复试，
-                        // 明确置灰并在下面写明原因。
+                        // 描边**类型**（无 / 描边 / 阴影）只对真正的文本字幕有效：
+                        // SRT / WebVTT 由 Media3 的 CaptionStyleCompat 渲染，切换立刻可见
+                        // （「隐秘的角落」就是这一类）。
+                        // ASS / SSA 即使在 CUES 模式下让文字由我们排版、字号颜色能调，
+                        // 描边仍来自 cue 自带的 SsaStyle，切了画面不变 —— 单独置灰，
+                        // 不再让它「能点但没效果」。宽度在这次之外：
+                        // SubtitlePainter 把描边宽度写死成 2dp，本来就没有宽度可调。
                         "描边", listOf("无", "描边", "阴影"),
-                        subtitleEdge, onSubtitleEdge, enabled = false,
+                        subtitleEdge, onSubtitleEdge, enabled = subtitleEdgeAdjustable,
                     )
                     // 位置按物理位移调：0 是默认位置，往上加、往下减，上下都用到底为止
                     SubtitleOffsetRow(
@@ -3221,10 +3314,19 @@ private fun TrackSheet(
                         style = MaterialTheme.typography.labelSmall,
                         color = glass.onGlassSecondary,
                     )
+                } else if (!subtitleEdgeAdjustable) {
+                    // ASS / SSA：字号、颜色是我们在排版，能调；描边写在字幕文件里，
+                    // 播放器切了也不变，所以只灰这一行并说明原因。
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "当前字幕自带描边样式，这一项无法调整，字号与颜色仍可调",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = glass.onGlassSecondary,
+                    )
                 } else {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "描边宽度由播放内核固定，无法调整",
+                        "描边宽度由内核固定，只能切换有无与阴影",
                         style = MaterialTheme.typography.labelSmall,
                         color = glass.onGlassSecondary,
                     )

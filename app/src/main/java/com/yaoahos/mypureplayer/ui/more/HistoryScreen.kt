@@ -5,11 +5,13 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.yaoahos.mypureplayer.ui.PageMotion
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import com.yaoahos.mypureplayer.ui.components.PullRefreshBox
 import com.yaoahos.mypureplayer.media.Thumbnails
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -146,6 +148,10 @@ fun HistoryScreen(navController: NavHostController) {
         // 兜底：文件可能是在系统相册 / 文件管理器里被删掉的，那条路径不经过本应用的删除流程，
         // 历史里就会留下一点就报错的死记录。开页时清一次，比让用户自己发现更好。
         Graph.history.pruneMissing()
+        // 旧版本绕本机中转播过的网络视频，历史里存的是 `127.0.0.1:端口` 地址。
+        // 那个端口随进程消失，这类记录永远出不了缩略图、也定位不到目录。
+        // 现在直连 smb://，所以按文件名去同名 SMB 目录找回并就地改正。
+        withContext(Dispatchers.IO) { repairLoopbackHistory() }
     }
 
     // 页面停留期间也可能被别的应用删文件：每次切回本页都按 File.exists 对账一次。
@@ -221,27 +227,55 @@ fun HistoryScreen(navController: NavHostController) {
                         SelectionAction(
                             Icons.AutoMirrored.Rounded.FormatListBulleted,
                             "加入列表",
-                            // 与「在文件夹中显示」同一套可用性判断：全部条目都够不着时
-                            // 直接置灰，避免点进去才弹「无法加入」。
-                            enabled = canAct && selectedEntries.any {
-                                FileLocation.unavailableReason(it.toStub()) == null
-                            },
+                            // 不再按「有没有可用条目」置灰：断网时全部不可用，按钮变灰
+                            // 却不说原因，用户只会以为按钮坏了。保持可点，点完直接说清楚
+                            // 是哪一条、为什么（见下），也省掉「打开面板再失败」的一步。
+                            enabled = canAct,
                         ) {
-                            // 先把已经够不着的条目筛掉：本地文件被删、SMB 服务器从配置里
-                            // 移除或路径落到共享目录外，加进列表都播不了，比直接说清楚更糟。
-                            val all = selectedEntries.map { it.toStub() }
-                            val alive = all.filter { FileLocation.unavailableReason(it) == null }
-                            if (alive.isEmpty()) {
-                                Alerts.error("所选视频的原文件均已不存在", Alerts.Title.FILE)
-                                scope.launchUi { Graph.history.pruneMissing() }
-                            } else {
-                                if (alive.size < all.size) {
-                                    Notice.warn(
-                                        "已跳过 ${all.size - alive.size} 个无法访问的视频",
-                                    )
-                                    scope.launchUi { Graph.history.pruneMissing() }
+                            // 先**真查一遍**再决定谁能加入，不再只看目录缓存。
+                            //
+                            // 真机问题：Wi-Fi 正常、在 NAS 上把文件删了、应用这边还没重新
+                            // 列过目录（缓存 5 分钟内仍有效）时，条目照样进播放列表，
+                            // 且全程没有任何提示 —— 点开才发现没了。
+                            // 现在按目录分组、每目录强制列一次（见 verifyBatch），
+                            // 一次加入通常只有一个目录，就是一次网络往返。
+                            scope.launchUi {
+                                val stubs = selectedEntries.map { it.toStub() }
+                                // 真实列目录可能要几百毫秒到两三秒：超过 250ms 才出转圈，
+                                // 秒连的场景不会闪一下（与起播预检同一条门槛）。
+                                val progress = launch {
+                                    kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+                                    Notice.progress("正在检查视频是否可用")
                                 }
-                                pendingAdd = alive
+                                val blocked = try {
+                                    withContext(Dispatchers.IO) { FileLocation.verifyBatch(stubs) }
+                                } finally {
+                                    progress.cancel()
+                                    Notice.clearProgress()
+                                }
+                                val alive = stubs.filter { it !in blocked }
+                                if (alive.isEmpty()) {
+                                    // 用第一条的具体原因。同一个网络故障会重复出现在每条上，
+                                    // 取第一条即可；文件名已在文本里，用户知道是哪一条。
+                                    val (blockedItem, reason) = blocked.entries.first()
+                                    // 标题按原因语义选，不再按条目来源猜：
+                                    // 以前「〈文件〉已删除」会被配成「网络位置无法访问」，
+                                    // 标题和正文互相打脸。
+                                    Alerts.error(reason, FileLocation.titleFor(reason, blockedItem))
+                                    // 只有「文件真的没了」才清理历史；断网/超时不是死记录，
+                                    // 清掉反而让用户回家后找不到条目。
+                                    if (blocked.values.any { it.contains("已删除") }) {
+                                        Graph.history.pruneMissing()
+                                    }
+                                } else {
+                                    if (blocked.isNotEmpty()) {
+                                        Notice.warn("已跳过 ${blocked.size} 个无法访问的视频")
+                                        if (blocked.values.any { it.contains("已删除") }) {
+                                            Graph.history.pruneMissing()
+                                        }
+                                    }
+                                    pendingAdd = alive
+                                }
                             }
                         },
                         // 找文件位置：进「更多」面板。串流地址没有目录，选中它时置灰。
@@ -251,8 +285,22 @@ fun HistoryScreen(navController: NavHostController) {
                             enabled = canAct && single &&
                                 FileLocation.available(selectedEntries.first().toStub()),
                         ) {
-                            FileLocation.open(navController, selectedEntries.first().toStub())
-                            selection.exit()
+                            val stub = selectedEntries.first().toStub()
+                            // 先真查一次再跳：目录列不出来、文件已被删，都在这里给出原因，
+                            // 而不是让用户进到目录页才看到「列目录失败」或一个空文件夹。
+                            scope.launchUi {
+                                val reason = FileLocation.verify(stub)
+                                if (reason != null) {
+                                    Alerts.error(reason, FileLocation.titleFor(reason, stub))
+                                    // 本地文件确实没了：顺手清掉这条死记录，别让它留在历史里
+                                    if (stub.source == MediaSource.LOCAL) {
+                                        Graph.history.pruneMissing()
+                                    }
+                                } else {
+                                    FileLocation.open(navController, stub)
+                                    selection.exit()
+                                }
+                            }
                         },
                     ),
                     modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -312,6 +360,16 @@ fun HistoryScreen(navController: NavHostController) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(shown, key = { it.id }) { entry ->
+                        // 删除、清空、失效清理之后，下方条目平滑补位而不是「跳」上来。
+                        // 曲线与页面转场同一套（tween + FastOutSlowIn），不引弹簧；
+                        // 只有当前屏的可见条目参与动画，历史再多也不会一次动一整列。
+                        Box(
+                            Modifier.animateItem(
+                                fadeInSpec = tween(180, easing = PageMotion.Easing),
+                                placementSpec = tween(220, easing = PageMotion.Easing),
+                                fadeOutSpec = tween(150, easing = PageMotion.Easing),
+                            ),
+                        ) {
                         HistoryRow(
                             entry = entry,
                             selected = selection.contains(entry.id.toString()),
@@ -329,6 +387,7 @@ fun HistoryScreen(navController: NavHostController) {
                                 selection.enter(entry.id.toString())
                             },
                         )
+                        }
                     }
                 }
             }
@@ -381,12 +440,13 @@ fun HistoryScreen(navController: NavHostController) {
                 pendingAdd = null
                 if (targetId.isEmpty()) {
                     Playback.addToQueue(items)
-                    Notice.success("已加入「正在播放」${items.size} 个视频")
+                    Notice.queueAdd(items.size)
                 } else {
                     scope.launchUi {
-                        val n = Graph.playlists.addVideos(targetId, items)
-                        if (n > 0) Notice.success("已加入「$name」$n 个视频")
-                        else Notice.error("「$name」没有新增视频")
+                        Notice.playlistAdd(name, Graph.playlists.addVideos(targetId, items))
+                        // 加完立刻收尾：留在选择态会让用户以为没生效，
+                        // 下一次点卡片也变成「继续勾选」，不是他想要的动作
+                        selection.exit()
                     }
                 }
             },
@@ -403,7 +463,10 @@ private fun HistoryRow(
     selected: Boolean = false,
     selecting: Boolean = false,
 ) {
-    val stub = remember(entry.id) { entry.toStub() }
+    // key 必须带上 uri：后台迁移会把「本机中转地址」的记录改写成 smb://，
+    // 条目 id 不变、uri 变了。只按 id 记忆的话卡片仍拿着旧 uri，
+    // 缩略图按旧 key 去找 —— 永远命中不了那张新生成的图（用户看到「始终没有缩略图」）。
+    val stub = remember(entry.id, entry.uri, entry.source) { entry.toStub() }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
     // 与回收站 / 保险箱 / 串流同一套：玻璃行卡 + 20dp 圆角 + 104×60 缩略图。
@@ -550,4 +613,62 @@ private fun resume(
             navController.openPlayer(stub)
         }
     }
+}
+
+/**
+ * 把「指向本机中转地址」的历史还原成 SMB 条目。
+ *
+ * 只还原能找到同名文件的：旧记录里没存目录，只能按文件名在**服务器配置的根目录**下
+ * 逐层找一层（再深的目录就要全盘遍历，NAS 上代价太大）。命中即停；找不到就原样留着，
+ * 宁可少修一条，也不能把用户的历史改坏。
+ *
+ * 全程静默：这是后台修复，不该在用户翻历史时弹提示；失败只写日志。
+ */
+private suspend fun repairLoopbackHistory() {
+    val pending = Graph.history.loopbackEntries()
+    if (pending.isEmpty()) return
+    val servers = Graph.servers.servers.value
+    if (servers.isEmpty()) return
+    // 候选目录：历史里其它 SMB 条目用过的目录 + 各服务器的根目录。
+    // 旧记录本身没存目录，但同一部剧的其它集就在历史里（已是 SMB 源），
+    // 直接用它们的 folderKey 试一次命中率最高，也避免了深搜整棵共享树。
+    val knownFolders = Graph.history.history.value
+        .asSequence()
+        .filter { it.source == com.yaoahos.mypureplayer.data.MediaSource.SMB && it.folderKey.isNotBlank() }
+        .map { it.folderKey }
+        .distinct()
+        .toList()
+    var fixed = 0
+    pending.forEach { entry ->
+        val name = entry.fileName.ifBlank { entry.title }
+        if (name.isBlank()) return@forEach
+        val found = servers.firstNotNullOfOrNull { server ->
+            // 先按同目录找（同一部剧的其它集已经指明位置），再退回根目录
+            val tried = (knownFolders + server.rootPath).distinct()
+            tried.firstNotNullOfOrNull { folder ->
+                if (!com.yaoahos.mypureplayer.data.SmbPath.within(folder, server.rootPath)) return@firstNotNullOfOrNull null
+                runCatching { findRemoteByName(server, folder, name) }.getOrNull()
+            }
+        } ?: return@forEach
+        if (runCatching { Graph.history.repairLoopbackEntry(entry, found) }.getOrDefault(false)) {
+            fixed++
+        }
+    }
+    if (fixed > 0) android.util.Log.i("History", "回环中转地址的历史已还原：$fixed 条")
+}
+
+/**
+ * 在服务器的根目录下按文件名找一条视频。
+ *
+ * 只扫根目录一层：旧中转地址记不下目录，全盘递归在 NAS 上可能要几十秒到几分钟，
+ * 为了修一条封面不值得。找不到就返回 null，记录原样保留（用户可以照旧点播放）。
+ */
+private suspend fun findRemoteByName(
+    server: com.yaoahos.mypureplayer.data.SmbServer,
+    folder: String,
+    fileName: String,
+): VideoItem? {
+    val entries = runCatching { SmbClient.list(server, folder) }.getOrNull() ?: return null
+    return SmbClient.toVideoItems(server, entries, folder)
+        .firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
 }

@@ -110,7 +110,9 @@ import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.yaoahos.mypureplayer.ui.openPlayer
 
 /**
@@ -142,13 +144,26 @@ fun SmbBrowserScreen(
     var pendingAdd by remember { mutableStateOf<List<VideoItem>?>(null) }
     suspend fun commitAdd(targetId: String, name: String, items: List<VideoItem>) {
         if (items.isEmpty()) return
+        // 与历史页、起播预检同一道口径：真查一遍再决定谁能进来。
+        //
+        // 原来只查目录缓存，而缓存在「这目录没缓存」时是放行的 —— 于是刚在 NAS 上
+        // 删掉的视频还能被加进列表，且没有任何提示。这里按目录分组、每目录列一次，
+        // 本次加入的条目本来就来自当前目录，实际就是复用刚列过的那一份。
+        val blocked = withContext(Dispatchers.IO) { FileLocation.verifyBatch(items) }
+        val alive = items.filter { it !in blocked }
+        if (alive.isEmpty()) {
+            val reason = blocked.values.firstOrNull() ?: "所选视频无法访问"
+            Alerts.error(reason, FileLocation.titleFor(reason, alive.firstOrNull() ?: items.first()))
+            return
+        }
+        if (alive.size < items.size) {
+            Notice.warn("已跳过 ${items.size - alive.size} 个无法访问的视频")
+        }
         if (targetId.isEmpty()) {
-            Playback.addToQueue(items)
-            Notice.success("已加入「正在播放」${items.size} 个视频")
+            Playback.addToQueue(alive)
+            Notice.queueAdd(alive.size)
         } else {
-            val n = Graph.playlists.addVideos(targetId, items)
-            if (n > 0) Notice.success("已加入「$name」$n 个视频")
-            else Notice.error("「$name」不存在或没有新增视频")
+            Notice.playlistAdd(name, Graph.playlists.addVideos(targetId, alive))
         }
     }
     val settings by Graph.settings.settings.collectAsStateWithLifecycle(initialValue = Graph.settings.currentOrNull() ?: AppSettings())

@@ -23,11 +23,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
@@ -123,7 +125,9 @@ fun GlassTextField(
         isError -> cs.error.copy(alpha = 0.10f)
         focused -> cs.primary.copy(alpha = 0.06f)
         glass.isDark -> Color.White.copy(alpha = 0.12f)
-        else -> Color.White.copy(alpha = 0.20f)
+        // 与卡片、弹窗同档 0.16：输入框嵌在卡片上，顶面若比卡片更白，
+        // 会读成"卡片里贴了一块更亮的板"，而不是同一层玻璃被挖了个槽。
+        else -> Color.White.copy(alpha = 0.16f)
     }
 
     Column(modifier) {
@@ -176,8 +180,8 @@ fun GlassTextField(
                                 drawPath(
                                     Path().apply { addOutline(outline) },
                                     Brush.verticalGradient(
-                                        0f to shadeTop,
-                                        0.30f to Color.Transparent,
+                                    0f to shadeTop,
+                                    GLASS_TOP_LIGHT_STOP to Color.Transparent,
                                     ),
                                 )
                             }
@@ -189,6 +193,25 @@ fun GlassTextField(
                                 Modifier.border(edgeWidth, edgeTop, shape)
                             },
                         )
+                        // 聚焦时槽底被点亮：贴着下沿内侧画一条细白线，读作"光打到槽底"。
+                        // 两端各让 10dp 给圆角，也不整圈再叠一道边 —— 那样棱边会变成
+                        // 2.5dp，看起来只是"边框加粗"，不是被点亮。
+                        .drawBehind {
+                            if (focused && !isError) {
+                                val inset = 10.dp.toPx()
+                                val thickness = 1.5.dp.toPx()
+                                val y = size.height - thickness / 2f
+                                drawLine(
+                                    color = Color.White.copy(
+                                        alpha = if (glass.isDark) 0.26f else 0.55f,
+                                    ),
+                                    start = Offset(inset, y),
+                                    end = Offset(size.width - inset, y),
+                                    strokeWidth = thickness,
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                        }
                         .heightIn(min = minHeight)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,

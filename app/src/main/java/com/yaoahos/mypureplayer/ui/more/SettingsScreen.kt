@@ -474,7 +474,9 @@ fun SettingsScreen(navController: NavHostController) {
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 6.dp, bottom = 10.dp),
+                // 与标题、选项卡片同一条左缘：原来加了 6dp 起始缩进，
+                // 一行说明比上下都向右探出半个字，读起来像错位。
+                modifier = Modifier.padding(bottom = 10.dp),
             )
             GlassChoiceRow(
                 icon = Icons.Rounded.Restore,

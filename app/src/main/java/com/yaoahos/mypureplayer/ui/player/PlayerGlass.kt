@@ -400,6 +400,10 @@ fun PlayerPopupCard(
                                 .clipToBounds()
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
+                                // 水平留白放在容器上，标题与下面的选项卡片就从同一条竖线开始；
+                                // 以前只有垂直留白，标题靠 inset 缩 10dp、选项靠行内 12dp 缩进，
+                                // 两者差 2dp 且卡片背景贴着面板边缘，看着整块内容没摆正。
+                                .padding(horizontal = 10.dp)
                                 .padding(vertical = 10.dp)
                                 // 滚动放在这里而不是各面板里：面板高度是全屏，内容一多
                                 // 就必须能滚；由容器统一承担后，各面板只管从上往下排，

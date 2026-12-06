@@ -361,6 +361,58 @@ class HistoryRepo(private val context: Context) {
         }
     }
 
+    /**
+     * 把「旧版本留下的本机中转地址」历史还原成 SMB 源地址。
+     *
+     * 旧版本播网络视频时绕 `http://127.0.0.1:端口/s/token/文件名` 中转，历史存下来的是
+     * 这个地址、来源记成 STREAM。中转端口随播放器进程消失，于是这条记录：
+     *   - 永远取不到缩略图（STREAM 不抽帧）；
+     *   - 「在文件夹中显示」没有可用目录；
+     *   - 再播放只能靠已失效的回环地址。
+     * 用户看到的就是「历史里有些视频始终没有缩略图」。
+     *
+     * 现在的代码已经直连 smb://（见 Playback.buildMediaItem），所以这类记录只可能是
+     * 旧数据。还原依据只有文件名 —— 交给调用方在同名 SMB 目录里找一次（那需要联网，
+     * 由 [repairLoopbackEntry] 按条调用），找到就整条换成 SMB 条目；找不到就原样留着，
+     * 至少不会把用户的历史删掉。
+     */
+    private var loopbackMigrated = false
+
+    /**
+     * 找出「指向本机回环、来源却是串流」的历史条目。
+     *
+     * 只做筛选与去重，不联网：调用方拿到之后按条去 SMB 里找同名文件，
+     * 找到再调 [repairLoopbackEntry] 写回。这样迁移慢一点也不会把历史页卡住。
+     */
+    fun loopbackEntries(): List<HistoryEntry> {
+        if (loopbackMigrated) return emptyList()
+        loopbackMigrated = true
+        return _history.value.filter { entry ->
+            entry.source != MediaSource.SMB &&
+                (entry.uri.startsWith("http://127.0.0.1") || entry.videoId.startsWith("http://127.0.0.1"))
+        }
+    }
+
+    /** 把一条回环地址的历史换成找到的 SMB 条目；返回是否写入成功 */
+    suspend fun repairLoopbackEntry(entry: HistoryEntry, found: VideoItem): Boolean = rw.withLock {
+        val current = _history.value
+        if (current.none { it.id == entry.id }) return@withLock false
+        val restored = entry.copy(
+            videoId = found.id,
+            uri = found.uri,
+            source = MediaSource.SMB,
+            folderKey = found.folderKey,
+            serverId = found.serverId,
+            folderName = found.folderName,
+            sizeBytes = found.sizeBytes.takeIf { it > 0L } ?: entry.sizeBytes,
+            dateModified = found.dateModified.takeIf { it > 0L } ?: entry.dateModified,
+        )
+        val next = current.map { if (it.id == entry.id) restored else it }
+        store.write(next)
+        _history.value = next
+        true
+    }
+
     /** 配置恢复：整体替换历史。保留原始 id / updatedAt，不走 record 的节流与 300 条上限 */
     suspend fun replaceAll(items: List<HistoryEntry>) = rw.withLock {
         val ordered = items
@@ -545,6 +597,22 @@ class QueueRepo(context: Context) {
 }
 
 /**
+ * 「加入播放列表」的结果。
+ *
+ * 以前只返回新增条数，0 就笼统报「没有新增视频」—— 列表被删、视频全重复、
+ * 选中的视频都失效，三种完全不同的原因共用一句话，用户看了不知道该干什么。
+ * 现在把「列表不存在」与「已全部在列表中」分开，界面才能给出准确提示。
+ */
+data class AddVideosResult(
+    /** 真正写进列表的条数 */
+    val added: Int,
+    /** 因为列表里已经有而被跳过的条数 */
+    val duplicates: Int,
+    /** 目标列表已经不存在 */
+    val missing: Boolean,
+)
+
+/**
  * 用户自建播放列表（独立于「正在播放」队列）。
  * 与 StreamRepo 同构：StateFlow 作为内存镜像，读-改-写用 Mutex 串行化，
  * 所有增删都在锁内基于最新快照，避免并发把刚加的列表覆盖掉。
@@ -619,18 +687,31 @@ class PlaylistRepo(context: Context) {
         _playlists.value = next
     }
 
-    /** 批量加入：按 id 去重，已存在的跳过 */
-    suspend fun addVideos(id: String, items: List<VideoItem>): Int = rw.withLock {
-        val target = _playlists.value.firstOrNull { it.id == id } ?: return@withLock 0
+    /** 批量加入：按 id 去重，已存在的跳过。结果分三态，界面据此给不同提示。 */
+    suspend fun addVideos(id: String, items: List<VideoItem>): AddVideosResult = rw.withLock {
+        // 目标列表可能已被用户在另一个页面删掉：这不是「没有新增视频」，
+        // 要单独告诉用户列表不存在，否则提示词自相矛盾。
+        val target = _playlists.value.firstOrNull { it.id == id }
+            ?: return@withLock AddVideosResult(added = 0, duplicates = 0, missing = true)
         val existing = target.videos.map { it.id }.toHashSet()
         val added = items.filterNot { it.id in existing }
-        if (added.isEmpty()) return@withLock 0
+        if (added.isEmpty()) {
+            return@withLock AddVideosResult(
+                added = 0,
+                duplicates = items.size,
+                missing = false,
+            )
+        }
         val next = _playlists.value.map {
             if (it.id == id) it.copy(videos = it.videos + added) else it
         }
         store.write(next)
         _playlists.value = next
-        added.size
+        AddVideosResult(
+            added = added.size,
+            duplicates = items.size - added.size,
+            missing = false,
+        )
     }
 
     /** 从列表移除视频；不删除本地文件 */

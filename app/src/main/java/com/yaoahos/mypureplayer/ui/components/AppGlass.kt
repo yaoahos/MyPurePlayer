@@ -279,7 +279,9 @@ fun appGlass(): AppGlassColors {
                 // 浮在页面上。面色不动（仍是同一族最浅的一层玻璃），只把下沿的暗线
                 // 从 0.20 提到 0.26、上沿的高光从 0.85 提到 0.92。
                 borderTop = Color.White.copy(alpha = 0.92f),
-                borderBottom = tint.copy(alpha = 0.26f),
+                // 下沿暗线 0.26 → 0.32：受光收到 0.16 之后，卡片与页面的分离全靠这条线，
+                // 不提深一点，日间分组卡的边界又会退回"看不出来"。
+                borderBottom = tint.copy(alpha = 0.32f),
                 // 悬浮按钮：比卡片（0.852）、栏位（0.820）再深半档，
                 // 但仍然是同一族的浅玻璃 —— 靠 accent 的图标把它顶成主操作，
                 // 而不是把整块压成深色圆片（用户第 19 轮："背景颜色太深、没有玻璃质感"）
@@ -425,7 +427,10 @@ fun Modifier.appDialogSurface(
     val bottom = if (dark) mixToLuminance(cs.surface, colorTint, 0.019f)
     else mixToLuminance(cs.background, colorTint, 0.866f)
     // 受光只压顶部一段（22% 内衰减到 0），不再整片泛白 —— 整片白就是"白纸"的来源
-    val topLight = if (dark) 0.11f else 0.20f
+    // 日间从 0.20 收到 0.16：页面底本身接近白色，再叠一层 20% 白，弹窗顶面会
+    // 泛成"灰白纸"，和卡片（0.16）摆在一起像两种材质。收紧后强度与卡片同档，
+    // 厚度改由下沿的暗线表达（见 borderBottom）。
+    val topLight = if (dark) 0.11f else 0.16f
     val glass = appGlass()
     // 横向薄纱同样已移除（原因见 glassPageBackground）：弹窗宽度虽小一些，
     // 但 64 列拉伸到 900~1800px 一样是十几~二十几像素一档的竖带。
@@ -703,6 +708,15 @@ private fun cachedSurfaceTile(
  * 但行数高于卡片高度太多时缩小采样会丢色阶、低于卡片高度太多时放大又会糊掉端点亮度，
  * 256 行覆盖常见卡片高度（列表行 180px 到宫格卡 600px）两头都不吃亏。
  */
+/**
+ * 玻璃受光「只压顶部」的衰减点：0 到该比例内由高光衰减到面色，之后保持面色。
+ *
+ * 列表卡片、输入框、顶部提示是同一套材质的不同面，必须用同一个值。衰减点一旦各写各的，
+ * 就会出现「有的卡只在顶上亮一条、有的整片泛白」；提示卡历史上就漏了 stop（默认从顶
+ * 抹到底），看起来像一块发灰的贴纸。
+ */
+internal const val GLASS_TOP_LIGHT_STOP = 0.30f
+
 private fun renderSurfaceTile(
     fill: Color,
     topLight: Float,
@@ -721,7 +735,7 @@ private fun renderSurfaceTile(
     paint.shader = android.graphics.LinearGradient(
         0f, 0f, 0f, h.toFloat(),
         intArrayOf(white(topLight), white(bottomLight), 0),
-        floatArrayOf(0f, 0.30f, 1f),
+        floatArrayOf(0f, GLASS_TOP_LIGHT_STOP, 1f),
         android.graphics.Shader.TileMode.CLAMP,
     )
     canvas.drawRect(0f, 0f, 1f, h.toFloat(), paint)

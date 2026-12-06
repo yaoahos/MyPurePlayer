@@ -74,19 +74,24 @@ class LocalVideoRepo(private val context: Context) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         }
 
-        val projection = arrayOf(
-            MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.DISPLAY_NAME,
-            MediaStore.Video.Media.DURATION,
-            MediaStore.Video.Media.SIZE,
-            MediaStore.Video.Media.DATE_MODIFIED,
-            MediaStore.Video.Media.DATE_ADDED,
-            MediaStore.Video.Media.BUCKET_ID,
-            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Video.Media.WIDTH,
-            MediaStore.Video.Media.HEIGHT,
-            MediaStore.Video.Media.DATA,
-        )
+        val projection = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.SIZE)
+            add(MediaStore.Video.Media.DATE_MODIFIED)
+            add(MediaStore.Video.Media.DATE_ADDED)
+            add(MediaStore.Video.Media.BUCKET_ID)
+            add(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.Video.Media.WIDTH)
+            add(MediaStore.Video.Media.HEIGHT)
+            // 旋转角决定「显示方向」，与编码尺寸是两件独立的事。API 29 才有这一列，
+            // 低版本拼进 projection 会让整条查询因未知列失败，所以按版本加。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Video.Media.ORIENTATION)
+            }
+            add(MediaStore.Video.Media.DATA)
+        }.toTypedArray()
 
         // MediaStore.Video 本身已只含视频；扩展名白名单在下面逐行做，避免
         // 把十几种 LIKE 条件下推进 query()，那在部分设备上反而更慢且大小写行为不一致。
@@ -110,6 +115,11 @@ class LocalVideoRepo(private val context: Context) {
             val bucketNameIdx = c.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
             val wIdx = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
             val hIdx = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+            val orientationIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                c.getColumnIndex(MediaStore.Video.Media.ORIENTATION)
+            } else {
+                -1
+            }
             val dataIdx = c.getColumnIndex(MediaStore.Video.Media.DATA)
 
             while (c.moveToNext()) {
@@ -132,6 +142,27 @@ class LocalVideoRepo(private val context: Context) {
                     ?: data?.substringBeforeLast('/')?.substringAfterLast('/')
                     ?: ""
 
+                val rawW = if (wIdx >= 0) c.getInt(wIdx) else 0
+                val rawH = if (hIdx >= 0) c.getInt(hIdx) else 0
+                // MediaStore 的 WIDTH/HEIGHT 是**编码尺寸**：竖屏拍摄的视频通常是
+                // 「横向 1920×1080 + 旋转 90°」。直接拿它判断方向，播放页会先按横屏
+                // 布局、等解码器报出真实尺寸再转回竖屏 —— 用户看到的就是「本地竖屏
+                // 视频先横一下再竖过来」，而网络条目没有尺寸、走的是「不猜方向」，
+                // 所以没有这个问题。这里按旋转角换回**显示**宽高，让列表与播放页
+                // 从一开始就拿到正确方向。
+                //
+                // 只在「编码仍是横的 + 旋转 90/270」时交换：个别 ROM 扫描时已经把旋转
+                // 应用到 WIDTH/HEIGHT（此时 rawW < rawH），再交换一次反而会把竖屏变回
+                // 横屏，这个条件同时兼容两种实现。
+                val rotation = if (orientationIdx >= 0 && !c.isNull(orientationIdx)) {
+                    c.getInt(orientationIdx)
+                } else {
+                    0
+                }
+                val swap = rotation % 180 != 0 && rawW > rawH
+                val width = if (swap) rawH else rawW
+                val height = if (swap) rawW else rawH
+
                 result.add(
                     VideoItem(
                         id = contentUri.toString(),
@@ -146,8 +177,8 @@ class LocalVideoRepo(private val context: Context) {
                         dateAdded = if (addedIdx >= 0) c.getLong(addedIdx) * 1000L else 0L,
                         folderName = folderName,
                         folderKey = folderKey,
-                        width = if (wIdx >= 0) c.getInt(wIdx) else 0,
-                        height = if (hIdx >= 0) c.getInt(hIdx) else 0,
+                        width = width,
+                        height = height,
                         localPath = data,
                     ),
                 )
@@ -194,10 +225,42 @@ class LocalVideoRepo(private val context: Context) {
      */
     private fun dropMissing(items: List<VideoItem>) {
         if (items.isEmpty()) return
-        val gone = items.filter { item ->
-            item.localPath?.let { path -> path.isNotBlank() && !File(path).exists() } == true
-        }
+        val gone = items.filterNot { isAlive(it) }
         if (gone.isNotEmpty()) dropGone(gone)
+    }
+
+    /**
+     * 这条本地记录现在还能不能真的打开。
+     *
+     * 以前各页面各查一套：历史快照用 `File.exists()`、播放用 `canRead()`、
+     * 别处又走 `content://` 打开 —— 同一条记录会得出不同结论，用户看到的就是
+     * 「播放说文件已删除，加入列表却成功」。现在只有一个答案：**能打开才算在**。
+     *
+     * 先按路径重定位到媒体库里的最新条目（重扫后 id 会变），再依次试
+     * 「路径可读」「content uri 可打开」；任一成立即视为还在。
+     */
+    fun isAlive(item: VideoItem): Boolean {
+        if (item.source != MediaSource.LOCAL) return false
+        // 只在「同一路径」或「同一 id」里找最新记录，刻意不用 relocate 的同名兜底：
+        // 那个兜底是给重扫后 id 变化准备的，拿来判存活会让「删掉 A 夹的 01.mp4、
+        // B 夹还有同名文件」被判成还在，正是「已删除却还能加入列表」的来源之一。
+        val path = item.localPath
+        val live = _videos.value.firstOrNull { !path.isNullOrBlank() && it.localPath == path }
+            ?: _videos.value.firstOrNull { it.id == item.id }
+            ?: item
+        val livePath = live.localPath
+        // 分区存储下 canRead() 偶尔会被拒，但同一路径的 content uri 仍能打开；
+        // 两种方式都试过才判死，避免把能播的文件说成「已删除」。
+        if (!livePath.isNullOrBlank() && File(livePath).canRead()) return true
+        val uri = runCatching { Uri.parse(live.uri) }.getOrNull() ?: return false
+        return when (uri.scheme) {
+            "content" -> runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { }
+            }.getOrNull() != null
+
+            "file" -> File(uri.path.orEmpty()).canRead()
+            else -> false
+        }
     }
 
     fun dropGone(items: Collection<VideoItem>) {

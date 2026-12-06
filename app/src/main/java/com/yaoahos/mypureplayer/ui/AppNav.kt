@@ -394,10 +394,11 @@ private fun AppShell(tab: MainTab) {
         ) {
             androidx.compose.animation.AnimatedContent(
                 targetState = tab,
+                // 拖动期间禁止自动转场：否则两套几何同时生效（一只手动、一只自动），
+                // 画面会在两个位置之间来回跳。
                 transitionSpec = {
-                    // 底栏转场：满宽对穿、方向按栏位左右顺序、
-                    // 180ms tween（见 PageMotion.tabEnter）。不做淡入 —— 新页从
-                    // 半透明淡入会让整页文字先虚后实，读起来就是"糊一下"。
+                    // 底栏转场：满宽对穿（位移 1:1）+ 同步淡入淡出、方向按栏位左右顺序、
+                    // 180ms tween（见 PageMotion.tabEnter）。
                     val toRight = tabDirection(initialState.route, targetState.route) ?: true
                     tabEnter(toRight) togetherWith tabExit(toRight)
                 },
@@ -601,6 +602,7 @@ private fun MainBottomBar(
     // 手势区由外层容器负责（竖屏 Box 上显式 navigationBarsPadding），不再混进玻璃。
     val accent = com.yaoahos.mypureplayer.ui.components.appGlass().accent
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
     Row(
         Modifier.fillMaxWidth().height(56.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -753,16 +755,35 @@ fun AppRoot() {
         // 之前为避免转场中翻竖屏露出「首帧暂停页」，这里曾等到 playerScreenVisible=false；
         // 但那个问题的真正修复是把 stopAfterExit 移到 onDispose、并在退场时抓帧隐藏画面层
         // （见 PlayerScreen.exitPlayer），方向提前放开不会再看到会重排的 SurfaceView。
+        // 前后试过三版：放在 route 变化（转场开始）时，播放页还在滑出、Activity
+        // 已按竖屏重排，底层列表页先竖屏铺开，用户看到「横屏内容被裁一刀」；
+        // 放在 PlayerScreen.onDispose（转场进行中）时，那一帧窗口还在跑退出动画，
+        // 系统会先按传感器朝向摆一次（横），动画结束再按用户偏好摆回来（竖）——
+        // 就是「先横再竖」。
+        //
+        // 最终不加任何延迟：立刻交还方向。此刻播放页正在滑出，它自己那块画面层
+        // 对方向不敏感，而底层列表页在转场期间被盖住，提前转竖不会露出来。
+        // 这段窗口里方向看门狗靠 orientationReleaseRequested 停手，不会把方向纠回去。
         if (route != Routes.PLAYER &&
             !com.yaoahos.mypureplayer.playback.Playback.pictureInPicture
         ) {
-            val activity = context as? Activity
-            if (activity != null &&
-                activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            ) {
-                // 先告诉播放器看门狗停止校正，否则它下一秒又把方向掰回横屏
-                com.yaoahos.mypureplayer.playback.Playback.orientationReleaseRequested = true
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            com.yaoahos.mypureplayer.playback.Playback.orientationReleaseRequested = true
+            val act = context as? Activity
+            if (act != null) {
+                // **立刻交还方向，不要等转场**。
+                //
+                // 这是「横屏返回先横一次」的最终成因：之前延迟 340ms 才开放，
+                // 那段时间里窗口仍然锁在横屏，用户按返回的第一帧看到的就是横屏内容；
+                // 等延迟到点、系统再转一次竖屏，才知道"原来是竖的"—— 中间那一下就是
+                // 用户说的"先横一次再恢复"。
+                //
+                // 立刻放开是安全的：此刻播放页正在滑出、它自己那块画面对方向不敏感
+                // （SurfaceView 由 SurfaceControl 按当前窗口重建），而底层列表页
+                // 在转场期间是被盖住的，系统提前开始转竖不会被看见。
+                // 反过来如果等转场结束才放开，用户必然先看到一次横屏。
+                if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
     }
@@ -771,7 +792,14 @@ fun AppRoot() {
     // 触发后立即消费信号，避免退出软件再进入时 StateFlow 重放旧值导致自动续播。
     androidx.compose.runtime.LaunchedEffect(openPlayerSignal) {
         if (openPlayerSignal <= 0) return@LaunchedEffect
-        val shouldNavigate = route != Routes.PLAYER
+        // **必须读实时 route，不能用组合里捕获的 `route`**。
+        //
+        // 捕获值是 LaunchedEffect 建立那一刻的快照：连点两次时第一次已经导航到播放页，
+        // 第二次进来 `route` 仍是被捕获的"列表页"，于是又 navigate 一次 ——
+        // 屏幕上是两层播放页叠着（录屏帧 37-43 里那一片重影就是它），
+        // 返回还得按两次。改成直接问 navController 现在在哪。
+        val nowRoute = navController.currentBackStackEntry?.destination?.route
+        val shouldNavigate = nowRoute != Routes.PLAYER
         // 无论是否真的跳转，都先消费掉：信号是“一次性事件”，不是可重放的状态
         com.yaoahos.mypureplayer.playback.Playback.consumeOpenPlayer()
         if (shouldNavigate) {
@@ -784,6 +812,7 @@ fun AppRoot() {
                 com.yaoahos.mypureplayer.playback.Playback.pendingItem.value
                     ?: com.yaoahos.mypureplayer.playback.Playback.state.value.item,
             )
+            // launchSingleTop 兜住"已经停在播放页"的情况；navigateOnce 兜住 380ms 内的连点。
             navController.navigateOnce(Routes.PLAYER) { launchSingleTop = true }
         }
     }
@@ -808,6 +837,7 @@ fun AppRoot() {
     // 这样一来，进内层页面不会销毁标签页的组合状态，返回时也不用重建整页 ——
     // 这正是之前"从 6 个页面返回底栏卡顿"的来源：每返回一次都要重新组合一页。
     val bottomHiddenState = remember { mutableStateOf(emptySet<String>()) }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -908,6 +938,8 @@ private fun AppNavHost() {
             } else {
                 fadeOut(animationSpec = PageMotion.PlayerFadeOut)
             }
+
+
         composable(
             route = Routes.PLAYER,
             enterTransition = { fadeIn(animationSpec = PageMotion.PlayerFadeIn) },

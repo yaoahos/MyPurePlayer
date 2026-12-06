@@ -91,6 +91,9 @@ object Thumbnails {
      */
     private const val MAX_QUIET_RETRIES = 6
 
+    /** 网络抽帧并发数。与 [remoteSemaphore] 一致；等待预算按它估算要排几批 */
+    private const val REMOTE_THUMB_CONCURRENCY = 4
+
     /** 「取不出画面」落盘标记的有效期：过期后自动重试，避免偶发网络故障让视频永久没图 */
     private const val NO_THUMB_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
@@ -241,7 +244,7 @@ object Thumbnails {
      * 十秒以内、而单条连接的带宽远没打满（播放时测到 17~19MB/s）。
      * 仍然收着点：抽帧优先级低于播放，播放时由 [remotePaused] 整体挡住。
      */
-    private val remoteSemaphore = Semaphore(4)
+    private val remoteSemaphore = Semaphore(REMOTE_THUMB_CONCURRENCY)
 
     /**
      * 时长探测的并发上限，与抽帧**分开**。
@@ -499,11 +502,19 @@ object Thumbnails {
      * 那一路由「等首帧报尺寸」兜底。
      */
     fun probeLocalSize(context: Context, item: VideoItem): Pair<Int, Int>? {
-        cachedSize(context, item)?.let { return it }
-        if (item.source != MediaSource.LOCAL) return null
-        val path = item.localPath ?: return null
+        // 本地条目**先读文件**，缓存与 MediaStore 的宽高只做兜底。
+        //
+        // 原来第一句是 `cachedSize(...)`，而 cachedSize 又优先返回条目自带的
+        // width/height —— 那来自 MediaStore，部分 ROM 上是**编码尺寸**（未应用旋转），
+        // 与实际显示方向正好相反。于是：
+        //   · 编码横、实际竖的视频 → 先按横屏进页面，首帧再转竖；
+        //   · 编码竖、实际横的视频（如 rot2.mp4）→ 先按竖屏进，首帧再转横。
+        // 两个方向相反的「先摆错一次」都是它造成的。读一次文件头只要几十毫秒，
+        // 而且只在跳转前发生一次，换来的是转场方向一次就对。
+        if (item.source != MediaSource.LOCAL) return cachedSize(context, item)
+        val path = item.localPath ?: return cachedSize(context, item)
         val retriever = android.media.MediaMetadataRetriever()
-        return try {
+        val fromFile = try {
             retriever.setDataSource(path)
             val w = retriever
                 .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
@@ -517,14 +528,16 @@ object Thumbnails {
             if (w <= 0 || h <= 0) {
                 null
             } else {
-                val size = if (rotation == 90 || rotation == 270) h to w else w to h
-                rememberSize(context, item, size.first, size.second)
-                size
+                if (rotation == 90 || rotation == 270) h to w else w to h
             }
         } catch (_: Throwable) {
             null
         } finally {
             runCatching { retriever.release() }
+        }
+        // 读不出来（容器损坏、权限被拒）才退回缓存
+        return (fromFile ?: cachedSize(context, item))?.also { size ->
+            rememberSize(context, item, size.first, size.second)
         }
     }
 
@@ -1151,7 +1164,22 @@ object Thumbnails {
         // 网络视频每张只读 2.5MB 左右，单张约 1s；但一屏几十张排队，不能让任何一张
         // 把界面按住。这里只等 4s，超时先显示占位图标，后台任务继续跑完并落盘，
         // 完成后 thumbVersion 自增、卡片自动补图。
-        val budget = if (remote) 4_000L else 15_000L
+        // 卡片这一次愿意等多久。
+        //
+        // 网络条目的定值原来是 4 秒，而真机实测单张要 2.5~3.2 秒（一集 1.1GB 的 MKV，
+        // 读 4MB 片段再解码），并发只有 4 条。一屏 16 张时排在后面的卡片光排队就要
+        // 十几秒 —— 4 秒预算必然超时，只能退回占位图标，再靠 thumbVersion 事件
+        // 逐个叫醒重试。用户看到的正是「一进目录只有头几张有图，其余空白一大片，
+        // 过一会儿才陆陆续续补上」，很容易当成「永远没有缩略图」。
+        //
+        // 这里的等待不会卡界面：卡片本来就走独立协程，等的是图不是帧；真正的
+        // 首屏流畅由「滚动到才请求」和并发上限保证。所以按「可能排多少张」给预算：
+        // 每张约 3 秒、并发 4 条，(排队数/4)*3s，下限 4 秒、上限 30 秒。
+        val budget = if (remote) {
+            val pending = inflight.size.coerceAtLeast(1)
+            val waves = (pending + REMOTE_THUMB_CONCURRENCY - 1) / REMOTE_THUMB_CONCURRENCY
+            (waves * 3_000L).coerceIn(4_000L, 30_000L)
+        } else 15_000L
         val result = runCatching { withTimeoutOrNull(budget) { task.await() } }.getOrNull()
         val finished = task.isCompleted
         if (finished) inflight.remove(key, task)
@@ -3553,6 +3581,16 @@ object Thumbnails {
     private fun thumbMarkedDead(context: Context, item: VideoItem): Boolean {
         val f = noThumbMark(context, item)
         if (!f.exists()) return false
+        // 早期版本给网络条目也落过这个标记，于是同一批视频被锁了整整一周。
+        // 现在的口径是「网络失败不判死」，所以旧标记一律就地作废 ——
+        // 升级后的第一轮就能把那些「始终没有缩略图」的条目救回来。
+        if (item.source != MediaSource.LOCAL) {
+            runCatching { f.delete() }
+            unsupported.remove(item.id)
+            failCounts.remove(keyOf(item))
+            retryCounts.remove(keyOf(item))
+            return false
+        }
         if (System.currentTimeMillis() - f.lastModified() < NO_THUMB_TTL_MS) return true
         runCatching { f.delete() }
         unsupported.remove(item.id)
@@ -3595,6 +3633,16 @@ object Thumbnails {
         val count = (failCounts[key] ?: 0) + 1
         failCounts[key] = count
         if (count < 2) return
+        // 网络条目**不进 unsupported、也不落盘判死标记**。
+        //
+        // 真机证据：设备上 9 个 `.nothumb3` 全部是 SMB 视频，时间戳集中在同一分钟
+        // （2026-12-05 01:11）—— 那一分钟 NAS 或 Wi-Fi 出了状况，一批卡片同时读取超时，
+        // 每个都被记成「这个文件取不出画面」，然后一周内不再尝试。用户看到的就是
+        // 「历史 / 播放列表里有些视频始终没有缩略图」，而文件本身完全正常。
+        //
+        // 网络失败与文件本身无关：同一条目在家里有图、在弱 Wi-Fi 下没图。防雪崩交给
+        // 重试上限（[MAX_QUIET_RETRIES]，退避间隔递增）就够了，不需要"永久判死"。
+        if (item.source != MediaSource.LOCAL) return
         unsupported.add(item.id)
         runCatching {
             val f = noThumbMark(context, item)

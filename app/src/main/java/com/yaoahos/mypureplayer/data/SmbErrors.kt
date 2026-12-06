@@ -101,7 +101,7 @@ object SmbErrors {
     )
 
     private val AUTH_SHORTS = setOf(
-        "密码错误", "账号不存在", "账号已禁用", "账号已锁定", "账号或密码错误", "没有访问权限",
+        IssueText.BAD_PASSWORD_SHORT, IssueText.UNKNOWN_USER_SHORT, IssueText.ACCOUNT_DISABLED_SHORT, IssueText.ACCOUNT_LOCKED_SHORT, IssueText.BAD_CREDENTIALS_SHORT, IssueText.ACCESS_DENIED_SHORT,
     )
 
     private val AUTH_PHRASES = listOf(
@@ -118,8 +118,8 @@ object SmbErrors {
      */
     fun headline(server: SmbServer, t: Throwable): String {
         if (isAuthFailure(t)) {
-            if (server.username.isBlank()) return "账号为空"
-            if (server.password.isBlank()) return "密码为空"
+            if (server.username.isBlank()) return IssueText.EMPTY_USERNAME
+            if (server.password.isBlank()) return IssueText.EMPTY_PASSWORD
         }
         return headline(t)
     }
@@ -136,19 +136,24 @@ object SmbErrors {
 
         // 断网是最确定的一类失败：请求根本发不出去，不必再按「对方没响应」去排查
         if (chain.any { it is NoLanException }) {
-            return "未连接 Wi-Fi"
+            return IssueText.NO_LAN_SHORT
+        }
+        // 连了 Wi-Fi，但网段里没有这台服务器（出门连了别的网络）。
+        // 与「未连接 Wi-Fi」分开说：一个让人去开 Wi-Fi，一个让人换回正确的网络。
+        chain.filterIsInstance<LanMismatchException>().firstOrNull()?.let {
+            return IssueText.notInLan(it.serverName)
         }
         chain.filterIsInstance<UnknownHostException>().firstOrNull()?.let {
-            return "找不到设备，请确认地址"
+            return IssueText.BAD_HOST
         }
         chain.filterIsInstance<SocketTimeoutException>().firstOrNull()?.let {
-            return "连接超时，对方没有响应"
+            return IssueText.connectTimeout(serverName = "").substringBefore("，")
         }
         chain.filterIsInstance<NoRouteToHostException>().firstOrNull()?.let {
-            return "网络不通"
+            return IssueText.NO_ROUTE
         }
         chain.filterIsInstance<ConnectException>().firstOrNull()?.let {
-            return "无法连接，对方可能没开机或没开共享"
+            return IssueText.UNREACHABLE
         }
 
         // smbj 把 NTSTATUS 放在 SMBApiException.statusCode 里（long，无符号）
@@ -161,18 +166,18 @@ object SmbErrors {
         englishHint(message)?.let { return it }
 
         return when {
-            message.isBlank() -> "连接失败"
+            message.isBlank() -> IssueText.CONNECT_FAILED_SHORT
             // 认证阶段失败通常只给这一句英文，实际九成是账号密码问题；
             // 但「拒绝访问」也可能是登录成功、共享没授权，措辞要留出这个余地
             message.contains("Session setup failed", ignoreCase = true) ->
-                "账号或密码错误"
+                IssueText.BAD_CREDENTIALS_SHORT
             message.contains("Logon failure", ignoreCase = true) ->
-                "账号或密码错误"
+                IssueText.BAD_CREDENTIALS_SHORT
             message.contains("device attached to the system is not functioning", ignoreCase = true) ->
-                "连接中断"
-            message.contains("STATUS_", ignoreCase = true) -> "连接失败"
+                IssueText.UNREACHABLE_SHORT
+            message.contains("STATUS_", ignoreCase = true) -> IssueText.CONNECT_FAILED_SHORT
             // 兜底不把 smbj 原始英文堆给用户；完整异常已写入 logcat 便于排查
-            else -> "连接失败"
+            else -> IssueText.CONNECT_FAILED_SHORT
         }
     }
 
@@ -184,10 +189,10 @@ object SmbErrors {
     fun describe(server: SmbServer, t: Throwable): String {
         if (t !is SmbFailure && isAuthFailure(t)) {
             if (server.username.isBlank()) {
-                return "这个共享需要账号和密码"
+                return IssueText.NEED_CREDENTIALS
             }
             if (server.password.isBlank()) {
-                return "密码为空"
+                return IssueText.EMPTY_PASSWORD
             }
         }
         return describe(t)
@@ -200,35 +205,36 @@ object SmbErrors {
      * 连接测试与诊断（[describe]），完整异常链照旧写进 logcat。
      */
     fun brief(t: Throwable): String {
-        if (isNotFound(t)) return "视频文件不存在"
+        if (isNotFound(t)) return IssueText.GONE_SHORT
         val chain = flatten(t)
-        if (chain.any { it is NoLanException }) return "未连接 Wi-Fi"
+        if (chain.any { it is NoLanException }) return IssueText.NO_LAN_SHORT
+        if (chain.any { it is LanMismatchException }) return IssueText.NOT_IN_LAN_SHORT
         if (chain.any {
                 it is UnknownHostException || it is ConnectException ||
                     it is NoRouteToHostException || it is SocketTimeoutException
             }
         ) {
-            return "无法连接网络位置"
+            return IssueText.UNREACHABLE_SHORT
         }
         val status = chain.filterIsInstance<SMBApiException>()
             .firstOrNull { it.statusCode != 0L }?.statusCode
         return when (status) {
-            ACCESS_DENIED, NETWORK_ACCESS_DENIED -> "没有访问权限"
-            BAD_NETWORK_NAME, NETWORK_NAME_DELETED -> "共享目录不存在"
-            WRONG_PASSWORD -> "密码错误"
-            LOGON_FAILURE -> "账号或密码错误"
-            NO_SUCH_USER -> "账号不存在"
-            ACCOUNT_DISABLED -> "账号已禁用"
-            ACCOUNT_LOCKED_OUT -> "账号已锁定"
+            ACCESS_DENIED, NETWORK_ACCESS_DENIED -> IssueText.ACCESS_DENIED_SHORT
+            BAD_NETWORK_NAME, NETWORK_NAME_DELETED -> IssueText.SHARE_MISSING_SHORT
+            WRONG_PASSWORD -> IssueText.BAD_PASSWORD_SHORT
+            LOGON_FAILURE -> IssueText.BAD_CREDENTIALS_SHORT
+            NO_SUCH_USER -> IssueText.UNKNOWN_USER_SHORT
+            ACCOUNT_DISABLED -> IssueText.ACCOUNT_DISABLED_SHORT
+            ACCOUNT_LOCKED_OUT -> IssueText.ACCOUNT_LOCKED_SHORT
             else -> {
                 val text = chain.mapNotNull { it.message }.joinToString(" ").lowercase()
                 when {
-                    "access is denied" in text || "access denied" in text -> "没有访问权限"
-                    "wrong password" in text -> "密码错误"
-                    "unknown user name" in text -> "账号不存在"
-                    "logon failure" in text -> "账号或密码错误"
-                    "network name cannot be found" in text -> "共享不存在"
-                    else -> "无法打开网络文件"
+                    "access is denied" in text || "access denied" in text -> IssueText.ACCESS_DENIED_SHORT
+                    "wrong password" in text -> IssueText.BAD_PASSWORD_SHORT
+                    "unknown user name" in text -> IssueText.UNKNOWN_USER_SHORT
+                    "logon failure" in text -> IssueText.BAD_CREDENTIALS_SHORT
+                    "network name cannot be found" in text -> IssueText.SHARE_MISSING_SHORT
+                    else -> IssueText.PLAYBACK_FAILED_SHORT
                 }
             }
         }
@@ -243,42 +249,43 @@ object SmbErrors {
      */
     fun headline(t: Throwable): String {
         // 诊断层已经分过层（地址为空 / 解析不到 / 445 不通），直接用它的短结论
-        if (t is SmbFailure) return t.short.ifBlank { "连接失败" }
+        if (t is SmbFailure) return t.short.ifBlank { IssueText.CONNECT_FAILED_SHORT }
         val chain = flatten(t)
         when {
-            chain.any { it is NoLanException } -> return "未连接 Wi-Fi"
-            chain.any { it is UnknownHostException } -> return "找不到设备"
-            chain.any { it is SocketTimeoutException } -> return "连接超时"
-            chain.any { it is NoRouteToHostException } -> return "网络不通"
-            chain.any { it is ConnectException } -> return "无法连接"
+            chain.any { it is NoLanException } -> return IssueText.NO_LAN_SHORT
+            chain.any { it is LanMismatchException } -> return IssueText.NOT_IN_LAN_SHORT
+            chain.any { it is UnknownHostException } -> return IssueText.BAD_HOST_SHORT
+            chain.any { it is SocketTimeoutException } -> return IssueText.TIMEOUT_SHORT
+            chain.any { it is NoRouteToHostException } -> return IssueText.NO_ROUTE_SHORT
+            chain.any { it is ConnectException } -> return IssueText.UNREACHABLE_SHORT
         }
         val status = chain.filterIsInstance<SMBApiException>()
             .firstOrNull { it.statusCode != 0L }?.statusCode
         when (status) {
-            ACCESS_DENIED, NETWORK_ACCESS_DENIED -> return "没有访问权限"
-            BAD_NETWORK_NAME, NETWORK_NAME_DELETED -> return "共享目录不存在"
-            WRONG_PASSWORD -> return "密码错误"
+            ACCESS_DENIED, NETWORK_ACCESS_DENIED -> return IssueText.ACCESS_DENIED_SHORT
+            BAD_NETWORK_NAME, NETWORK_NAME_DELETED -> return IssueText.SHARE_MISSING_SHORT
+            WRONG_PASSWORD -> return IssueText.BAD_PASSWORD_SHORT
             // 0xC000006D 只说「登录失败」，可能是密码错、也可能是账号不存在或被禁用，
             // 不能像 0xC000006A 那样断言是密码
-            LOGON_FAILURE -> return "账号或密码错误"
-            NO_SUCH_USER -> return "账号不存在"
-            ACCOUNT_DISABLED -> return "账号已禁用"
-            ACCOUNT_LOCKED_OUT -> return "账号已锁定"
-            OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND -> return "路径不存在"
-            NOT_SUPPORTED -> return "连接失败"
+            LOGON_FAILURE -> return IssueText.BAD_CREDENTIALS_SHORT
+            NO_SUCH_USER -> return IssueText.UNKNOWN_USER_SHORT
+            ACCOUNT_DISABLED -> return IssueText.ACCOUNT_DISABLED_SHORT
+            ACCOUNT_LOCKED_OUT -> return IssueText.ACCOUNT_LOCKED_SHORT
+            OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND -> return IssueText.PATH_MISSING_SHORT
+            NOT_SUPPORTED -> return IssueText.CONNECT_FAILED_SHORT
         }
         val text = chain.mapNotNull { it.message }.joinToString(" ").lowercase()
         return when {
-            "access is denied" in text || "access denied" in text -> "没有访问权限"
-            "wrong password" in text -> "密码错误"
-            "unknown user name" in text || "no such user" in text -> "账号不存在"
-            "logon failure" in text || "session setup failed" in text -> "账号或密码错误"
-            "account is disabled" in text -> "账号已禁用"
-            "account is locked" in text -> "账号已锁定"
-            "network name cannot be found" in text -> "共享不存在"
-            "cannot find the file" in text -> "路径不存在"
-            "not supported" in text -> "连接失败"
-            else -> "连接失败"
+            "access is denied" in text || "access denied" in text -> IssueText.ACCESS_DENIED_SHORT
+            "wrong password" in text -> IssueText.BAD_PASSWORD_SHORT
+            "unknown user name" in text || "no such user" in text -> IssueText.UNKNOWN_USER_SHORT
+            "logon failure" in text || "session setup failed" in text -> IssueText.BAD_CREDENTIALS_SHORT
+            "account is disabled" in text -> IssueText.ACCOUNT_DISABLED_SHORT
+            "account is locked" in text -> IssueText.ACCOUNT_LOCKED_SHORT
+            "network name cannot be found" in text -> IssueText.SHARE_MISSING_SHORT
+            "cannot find the file" in text -> IssueText.PATH_MISSING_SHORT
+            "not supported" in text -> IssueText.CONNECT_FAILED_SHORT
+            else -> IssueText.CONNECT_FAILED_SHORT
         }
     }
 
@@ -303,25 +310,25 @@ object SmbErrors {
         return when {
             // 措辞里带「密码」字样的先判，比笼统的 access denied 更具体
             "wrong password" in text ->
-                "密码错误"
+                IssueText.BAD_PASSWORD_SHORT
 
             "unknown user name" in text || "no such user" in text ->
-                "账号不存在"
+                IssueText.UNKNOWN_USER_SHORT
 
             "logon failure" in text || "session setup failed" in text ->
-                "账号或密码错误"
+                IssueText.BAD_CREDENTIALS_SHORT
 
-            "account is disabled" in text -> "账号已禁用"
-            "account is locked" in text -> "账号已锁定"
+            "account is disabled" in text -> IssueText.ACCOUNT_DISABLED_SHORT
+            "account is locked" in text -> IssueText.ACCOUNT_LOCKED_SHORT
 
             "access is denied" in text || "access denied" in text ->
-                "没有权限"
+                IssueText.ACCESS_DENIED_SHORT
 
             "network name cannot be found" in text || "bad network name" in text ->
-                "共享不存在"
+                IssueText.SHARE_MISSING_SHORT
 
             "cannot find the file" in text || "object name not found" in text ->
-                "路径不存在"
+                IssueText.PATH_MISSING_SHORT
 
             "connection refused" in text || "failed to connect" in text ->
                 "无法连接，对方可能没开机或未开启共享"
@@ -329,7 +336,7 @@ object SmbErrors {
             "connection timed out" in text || "read timed out" in text ->
                 "连接超时，对方没有响应"
 
-            "not supported" in text -> "连接失败"
+            "not supported" in text -> IssueText.CONNECT_FAILED_SHORT
             "not_connected" in text || "not connected" in text ->
                 "连接已断开"
             else -> null
@@ -342,35 +349,35 @@ object SmbErrors {
         return when (status) {
             // 会话建立成功、但进这个共享被拒：账号密码本身可能是对的，缺的是共享授权
             ACCESS_DENIED ->
-                "没有权限"
+                IssueText.ACCESS_DENIED_SHORT
 
             NETWORK_ACCESS_DENIED ->
-                "没有权限"
+                IssueText.ACCESS_DENIED_SHORT
 
             BAD_NETWORK_NAME, NETWORK_NAME_DELETED ->
-                "共享不存在"
+                IssueText.SHARE_MISSING_SHORT
 
             // 0xC000006A 是「密码错」，能确定；0xC000006D 只说「登录失败」，
             // 服务器没有透露更细的原因，措辞不能直接断言密码错
             WRONG_PASSWORD ->
-                "密码错误"
+                IssueText.BAD_PASSWORD_SHORT
 
             LOGON_FAILURE ->
-                "账号或密码错误"
+                IssueText.BAD_CREDENTIALS_SHORT
 
             NO_SUCH_USER ->
-                "账号不存在"
+                IssueText.UNKNOWN_USER_SHORT
 
             ACCOUNT_DISABLED ->
-                "账号已禁用"
+                IssueText.ACCOUNT_DISABLED_SHORT
 
             ACCOUNT_LOCKED_OUT ->
-                "账号已锁定"
+                IssueText.ACCOUNT_LOCKED_SHORT
 
             OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND ->
-                "路径不存在"
+                IssueText.PATH_MISSING_SHORT
 
-            NOT_SUPPORTED -> "连接失败"
+            NOT_SUPPORTED -> IssueText.CONNECT_FAILED_SHORT
 
             // 状态码没覆盖到：优先用英文措辞兜底，最后才贴状态名
             else -> englishHint(message) ?: "连接失败"
@@ -378,13 +385,13 @@ object SmbErrors {
     }
 
     private fun byDosCode(code: Long): String = when (code) {
-        5L -> "没有权限"
-        2L, 3L -> "路径不存在"
-        53L, 67L -> "网络路径不存在"
-        86L -> "密码错误"
-        1326L -> "账号或密码错误"
-        1331L -> "账号已禁用"
-        1907L -> "请先在服务器上修改密码"
-        else -> "连接失败"
+        5L -> IssueText.ACCESS_DENIED_SHORT
+        2L, 3L -> IssueText.PATH_MISSING_SHORT
+        53L, 67L -> IssueText.PATH_MISSING_SHORT
+        86L -> IssueText.BAD_PASSWORD_SHORT
+        1326L -> IssueText.BAD_CREDENTIALS_SHORT
+        1331L -> IssueText.ACCOUNT_DISABLED_SHORT
+        1907L -> IssueText.BAD_PASSWORD_SHORT
+        else -> IssueText.CONNECT_FAILED_SHORT
     }
 }
