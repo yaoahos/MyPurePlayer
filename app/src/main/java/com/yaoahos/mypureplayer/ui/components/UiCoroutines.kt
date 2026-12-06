@@ -26,7 +26,12 @@ const val BUSY_SHOW_DELAY_MS = 250L
  * 默认把失败原因用 [Notice] 弹出来；需要自定义文案时传 `onError`。
  */
 fun CoroutineScope.launchUi(
-    onError: (Throwable) -> Unit = { Notice.error(it.message?.takeIf { m -> m.isNotBlank() } ?: "操作失败，请重试") },
+    // 默认文案走统一翻译。`it.message` 对系统异常往往是英文原文
+    // （"open failed: EACCES" / "Unable to resolve host ..."），直接弹给用户
+    // 等于把日志贴到界面上。翻译规则见 IssueText.reason。
+    onError: (Throwable) -> Unit = {
+        Notice.error(com.yaoahos.mypureplayer.data.IssueText.reason(it, "操作失败，请重试"))
+    },
     block: suspend CoroutineScope.() -> Unit,
 ): Job = launch {
     try {

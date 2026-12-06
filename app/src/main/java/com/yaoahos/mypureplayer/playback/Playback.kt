@@ -416,8 +416,16 @@ object Playback {
     private val _effectiveCaption = MutableStateFlow<CaptionOverride?>(null)
     val effectiveCaption: StateFlow<CaptionOverride?> = _effectiveCaption.asStateFlow()
 
-    private fun refreshEffectiveCaption() {
+    /**
+     * 重算「当前真正生效的字幕外观」。
+     *
+     * 只更新 flow 是不够的：字幕层（SubtitleView）里存的是上一次 applyCaptionStyle 写进去
+     * 的样式，跨目录换集时目录调节变了、flow 也变了，但画面上的字号颜色要等下一次
+     * 手动调节才跟上。这里顺手把新值写进正在显示的字幕层。
+     */
+    private fun refreshEffectiveCaption(applyToView: Boolean = true) {
         _effectiveCaption.value = captionStyle()
+        if (applyToView && player != null) applyCaptionStyle()
     }
 
     /**
@@ -496,6 +504,13 @@ object Playback {
     /** 上一次起播请求的条目与时刻，用于丢弃转场期间的连点（见 playChecked） */
     private var lastPlayRequestId: String? = null
     private var lastPlayRequestAt = 0L
+
+    /**
+     * 起播请求代次。只增不减，[playChecked] 进入时自增并记下自己的编号，
+     * 每个挂起点之后核对；不是最后一次的请求直接放弃（见 playChecked 里的说明）。
+     * 只在主线程读写。
+     */
+    private var playRequestSeq = 0L
 
     private val _openPlayerSignal = MutableStateFlow(0)
     val openPlayerSignal: StateFlow<Int> = _openPlayerSignal.asStateFlow()
@@ -1302,6 +1317,10 @@ object Playback {
         _subtitleShiftMs.value = 0L
         subtitleBasePath = null
         subtitleBaseName = null
+        // 偏移量记在渲染器实例上。换集时如果没有把渲染器里的值也归零，
+        // 新的一集（尤其内嵌字幕）会沿用上一集调过的延迟 —— 用户看到的是
+        // 「换了个视频，字幕还是对不上，得再点一次归零」。
+        offsetTextRenderer()?.offsetMs = 0L
     }
 
     /**
@@ -2023,8 +2042,13 @@ object Playback {
         // 画面层的生命周期必须跟随可见性，不能跟随 attach（见 relaxSurfaceLifecycle）
         relaxSurfaceLifecycle(view.videoSurfaceView)
         // 记录 Surface 创建/重建时的 View 尺寸，作为「SurfaceControl 是否按旧窗口建」的基线
+        // 同一个 SurfaceView 再次挂载时 holder 还是同一个实例：先摘再挂。
+        // 直接 add 会抛 IllegalStateException，被 runCatching 吞掉后回调就没装上
+        // （之前退出播放页再进来，尺寸基线再也记不到，只剩凭空重建）。
         runCatching {
-            (view.videoSurfaceView as? SurfaceView)?.holder?.addCallback(surfaceSizeWatcher)
+            val holder = (view.videoSurfaceView as? SurfaceView)?.holder
+            holder?.removeCallback(surfaceSizeWatcher)
+            holder?.addCallback(surfaceSizeWatcher)
         }
         lastAttachedWidth = container.width
         lastAttachedHeight = container.height
@@ -2470,8 +2494,11 @@ object Playback {
             Log.i("MPPplay", "起播请求去重（${now - lastPlayRequestAt}ms 内重复）· ${target.fileName}")
             return
         }
-        lastPlayRequestId = target.id
-        lastPlayRequestAt = now
+        // 请求代次：预检是挂起操作（本地读旋转角、SMB 列目录都可能几百毫秒）。
+        // 用户连着点两条视频时，先发出的那次可能在后一次之后才恢复执行，把队列与
+        // 起始位置写回成「上一条」。每次进入都自增，协程里每个挂起点之后都要核对一遍，
+        // 只剩最后一次请求有权继续往下走。
+        val requestSeq = ++playRequestSeq
         // 网络条目先做两条「不发请求就能确定」的判断：断网、或当前网段里根本没有这台服务器。
         // 结论在发请求之前就成立，读本机状态只要毫秒级，所以放在同步段 —— 弹窗与点击
         // 同帧出现，这两种情况连转圈都不需要给。
@@ -2484,6 +2511,10 @@ object Playback {
             Alerts.error(reason, Alerts.Title.PLAYBACK)
             return
         }
+        // 去过重标记要写在真正放行之后：拦下时若也写了，用户关掉弹窗马上重试
+        // （「网又通了」之后立刻再点）会被 700ms 去重静默吞掉，界面毫无反应。
+        lastPlayRequestId = target.id
+        lastPlayRequestAt = now
         // 必须在进入协程之前写：文件检查可能要几百毫秒，播放页早就开始按方向排版了
         _pendingItem.value = target
         // 预热放在协程之前：这一句只是起个 IO 任务，不阻塞点击反馈，
@@ -2496,6 +2527,10 @@ object Playback {
             val connecting = showConnectingNotice(target)
             try {
                 val missing = missingReasonForNavigation(target)
+                if (requestSeq != playRequestSeq) {
+                    Log.i("MPPplay", "起播请求已被后一次取代，放弃 · ${target.fileName}")
+                    return@launch
+                }
                 if (missing != null) {
                     // info 级、release 也保留：用户导出的日志里能直接看出是哪一步把播放拦下的
                     Log.i("MPPplay", "起播被拦下：$missing · ${target.fileName}")
@@ -2517,6 +2552,11 @@ object Playback {
                 // 扫描时换不过来；播放列表里存的还是加入时的快照。这里直接问文件本身，
                 // 与数据来源无关，历史、播放列表、本地目录三条入口一次覆盖。
                 val corrected = correctLocalDisplaySize(target)
+                // 读旋转角是同步 IO，之后才恢复到这里；期间用户可能已经点了另一条
+                if (requestSeq != playRequestSeq) {
+                    Log.i("MPPplay", "起播请求已被后一次取代，放弃 · ${target.fileName}")
+                    return@launch
+                }
                 if (corrected != null) {
                     _pendingItem.value = corrected
                     setQueue(items.map { if (it.id == corrected.id) corrected else it })
@@ -3089,6 +3129,12 @@ object Playback {
         if (!sameItem) {
             _abRepeat.value = null
             resetUserTransform()
+            // 正在建连的投屏属于上一集：作废，免得把上一集的地址投出去
+            castSeq++
+            // 上一集排队中的「重挂延迟字幕」也要作废：它绑定的是上一集的字幕文件，
+            // 醒来之后会拿旧文件重开新的这一集，画面会莫名其妙闪一下
+            subtitleShiftJob?.cancel()
+            subtitleShiftJob = null
             // 上一集的字幕 cue 形态结论也属于"那一集"：ASS 那集判过位图之后，
             // 不解掉会把下一集的内嵌 SRT 也一起置灰（用户看到「一会灰一会正常」）。
             resetCueKind()
@@ -3117,6 +3163,13 @@ object Playback {
             Log.w(TAG, "startAt：媒体构造失败 ${item.fileName} server=${server?.id}")
             // 走到这里说明预检放行了、构造却失败（例如探测之后文件才被删掉）。
             // 提示只说要紧的一句：播放页上就是一块黑底，字数越多越难读。
+            //
+            // 先把播放器按停：构造失败时播放器里还是**上一条**的 MediaItem，
+            // 它会在后台继续播上一集的声音（画面被新的黑底盖住了，声音没盖住）。
+            runCatching {
+                player?.pause()
+                player?.clearMediaItems()
+            }.onFailure { Log.w(TAG, "startAt：失败后清理播放器出错 ${it.javaClass.simpleName}") }
             _state.update {
                 it.copy(
                     item = item,
@@ -3257,6 +3310,14 @@ object Playback {
         p.prepare()
         applyScale()
         playerView?.setPlayer(p)
+        // 重建播放器（切解码方式）后 trackSelectionParameters 回到默认值，
+        // 这里把「本集用户已经关过字幕」重新落实到新实例上，别让它自己又选一条轨
+        if (subtitleUserDisabled) {
+            runCatching {
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+            }
+        }
 
         // 重开媒体前是实时偏移状态：prepare 之后要把它接回去。
         // 偏移已经清零（换了一份字幕 / 换了片）就把文字轨还给播放器 ——
@@ -3274,35 +3335,7 @@ object Playback {
         // 排查时也容易误判成播放器慢。重新起表后第一跳在 +200ms。
         startPositionPoller()
 
-        // 起播后头两秒探一次主线程卡顿：转圈撤不掉、进度条半天不动，很多时候不是
-        // 播放器慢，而是主线程被别的事占住（布局、解码器初始化、通知刷新）。
-        // 排查期间先留着，问题收敛后可以摘掉。
-        probeMainThreadGaps()
-
         scope.launch { loadSubtitleCandidates(item, server) }
-    }
-
-    /**
-     * 起播后 2.5 秒内每 50ms 打一次点，超过 80ms 没轮到就记一条。
-     *
-     * 只在排查起播卡顿时使用，日志 tag 与播放日志一致，过滤 主线程阻塞 即可。
-     */
-    private fun probeMainThreadGaps() {
-        val handler = Handler(Looper.getMainLooper())
-        val begin = SystemClock.elapsedRealtime()
-        var last = begin
-        val tick = object : Runnable {
-            override fun run() {
-                val now = SystemClock.elapsedRealtime()
-                val gap = now - last
-                if (gap > 80L) {
-                    Log.i(TAG, "主线程阻塞 ${gap}ms @ +${now - begin}ms")
-                }
-                last = now
-                if (now - begin < 2_500L) handler.postDelayed(this, 50L)
-            }
-        }
-        handler.postDelayed(tick, 50L)
     }
 
     private var pendingSeekMs: Long = 0L
@@ -3413,12 +3446,20 @@ object Playback {
         val builder = MediaItem.Builder().setUri(uri).setMediaMetadata(mediaMetadataFor(item))
         val subs = mutableListOf<MediaItem.SubtitleConfiguration>()
 
+        // 用户在本集里主动关过字幕：这一集的所有「自动挂」都要停下来。
+        //
+        // 旧实现只在开关那一刻改播放器的 trackSelectionParameters，重建媒体
+        // （换字幕后重开、切硬件解码、失败重试）时重新 setMediaItem + prepare，
+        // 内嵌字幕与同名外挂字幕会照常挂上 —— 用户看到的是「明明关了，切个解码又回来了」。
+        // 重新打开字幕会经 selectSubtitleTrack / 选文件，那条路会把标记清掉。
+        val autoSubsAllowed = !subtitleUserDisabled
+
         // 1) 本次会话强制外挂的字幕（用户在面板里选过）
-        forcedSubtitle?.let { target ->
+        if (autoSubsAllowed) forcedSubtitle?.let { target ->
             subs += subtitleConfiguration(target, forcedSubtitleName, EXTERNAL_SUBTITLE_ID_BASE)
         }
         // 2) 自动加载的同名本地字幕
-        if (forcedSubtitle == null && item.source == MediaSource.LOCAL && settings.autoLoadSubtitle) {
+        if (autoSubsAllowed && forcedSubtitle == null && item.source == MediaSource.LOCAL && settings.autoLoadSubtitle) {
             subtitleChoiceFor(item)?.let { choice ->
                 subs += subtitleConfiguration(choice.target, choice.name, EXTERNAL_SUBTITLE_ID_BASE)
                 // 自动挂载不进 restartWithSubtitle，平移基准得在这里补记：
@@ -3442,7 +3483,7 @@ object Playback {
         // 实测同一部片子一次 prepare 871ms、两次 1454~1745ms —— 用户说的
         // 「网速很快，打开网络视频还是要转一会」主要就是这多出来的一轮。
         // 字幕没缓存过时不能在这里挂（要读网络），仍交给 loadSubtitleCandidates。
-        if (forcedSubtitle == null && item.source == MediaSource.SMB && settings.autoLoadSubtitle) {
+        if (autoSubsAllowed && forcedSubtitle == null && item.source == MediaSource.SMB && settings.autoLoadSubtitle) {
             cachedSmbSubtitleFor(item)?.let { (path, name) ->
                 subs += subtitleConfiguration(path, name, EXTERNAL_SUBTITLE_ID_BASE)
                 if (subtitleBasePath == null) {
@@ -3596,7 +3637,22 @@ object Playback {
      * 要么已经不在列表里，要么文件本身已经没了，读一次只是白费带宽。
      */
     private fun releaseMedia(ensureCover: Boolean = false) {
+        // 先停「要不要播」，再 stop()。
+        //
+        // Media3 的 stop() 只把播放状态推到 IDLE，**不动 playWhenReady**（1.11 实测）。
+        // 只调 stop 的话，播放器会停在「IDLE + playWhenReady=true」这个组合上：
+        // 再进播放页时 prepare() 会自动开播，而界面读到的还是「没在播」——
+        // 于是新一次起播被当成重复而丢掉，表现就是黑屏 + 播放键点了没反应。
+        runCatching { player?.playWhenReady = false }
         runCatching { player?.stop() }
+        // 停播后把进度轮询收起。
+        //
+        // stop() 只把状态推到 IDLE，媒体条目还挂在播放器里（mediaItemCount 仍是 1），
+        // 轮询的「空闲降频」条件永远不成立 —— 停播、退出播放页之后它仍以 5Hz 空转，
+        // 每次都往 `_positionMs` 写一个恒为 0 的位置，白白唤醒主线程。
+        // 重新起播走 startAt，那里会重开这条轮询。
+        positionPoller?.cancel()
+        positionPoller = null
         // 播放结束后放开抽帧：返回列表页时还能按需补图
         Thumbnails.resumeRemoteThumbs()
         if (ensureCover) {
@@ -3970,14 +4026,23 @@ object Playback {
             _state.update { it.copy(error = "当前视频没有可投屏的地址") }
             return
         }
+        // 地址、标题、MIME 必须在**进入协程之前**取定：建连要 1~3 秒，这段时间里
+        // 用户完全可能已经换了下一集。旧实现把它们放在协程里读，会把上一集的地址
+        // 配下一集的标题投出去，投完之后还把手机暂停掉（看起来就是「投错片」）。
+        val seq = ++castSeq
+        val item = _state.value.item
+        val title = item?.fileName ?: "视频"
+        // MIME 必须和真实封装一致：电视按 protocolInfo 决定能不能拉，
+        // mkv 谎报成 video/mp4 时部分机型直接拒绝播放（放不出来）
+        val mime = item?.fileName?.let { com.yaoahos.mypureplayer.core.Formats.videoMimeOf(it) }
+            ?: "video/mp4"
         scope.launch {
-            val item = _state.value.item
-            val title = item?.fileName ?: "视频"
-            // MIME 必须和真实封装一致：电视按 protocolInfo 决定能不能拉，
-            // mkv 谎报成 video/mp4 时部分机型直接拒绝播放（放不出来）
-            val mime = item?.fileName?.let { com.yaoahos.mypureplayer.core.Formats.videoMimeOf(it) }
-                ?: "video/mp4"
             val ok = DlnaRenderer.play(device, url, title, mime)
+            // 建连期间用户换片/断开投屏：这次结果作废，把刚连上的那台关掉
+            if (seq != castSeq) {
+                runCatching { DlnaRenderer.stop(device) }
+                return@launch
+            }
             if (!ok) {
                 _state.update { it.copy(error = "投屏失败，请确认电视支持 DLNA 且在同一局域网") }
                 return@launch
@@ -4004,8 +4069,15 @@ object Playback {
         }
     }
 
+    /**
+     * 投屏代次：每次「投到某台设备」或「断开投屏」都自增。
+     * 建连是挂起操作，回来时若代次已经变了，这次投屏结果作废（见 selectDlna）。
+     */
+    private var castSeq = 0L
+
     /** 断开所有投屏回到本机播放 */
     fun stopCasting() {
+        castSeq++
         activeDlnaDevice?.let { device ->
             scope.launch { DlnaRenderer.stop(device) }
             activeDlnaDevice = null
@@ -4374,6 +4446,15 @@ object Playback {
             .map { SubtitleFile(it.name, Uri.fromFile(it).toString(), it.length()) }
     }
 
+    /**
+     * 用户挑字幕的代次。
+     *
+     * 选一份字幕往往要先下载/缓存（网络字幕尤其慢）。用户连点两份时，先选的那份
+     * 可能在后选的那份已经挂上之后才下载完，把刚生效的字幕又顶掉 —— 看上去就是
+     * 「点了第二次没反应，过一会儿又变回第一份」。只认最后一次选择。
+     */
+    private var subtitlePickSeq = 0L
+
     /** 带指定外挂字幕重新打开当前媒体，并回到原播放位置 */
     private fun restartWithSubtitle(
         target: String,
@@ -4382,10 +4463,16 @@ object Playback {
         soft: Boolean = true,
         /** 由 [shiftSubtitle] 发起时传 false：它本来就是从基准文件重挂载，不能把偏移清零 */
         resetShift: Boolean = true,
+        /** 由某次「用户选字幕」发起时传入，代次已过期就放弃（见 [subtitlePickSeq]） */
+        expectedSeq: Long? = null,
     ) {
         val s = _state.value
         if (expectedItemId != null && s.item?.id != expectedItemId) {
             Log.d(TAG, "字幕目标已切换，放弃挂载：$name")
+            return
+        }
+        if (expectedSeq != null && expectedSeq != subtitlePickSeq) {
+            Log.d(TAG, "用户已改选其它字幕，放弃挂载：$name")
             return
         }
         val index = s.queueIndex
@@ -4412,19 +4499,22 @@ object Playback {
     /** 从网络目录手动挑中任意字幕文件（URL 可来自别的目录） */
     fun selectSubtitleUrl(url: String, name: String) {
         val current = _state.value.item ?: return
+        val seq = ++subtitlePickSeq
         val server = serverFor(current)
         if (server == null || !url.startsWith("smb://")) {
-            restartWithSubtitle(url, name, expectedItemId = current.id)
+            restartWithSubtitle(url, name, expectedItemId = current.id, expectedSeq = seq)
             return
         }
         scope.launch {
+            // 下载前先看一眼代次：连点时没必要把已经作废的那份还去下
+            if (seq != subtitlePickSeq) return@launch
             val cached = remoteSubtitleFile(url, name)
             if (!cached.exists() || cached.length() <= 0L) {
                 withContext(Dispatchers.Main.immediate) { Notice.info("正在准备字幕…") }
             }
             val target = cacheRemoteSubtitle(server, url, name) ?: smbSubtitleUrl(server, url)
             withContext(Dispatchers.Main.immediate) {
-                restartWithSubtitle(target, name, expectedItemId = current.id)
+                restartWithSubtitle(target, name, expectedItemId = current.id, expectedSeq = seq)
             }
         }
     }
@@ -4432,6 +4522,7 @@ object Playback {
     /** 手动选择同目录下的其它字幕 */
     fun selectSubtitleFile(sub: SubtitleFile) {
         val current = _state.value.item ?: return
+        val seq = ++subtitlePickSeq
         if (forcedSubtitleName?.equals(sub.name, ignoreCase = true) == true) {
             _state.update { it.copy(autoSubtitleName = forcedSubtitleName) }
             refreshSubtitleTracks()
@@ -4448,11 +4539,15 @@ object Playback {
         }
         val server = serverFor(current)
         when {
+            // selectSubtitleUrl 会自己再进一次代次，这里跟着它走
             sub.uri.startsWith("smb://") && server != null -> selectSubtitleUrl(sub.uri, sub.name)
             sub.uri.startsWith("file://") -> restartWithSubtitle(
-                Uri.parse(sub.uri).path ?: sub.uri, sub.name, expectedItemId = current.id,
+                Uri.parse(sub.uri).path ?: sub.uri, sub.name,
+                expectedItemId = current.id, expectedSeq = seq,
             )
-            else -> restartWithSubtitle(sub.uri, sub.name, expectedItemId = current.id)
+            else -> restartWithSubtitle(
+                sub.uri, sub.name, expectedItemId = current.id, expectedSeq = seq,
+            )
         }
     }
 

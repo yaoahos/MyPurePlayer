@@ -48,6 +48,9 @@ class CredentialCipher(private val alias: String = DEFAULT_ALIAS) {
         return PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
+    /** 这条密码是否已经是密文（旧版本直接存明文，需要在这里识别出来重写） */
+    fun isEncrypted(stored: String): Boolean = stored.startsWith(PREFIX)
+
     fun decrypt(stored: String): String {
         if (stored.isEmpty() || !stored.startsWith(PREFIX)) return stored // 历史明文
         return runCatching {

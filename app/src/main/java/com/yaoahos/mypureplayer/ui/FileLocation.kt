@@ -359,6 +359,8 @@ object FileLocation {
             launchSingleTop = true
         }
         // 从外到内逐级压目录；返回栈本身即目录树历史，按返回键逐级 pop 露出父目录。
-        folderChain.forEach { path -> navController.navigateOnce(path) }
+        // allowChained = true：这是「一次性逐级压栈」，必须绕过 navigateOnce 的
+        // 同模式去重，否则只有第一级会进去、返回栈断掉（见 NavExt 注释）。
+        folderChain.forEach { path -> navController.navigateOnce(path, allowChained = true) }
     }
 }

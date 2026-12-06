@@ -394,11 +394,10 @@ private fun AppShell(tab: MainTab) {
         ) {
             androidx.compose.animation.AnimatedContent(
                 targetState = tab,
-                // 拖动期间禁止自动转场：否则两套几何同时生效（一只手动、一只自动），
-                // 画面会在两个位置之间来回跳。
                 transitionSpec = {
-                    // 底栏转场：满宽对穿（位移 1:1）+ 同步淡入淡出、方向按栏位左右顺序、
-                    // 180ms tween（见 PageMotion.tabEnter）。
+                    // 底栏转场：满宽对穿、方向按栏位左右顺序、
+                    // 180ms tween（见 PageMotion.tabEnter）。不做淡入 —— 新页从
+                    // 半透明淡入会让整页文字先虚后实，读起来就是"糊一下"。
                     val toRight = tabDirection(initialState.route, targetState.route) ?: true
                     tabEnter(toRight) togetherWith tabExit(toRight)
                 },
@@ -512,6 +511,12 @@ private fun Modifier.mainTabSwipe(
     var tracking = false
     var lastSwitchAt = 0L
     val fromTab = tab
+    // 本次手势里是不是**我们自己**消费了事件。
+    //
+    // 排序面板的「排序方式」那一行是 horizontalScroll，横向拖动时子节点会把移动事件
+    // 消费掉。父节点挂在最外层、只看 dx 与速度，于是同一次横拖既滚了那一行、又切了底栏。
+    // 子节点已经消费的移动事件一律放弃本次换页手势（自己消费的不算）。
+    var consuming = false
 
     awaitPointerEventScope {
         while (true) {
@@ -536,11 +541,17 @@ private fun Modifier.mainTabSwipe(
                     lastX = startX
                     lastAt = System.nanoTime()
                     velocityX = 0f
+                    consuming = false
                     tracking = true
                 }
 
                 PointerEventType.Move -> {
                     if (!tracking || change == null) continue
+                    // 别人先消费了（可横滚的行、缩放手势等）—— 这次不是换页手势
+                    if (change.isConsumed && !consuming) {
+                        tracking = false
+                        continue
+                    }
                     val dx = change.position.x - startX
                     val dy = change.position.y - startY
                     if (abs(dy) > abs(dx) && abs(dy) > 10f) {
@@ -549,7 +560,10 @@ private fun Modifier.mainTabSwipe(
                     }
                     // 一旦确认横向，就持续消费这些移动事件：卡片上的 clickable
                     // 因此取消 tap，横滑不会顺手点开某一行。
-                    if (abs(dx) > 12f && abs(dx) > abs(dy)) change.consume()
+                    if (abs(dx) > 12f && abs(dx) > abs(dy)) {
+                        change.consume()
+                        consuming = true
+                    }
                     val now = System.nanoTime()
                     val dt = (now - lastAt) / 1_000_000f
                     if (dt > 0f) velocityX = (change.position.x - lastX) / dt
@@ -561,6 +575,8 @@ private fun Modifier.mainTabSwipe(
                     if (!tracking || change == null) continue
                     tracking = false
                     if (bottomHidden.value.isNotEmpty()) continue
+                    // 抬手时若半路被子节点接手（比如滚动行先动了一步），照旧不换页
+                    if (change.isConsumed && !consuming) continue
                     val dx = change.position.x - startX
                     val far = abs(dx) >= distanceThreshold
                     val fast = abs(velocityX) >= velocityThreshold && abs(dx) >= 12f
@@ -602,7 +618,6 @@ private fun MainBottomBar(
     // 手势区由外层容器负责（竖屏 Box 上显式 navigationBarsPadding），不再混进玻璃。
     val accent = com.yaoahos.mypureplayer.ui.components.appGlass().accent
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-
     Row(
         Modifier.fillMaxWidth().height(56.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,

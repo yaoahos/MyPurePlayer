@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.components
 
+import com.yaoahos.mypureplayer.ui.PageMotion
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
@@ -117,7 +118,7 @@ private fun SheetBody(
         if (closing) return
         closing = true
         scope.launch {
-            progress.animateTo(0f, tween(EXIT_MS, easing = FastOutSlowInEasing))
+            progress.animateTo(0f, tween(PageMotion.SHEET_EXIT_MS, easing = FastOutSlowInEasing))
             dismiss.value()
         }
     }
@@ -128,7 +129,7 @@ private fun SheetBody(
     }
 
     LaunchedEffect(Unit) {
-        progress.animateTo(1f, tween(ENTER_MS, easing = FastOutSlowInEasing))
+        progress.animateTo(1f, tween(PageMotion.SHEET_ENTER_MS, easing = FastOutSlowInEasing))
     }
     // 横屏/折叠屏可用高度有限，面板不许超过窗口高度，避免内容被顶出屏幕上沿。
     val windowHeight = with(LocalDensity.current) {
@@ -193,10 +194,7 @@ private fun SheetBody(
                                         animate(
                                             initialValue = dragY,
                                             targetValue = 0f,
-                                            animationSpec = spring(
-                                                dampingRatio = 0.9f,
-                                                stiffness = 700f,
-                                            ),
+                                            animationSpec = PageMotion.SheetDragSettle,
                                         ) { value, _ -> dragY = value }
                                     }
                                 }
@@ -206,10 +204,7 @@ private fun SheetBody(
                                     animate(
                                         initialValue = dragY,
                                         targetValue = 0f,
-                                        animationSpec = spring(
-                                            dampingRatio = 1f,
-                                            stiffness = 700f,
-                                        ),
+                                        animationSpec = PageMotion.SheetDragCancel,
                                     ) { value, _ -> dragY = value }
                                 }
                             },
@@ -235,11 +230,9 @@ private fun SheetBody(
     }
 }
 
-/** 进场时长：与页面转场同一个节奏（约 220ms），起步快、落位干脆 */
-private const val ENTER_MS = 220
-
-/** 退场比进场更快：关闭是"撤回"，慢收会显得拖沓 */
-private const val EXIT_MS = 150
+// 面板时序已收进 PageMotion（SHEET_ENTER_MS / SHEET_EXIT_MS /
+// SheetDragSettle / SheetDragCancel）：项目约定"规格只在 PageMotion.kt 定义"，
+// 面板原先自留一套会与页面转场分叉。数值未变。
 
 /** 遮罩：比 M3 默认略浅，面板本身是半透明玻璃，压太黑就看不出透出来的内容了 */
 private val SCRIM = Color.Black.copy(alpha = 0.40f)

@@ -748,16 +748,25 @@ fun VideoGridCard(
                     maxLines = metaMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
-                // 外部传入的固定进度优先；否则订阅历史，删记录后进度条自己会消失
-                if (ratio > 0f) {
-                    Spacer(Modifier.height(3.dp))
-                    WatchProgressBar(
-                        progress = { ratio.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(0.86f).height(3.dp),
-                        // 与播放列表详情同一条轨道，别在玻璃卡上换成更显眼的 primaryContainer
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
-                    )
+                // 外部传入的固定进度优先；否则订阅历史，删记录后进度条自己会消失。
+                //
+                // **槽位恒定 6dp，不论有没有进度都占位**（2026-12-06 修卡片抖动）。
+                // 原来是 `if (ratio > 0f)` 才组合 Spacer + 进度条：时长探测完成的那一刻
+                // `watchProgress` 才可能从 0 变成 >0（它要求 total>0，而 total 就是时长），
+                // 于是卡片高度突然多出 3+3=6dp —— 用户看到的就是
+                // 「加载出视频时长时，卡片偶尔会收缩/放大一下」。
+                // 现在槽位固定、只把进度条的可见性交给 alpha：布局尺寸永远不变。
+                Spacer(Modifier.height(3.dp))
+                Box(Modifier.fillMaxWidth(0.86f).height(3.dp)) {
+                    if (ratio > 0f) {
+                        WatchProgressBar(
+                            progress = { ratio.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxSize(),
+                            // 与播放列表详情同一条轨道，别在玻璃卡上换成更显眼的 primaryContainer
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
+                        )
+                    }
                 }
             }
         }
@@ -858,14 +867,17 @@ fun VideoListRow(
                 maxLines = metaMaxLines,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (ratio > 0f) {
-                Spacer(Modifier.height(4.dp))
-                WatchProgressBar(
-                    progress = { ratio.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
-                )
+            // 同宫格卡：槽位恒定，避免时长/历史到位后行高跳动
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().height(3.dp)) {
+                if (ratio > 0f) {
+                    WatchProgressBar(
+                        progress = { ratio.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
+                    )
+                }
             }
         }
     }

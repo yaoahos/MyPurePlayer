@@ -266,4 +266,7 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // JVM 单测：NetworkState 的 IP 判定与 Crypto 的 PBKDF2 都不依赖 Android 运行时
+    testImplementation("junit:junit:4.13.2")
 }

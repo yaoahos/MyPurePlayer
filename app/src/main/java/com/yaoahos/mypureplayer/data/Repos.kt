@@ -74,7 +74,8 @@ class ServerRepo(context: Context) {
     }
 
     suspend fun load() {
-        val list = decryptAll(store.read())
+        val stored = store.read()
+        val list = decryptAll(stored)
         // 历史数据里可能躺着几条完全一样的共享位置（主机/共享/账号/密码都相同），
         // 列表上就是两张一模一样的卡片，用户分不清该点哪个、也删不干净。
         // 这里按「完全相同」合并成一条，只保留最先添加的那份。
@@ -83,8 +84,15 @@ class ServerRepo(context: Context) {
             val fingerprint = listOf(s.host.lowercase(), s.share, s.domain, s.username, s.password).joinToString("\u0000")
             seen.add(fingerprint)
         }
-        if (unique.size != list.size) {
+        // 升级上来的旧数据里密码是明文（没有 "CR:" 前缀）。旧实现只在「发现重复项」
+        // 时才落盘，正常配置永远走不到重写 —— 明文密码就一直躺在 smb_servers.json 里。
+        // 这里只要有一条不是密文，就整表用当前密钥重写一遍。
+        val hasPlaintext = stored.any { it.password.isNotEmpty() && !cipher.isEncrypted(it.password) }
+        // 地址/共享名被拆分修复过的条目也要落盘，否则每次启动都要再修一次
+        val repaired = stored.any { SmbInput.repair(it.host, it.share) != null }
+        if (unique.size != list.size || hasPlaintext || repaired) {
             runCatching { store.write(encryptAll(unique)) }
+                .onFailure { android.util.Log.w("ServerRepo", "凭据加密迁移失败，下次启动重试", it) }
         }
         _servers.value = unique
     }

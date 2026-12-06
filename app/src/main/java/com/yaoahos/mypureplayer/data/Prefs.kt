@@ -140,6 +140,9 @@ data class AppSettings(
     val vaultAscending: Boolean = false,
     /** 播放列表详情页的排列方式（持久化；列表顺序本身另存于播放列表数据） */
     val playlistGrid: Boolean = false,
+    /** 播放列表详情页的排序键；与其它列表页同一套 [SortKey] 名字 */
+    val playlistSort: String = "DATE",
+    val playlistAscending: Boolean = true,
     /**
      * 回收站自动清理。
      *
@@ -288,6 +291,8 @@ class SettingsRepo(private val context: Context) {
         val vaultSort = stringPreferencesKey("vault_sort")
         val vaultAscending = booleanPreferencesKey("vault_ascending")
         val playlistGrid = booleanPreferencesKey("playlist_grid")
+        val playlistSort = stringPreferencesKey("playlist_sort")
+        val playlistAscending = booleanPreferencesKey("playlist_ascending")
         val trashAutoClean = booleanPreferencesKey("trash_auto_clean")
         val trashRetentionDays = intPreferencesKey("trash_retention_days")
         val subtitleSize = intPreferencesKey("subtitle_size")
@@ -360,6 +365,8 @@ class SettingsRepo(private val context: Context) {
             vaultSort = prefs[Keys.vaultSort] ?: "DATE",
             vaultAscending = prefs[Keys.vaultAscending] ?: false,
             playlistGrid = prefs[Keys.playlistGrid] ?: false,
+        playlistSort = prefs[Keys.playlistSort] ?: "DATE",
+        playlistAscending = prefs[Keys.playlistAscending] ?: true,
             trashAutoClean = prefs[Keys.trashAutoClean] ?: true,
             trashRetentionDays = prefs[Keys.trashRetentionDays] ?: 30,
             subtitleSize = if (legacyAppearance) SubtitleDefaults.SIZE
@@ -428,6 +435,12 @@ class SettingsRepo(private val context: Context) {
             it[Keys.vaultSort] = s.vaultSort
             it[Keys.vaultAscending] = s.vaultAscending
             it[Keys.playlistGrid] = s.playlistGrid
+            it[Keys.playlistSort] = s.playlistSort
+            it[Keys.playlistAscending] = s.playlistAscending
+            // 恢复备份时这几项以前被漏掉：换机之后「自动清理」回到默认、无痕模式被悄悄关掉。
+            it[Keys.trashAutoClean] = s.trashAutoClean
+            it[Keys.trashRetentionDays] = s.trashRetentionDays
+            it[Keys.incognito] = s.incognito
             it[Keys.subtitleSize] = s.subtitleSize
             it[Keys.subtitleColor] = s.subtitleColor
             it[Keys.subtitleEdge] = s.subtitleEdge
@@ -630,5 +643,18 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setPlaylistGrid(grid: Boolean) {
         context.settingsDataStore.edit { it[Keys.playlistGrid] = grid }
+    }
+
+    /**
+     * 播放列表详情页的排序也落盘。
+     *
+     * 之前这一页（以及宫格方式）只在内存里改：全站其它五个列表页都把排序写进
+     * DataStore，只有这里退出再进来又回到「日期 · 升序」，用户以为排序没生效。
+     */
+    suspend fun setPlaylistSort(sort: String, ascending: Boolean) {
+        context.settingsDataStore.edit {
+            it[Keys.playlistSort] = sort
+            it[Keys.playlistAscending] = ascending
+        }
     }
 }

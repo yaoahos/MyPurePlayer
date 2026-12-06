@@ -665,8 +665,12 @@ fun PlayerScreen(navController: NavHostController) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val state by Playback.state.collectAsStateWithLifecycle()
-    // 进度独立订阅：每 300ms 的进度更新只重组进度条/时间文本，不带动整页
-    val playbackPosition by Playback.positionMs.collectAsStateWithLifecycle()
+    // 进度独立订阅：每 200ms 的进度更新只重组进度条/时间文本，不带动整页。
+    //
+    // 这里刻意**不**用 `by`：委托在函数作用域读 `.value`，等于让这个两千多行的
+    // composable 每 200ms 全量重组一次；点号取用只在底部控制栏那两行读值，
+    // 重组范围就收在那一小块里。
+    val playbackPosition = Playback.positionMs.collectAsStateWithLifecycle()
     val pipActive by Playback.pictureInPictureState.collectAsStateWithLifecycle()
     val queue by Playback.queue.collectAsStateWithLifecycle()
     val tracks by Playback.subtitleTracks.collectAsStateWithLifecycle()
@@ -1992,8 +1996,9 @@ fun PlayerScreen(navController: NavHostController) {
                 ?: state.item?.let { com.yaoahos.mypureplayer.media.Thumbnails.displayDuration(it) }
                 ?: 0L
             val durationReady = duration > 0L
-            val fraction = scrubbing ?: if (durationReady) (playbackPosition.toFloat() / duration) else 0f
-            val shownPosition = scrubbing?.let { (it * duration).toLong() } ?: playbackPosition
+            val currentPosition = playbackPosition.value
+            val fraction = scrubbing ?: if (durationReady) (currentPosition.toFloat() / duration) else 0f
+            val shownPosition = scrubbing?.let { (it * duration).toLong() } ?: currentPosition
 
             val glass = playerGlass()
             // 横竖屏统一用透明渐变溶进画面：竖屏原来那一块带圆角的实色玻璃底

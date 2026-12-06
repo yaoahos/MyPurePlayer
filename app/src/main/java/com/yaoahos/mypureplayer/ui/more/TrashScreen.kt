@@ -74,6 +74,7 @@ import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
+import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SelectionBadge
@@ -81,6 +82,7 @@ import com.yaoahos.mypureplayer.ui.components.SelectionMoreSheet
 import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
 import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
@@ -144,10 +146,12 @@ fun TrashScreen(navController: NavHostController) {
     val appSettings by Graph.settings.settings.collectAsStateWithLifecycle(
         initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
     )
-    var sortKey by remember { mutableStateOf(runCatching { SortKey.valueOf(appSettings.trashSort) }.getOrDefault(SortKey.DATE)) }
-    var ascending by remember { mutableStateOf(appSettings.trashAscending) }
-    var sortSheetOpen by remember { mutableStateOf(false) }
-    var sortDraft by remember { mutableStateOf<MediaSortDraft?>(null) }
+    // 排序与面板状态一并存过配置变更：面板的预览会立刻改进正式设置（按一下排序就变了），
+    // 快照若在旋转时丢掉，再点「取消」回滚到的就是被预览改过的值，回不到打开面板之前。
+    var sortKey by rememberSaveable { mutableStateOf(runCatching { SortKey.valueOf(appSettings.trashSort) }.getOrDefault(SortKey.DATE)) }
+    var ascending by rememberSaveable { mutableStateOf(appSettings.trashAscending) }
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
     // 宫格 / 列表：与本地页、播放列表共用同一个「排列与排序」面板。
     var gridMode by rememberSaveable { mutableStateOf(appSettings.trashGrid) }
     LaunchedEffect(appSettings.trashGrid, appSettings.trashSort, appSettings.trashAscending) {
@@ -275,7 +279,16 @@ fun TrashScreen(navController: NavHostController) {
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (t: Throwable) {
-                message = t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试"
+                // 失败走弹窗，不写在列表上方那行小字里。
+                //
+                // 那行字原本同时承担「正在恢复…」进度与结果，失败时和成功同色同位置，
+                // 用户很容易当成又一条普通说明而滑过去；而且它会被下一次操作直接覆盖。
+                // 失败是需要用户确认过的结果，按项目约定归 [Alerts]。
+                message = null
+                Alerts.error(
+                    t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试",
+                    Alerts.Title.OPERATION,
+                )
             }
         }
     }
@@ -375,7 +388,7 @@ fun TrashScreen(navController: NavHostController) {
                                 sortDraft = MediaSortDraft(gridMode, sortKey.name, ascending)
                                 sortSheetOpen = true
                             }) {
-                                Icon(Icons.Rounded.Tune, contentDescription = "排序")
+                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                             }
                             // 清空是破坏性操作：图标也用错误色，不再和普通动作长一样
                             IconButton(onClick = { confirmClear = true }) {

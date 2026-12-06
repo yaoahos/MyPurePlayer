@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.more
 
+import com.yaoahos.mypureplayer.data.IssueText
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.compose.foundation.background
@@ -249,7 +250,7 @@ fun BackupScreen(navController: NavHostController) {
             r.onSuccess {
                 savedConfig = config()
                 Notice.success("已保存")
-            }.onFailure { Notice.error(it.message ?: "保存失败") }
+            }.onFailure { Notice.error(IssueText.reason(it, "保存失败")) }
         }
     }
 
@@ -286,7 +287,7 @@ fun BackupScreen(navController: NavHostController) {
             }
             busyOp = null
             result.onSuccess { Notice.success("已备份") }
-                .onFailure { Notice.error(it.message ?: "备份失败") }
+                .onFailure { Notice.error(IssueText.reason(it, "备份失败")) }
         }
     }
 
@@ -312,7 +313,7 @@ fun BackupScreen(navController: NavHostController) {
                 }
             }
             busyOp = null
-            result.onFailure { Notice.error(it.message ?: "读取备份失败") }
+            result.onFailure { Notice.error(IssueText.reason(it, "读取备份失败")) }
         }
     }
 
@@ -328,7 +329,7 @@ fun BackupScreen(navController: NavHostController) {
             }
             busyOp = null
             result.onSuccess { pending = it }
-                .onFailure { Notice.error(it.message ?: "云端备份读取失败") }
+                .onFailure { Notice.error(IssueText.reason(it, "云端备份读取失败")) }
         }
     }
 
@@ -343,7 +344,7 @@ fun BackupScreen(navController: NavHostController) {
             busyOp = null
             result.onSuccess { files ->
                 if (files.isEmpty()) Notice.warn("云端还没有备份") else cloudFiles = files
-            }.onFailure { Notice.error(it.message ?: "读取云端备份列表失败") }
+            }.onFailure { Notice.error(IssueText.reason(it, "读取云端备份列表失败")) }
         }
     }
 
@@ -365,8 +366,8 @@ fun BackupScreen(navController: NavHostController) {
                 }
                 Notice.success("已上传")
             }.onFailure {
-                lastResult = it.message ?: "上传失败"
-                Notice.error(it.message ?: "上传失败")
+                lastResult = IssueText.reason(it, "上传失败")
+                Notice.error(IssueText.reason(it, "上传失败"))
             }
         }
     }
@@ -384,7 +385,7 @@ fun BackupScreen(navController: NavHostController) {
                 CloudBackupScheduler.apply(context, hours)
             }.onSuccess {
                 Notice.success(if (hours == 0) "已关闭自动备份" else "已开启自动备份")
-            }.onFailure { Notice.error(it.message ?: "设置失败") }
+            }.onFailure { Notice.error(IssueText.reason(it, "设置失败")) }
             busyOp = null
         }
     }
@@ -548,7 +549,7 @@ fun BackupScreen(navController: NavHostController) {
                                     Notice.success(
                                         if (connectionSaved()) "连接正常" else "连接正常，请点击「保存」",
                                     )
-                                }.onFailure { Notice.error(it.message ?: "连接失败") }
+                                }.onFailure { Notice.error(IssueText.reason(it, "连接失败")) }
                             }
                         },
                     )
@@ -700,7 +701,7 @@ fun BackupScreen(navController: NavHostController) {
                             pendingLocalText = null
                             localRestoreError = null
                         }.onFailure {
-                            localRestoreError = it.message ?: "密码错误，或备份文件已损坏"
+                            localRestoreError = IssueText.reason(it, "密码错误，或备份文件已损坏")
                         }
                     }
                 }
@@ -907,7 +908,8 @@ private fun PasswordDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column {
+            // 密码框最多两个 + 提示与错误行：横屏大字号下滑动而不是被弹窗裁掉
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 GlassTextField(
                     value = password,
                     onValueChange = { password = it },

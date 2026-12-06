@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.local
 
+import com.yaoahos.mypureplayer.data.IssueText
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
@@ -55,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,6 +100,7 @@ import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.MediaFolderRow
 import com.yaoahos.mypureplayer.ui.components.MediaInfoDialog
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
+import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.mediaDuration
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -152,7 +155,7 @@ fun LocalScreen(
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var gridMode by rememberSaveable { mutableStateOf(settings.localGrid) }
-    var sortSheetOpen by remember { mutableStateOf(false) }
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
     var sortName by rememberSaveable { mutableStateOf(settings.localSort) }
     var ascending by rememberSaveable { mutableStateOf(settings.localAscending) }
     // null = 全部视频（首页）；非 null = 本页所在的文件夹目的地（固定不变）。
@@ -205,7 +208,7 @@ fun LocalScreen(
     // 文件夹目的地与其它内层页一致：靠 PageRoot 的不透明背景把底栏盖住，
     // 进/出时由页面侧滑"一体"遮住或露出底栏。之前这里额外把底栏从组合里
     // 直接移除，导致底栏先闪消失、页面才滑入，返回时反过来（底栏最后才闪出来）。
-    var sortDraft by remember { mutableStateOf<MediaSortDraft?>(null) }
+    var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
 
     // 长按只进入选择态；动作从顶栏 / 底部四宫格操作栏发起。
     val selection = remember { ListSelection() }
@@ -283,6 +286,16 @@ fun LocalScreen(
     }
 
     /**
+     * 自动扫描节流时间戳，**每个页面实例各一份**。
+     *
+     * 之前是文件级全局变量：从本地页切到别处、再回到本地页（新实例）时，
+     * 仍会被上一个实例写入的时间戳挡住，1.5 秒内的「回来就补一次扫描」被静默跳过，
+     * 表现为刚删/加的视频回到本地页还没出现。现在随实例 remember，节流只在
+     * 同一个实例内生效（同一页面里来回切页仍不重复扫），换实例从 0 起算。
+     */
+    val lastAutoScanAt = remember { mutableLongStateOf(0L) }
+
+    /**
      * 回到本页时补一次静默扫描。
      *
      * 必须**等转场结束**再扫：MediaStore 查询回来会换掉整个 videos 列表，
@@ -295,8 +308,8 @@ fun LocalScreen(
     fun autoScan() {
         if (!granted) return
         val now = System.currentTimeMillis()
-        if (now - lastAutoScanAt < AUTO_SCAN_MIN_GAP_MS) return
-        lastAutoScanAt = now
+        if (now - lastAutoScanAt.longValue < AUTO_SCAN_MIN_GAP_MS) return
+        lastAutoScanAt.longValue = now
         scope.launch { Graph.local.scan(silent = true) }
     }
 
@@ -501,7 +514,7 @@ fun LocalScreen(
             // 两种结果都等这次自动刷新收圈后再提示，顺序一致。
             result.fold(
                 onSuccess = { scanThenNotice(it) },
-                onFailure = { scanThenNotice(it.message ?: "操作失败", error = true) },
+                onFailure = { scanThenNotice(IssueText.reason(it, "操作失败"), error = true) },
             )
         }
     }
@@ -890,7 +903,7 @@ fun LocalScreen(
                     val fresh = Graph.local.freshById(item.id) ?: item
                     FileOps.rename(context, fresh, newName).fold(
                         onSuccess = { "已重命名为 $newName" },
-                        onFailure = { it.message ?: "重命名失败" },
+                        onFailure = { IssueText.reason(it, "重命名失败") },
                     )
                 }
             },
@@ -917,7 +930,7 @@ fun LocalScreen(
                     else FileOps.moveTo(context, fresh, dir, onProgress)
                     result.fold(
                         onSuccess = { if (isCopy) "复制完成" else "移动完成" },
-                        onFailure = { it.message ?: "操作失败" },
+                        onFailure = { IssueText.reason(it, "操作失败") },
                     )
                 }
             },
@@ -1023,7 +1036,7 @@ fun LocalScreen(
                                     Graph.forgetGone(listOf(fresh))
                                     "已移入回收站"
                                 },
-                                onFailure = { it.message ?: "删除失败" },
+                                onFailure = { IssueText.reason(it, "删除失败") },
                             )
                         }
                     }
@@ -1200,7 +1213,7 @@ private fun hideToVault(
                     Graph.forgetGone(request.items)
                     "已将 $count 个视频移入保险箱"
                 },
-                onFailure = { it.message ?: "移入失败" },
+                onFailure = { IssueText.reason(it, "移入失败") },
             )
         } finally {
             // 在本地页解锁只服务于这一次加密动作，做完就把数据密钥从内存里收掉。
@@ -1233,4 +1246,3 @@ fun startPlayback(navController: NavHostController, item: VideoItem) {
 private const val AUTO_SCAN_MIN_GAP_MS = 1_500L
 /** 等页面转场落位后再做重活（扫描 / 列表重建） */
 private const val TRANSITION_SETTLE_MS = 320L
-private var lastAutoScanAt = 0L

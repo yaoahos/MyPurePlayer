@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.more
 
+import com.yaoahos.mypureplayer.data.IssueText
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
@@ -116,7 +117,7 @@ object VaultBiometric {
                     ) {
                         onCancel?.invoke()
                     } else {
-                        onError(errString.toString())
+                        onError(biometricError(errorCode, errString))
                     }
                 }
 
@@ -134,7 +135,7 @@ object VaultBiometric {
         val crypto = cipher?.let { BiometricPrompt.CryptoObject(it) }
         runCatching {
             if (crypto != null) prompt.authenticate(info, crypto) else prompt.authenticate(info)
-        }.onFailure { onError(it.message ?: "无法启动指纹验证") }
+        }.onFailure { onError(IssueText.reason(it, "无法启动指纹验证")) }
     }
 
     /** 纯身份验证：不绑定密钥，只确认是本人（用于开启指纹解锁等敏感开关）。 */
@@ -156,7 +157,7 @@ object VaultBiometric {
                     if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
                     ) {
-                        onError(errString.toString())
+                        onError(biometricError(errorCode, errString))
                     }
                 }
 
@@ -172,7 +173,7 @@ object VaultBiometric {
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
         runCatching { prompt.authenticate(info) }
-            .onFailure { onError(it.message ?: "无法启动指纹验证") }
+            .onFailure { onError(IssueText.reason(it, "无法启动指纹验证")) }
     }
 
     /**
@@ -280,6 +281,17 @@ fun VaultSetupDialog(
                 }
                 if (pin.isNotEmpty() && pin != confirm && confirm.isNotEmpty()) {
                     Text("两次输入的密码不一致", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                }
+                // 弱密码提示，不阻断设置。
+                //
+                // 四位数字在手机上最好按，也最容易被猜到；但下限就是用户自己定的
+                // （"四位数字是手机上最顺手的长度"），所以这里只提醒、不拦。
+                if (pin.length == Graph.vault.minPinLength() && pin.all { it.isDigit() }) {
+                    Text(
+                        "四位数字最好按，但也最容易被猜到；可以再加几位字母，同样能记住。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 error?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
@@ -641,5 +653,38 @@ private fun UnlockBody(
                 tone = com.yaoahos.mypureplayer.ui.components.GlassButtonTone.Neutral,
             )
         }
+    }
+}
+
+/**
+ * 生物识别的错误码 → 用户能看懂的话。
+ *
+ * 原先直接把 `errString` 抛给界面。那是**系统给的原文**，取决于 ROM 语言：
+ * 中文 ROM 多半是中文，但英文 ROM、部分 MIUI 版本会给英文整句
+ * （"Too many attempts. Try again later."），而 `ERROR_LOCKOUT` / `ERROR_HW_UNAVAILABLE`
+ * 这类码的原文本就偏技术，用户不知道该做什么。
+ *
+ * 所以按**错误码**翻，不按原文翻：错误码是稳定的 ABI，原文不是。
+ * 认不出的码才退回原文（至少还是个说法），但绝不拼接。
+ */
+private fun biometricError(errorCode: Int, errString: CharSequence): String = when (errorCode) {
+    BiometricPrompt.ERROR_LOCKOUT,
+    BiometricPrompt.ERROR_LOCKOUT_PERMANENT ->
+        "指纹尝试次数过多，请稍后再试，或改用密码"
+    BiometricPrompt.ERROR_HW_UNAVAILABLE ->
+        "这台设备的指纹暂时不可用，请改用密码"
+    BiometricPrompt.ERROR_NO_BIOMETRICS,
+    BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL ->
+        "还没有录入指纹，请先在系统设置里添加，或用密码"
+    BiometricPrompt.ERROR_TIMEOUT ->
+        "等待指纹超时，请重试"
+    BiometricPrompt.ERROR_UNABLE_TO_PROCESS ->
+        "读指纹失败，请再按一次"
+    BiometricPrompt.ERROR_CANCELED ->
+        "验证已取消"
+    else -> {
+        val raw = errString.toString().trim()
+        // 认不出的码：原文非空就用它（系统自己的说法通常还能读懂），否则给一句兜底
+        raw.ifEmpty { "指纹验证失败，请改用密码" }
     }
 }

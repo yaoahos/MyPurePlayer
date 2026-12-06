@@ -25,9 +25,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Close
@@ -440,7 +442,8 @@ private fun StreamEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (editing) "编辑串流" else "新建串流") },
         text = {
-            Column {
+            // 名称/地址两个输入框 + 错误行，横屏大字号下弹窗会放不下：让内容自己滚
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 GlassTextField(
                     value = name,
                     onValueChange = { name = it },

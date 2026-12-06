@@ -103,6 +103,13 @@ object ConfigBackup {
         val vaultSort: String = "DATE",
         val vaultAscending: Boolean = false,
         val playlistGrid: Boolean = false,
+        val playlistSort: String = "DATE",
+        val playlistAscending: Boolean = true,
+        // 回收站自动清理与隐私开关也要跟着备份：缺了这几项，换机恢复后
+        // 「自动清理」会回到默认、无痕模式被悄悄关掉，用户以为是设置丢了。
+        val trashAutoClean: Boolean = true,
+        val trashRetentionDays: Int = 30,
+        val incognito: Boolean = false,
         // 旧备份文件里没有这五项：与运行时共用同一套默认值，避免恢复后样式跳变
         val subtitleSize: Int = SubtitleDefaults.SIZE,
         val subtitleColor: Int = SubtitleDefaults.COLOR,
@@ -240,6 +247,11 @@ object ConfigBackup {
                 vaultSort = s.vaultSort,
                 vaultAscending = s.vaultAscending,
                 playlistGrid = s.playlistGrid,
+                playlistSort = s.playlistSort,
+                playlistAscending = s.playlistAscending,
+                trashAutoClean = s.trashAutoClean,
+                trashRetentionDays = s.trashRetentionDays,
+                incognito = s.incognito,
                 subtitleSize = s.subtitleSize,
                 subtitleColor = s.subtitleColor,
                 subtitleEdge = s.subtitleEdge,

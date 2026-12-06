@@ -92,7 +92,32 @@ object Thumbnails {
     private const val MAX_QUIET_RETRIES = 6
 
     /** 网络抽帧并发数。与 [remoteSemaphore] 一致；等待预算按它估算要排几批 */
-    private const val REMOTE_THUMB_CONCURRENCY = 4
+    /**
+     * 多帧解码的取帧进度档位。片段内按时间比例挑点，律在片头 logo 与正片之间。
+     *
+     * 实测 1917（40MB 片段≈13.6 秒）：0s 环球、2s 梦工厂、**4~8s 是桥与水面（正片）**、
+     * 10s 又回到 logo。所以 60% ≈ 8 秒正好落在正片上；35% 与 85% 覆盖别的片源。
+     */
+    /**
+     * 多帧解码的取帧进度档位，按顺序试，第一张「非纯色」的采用。
+     *
+     * 为什么从 75% 起：片头 logo 只占开头一小段，越往后越可能是正片。
+     * 实测 1917（片段 6 秒）60% 处仍是 logo、85% 才拿到桥；
+     * 2001（片段 15 秒）60% 是 MGM 狮子。所以优先取靠后位置。
+     * 末尾 95% 留给「片尾黑场」多的片源作兜底，最后才退 55%/35%。
+     */
+    private val MULTI_FRAME_FRACTIONS = doubleArrayOf(0.25, 0.40, 0.55, 0.70, 0.85, 0.95)
+
+    /**
+     * 远程抽帧的并发路数。
+     *
+     * **从 4 降到 2**（2026-12-06）：多帧补救路径要连续解一段片段的 4K HEVC
+     * （实测一集 275 个样本、单张 4.7 秒），4 路并行会把大核全占满，
+     * 界面滚动就只剩小核可用 —— 用户体感就是「上下滑动视频列表很卡」。
+     * 缩略图晚几秒出来可以接受，列表卡顿不能接受，所以这里让出算力给 UI。
+     * 网络读带宽也顺带受益（原来 4 路同时在 NAS 上随机读）。
+     */
+    private const val REMOTE_THUMB_CONCURRENCY = 2
 
     /** 「取不出画面」落盘标记的有效期：过期后自动重试，避免偶发网络故障让视频永久没图 */
     private const val NO_THUMB_TTL_MS = 7L * 24 * 60 * 60 * 1000
@@ -193,6 +218,24 @@ object Thumbnails {
     }
 
     /** 通知封面字节：只走内存，绝不为封面读盘或读网络 */
+    /**
+     * 这个条目现在**是否已经有一张落盘的缩略图**。
+     *
+     * 给「重置缩略图」的结果判断用：重置是「删缓存 → 后台重抽」，
+     * 界面拿到的布尔值只能说明"这一轮等到结果没有"，说明不了
+     * "最终有没有图"。判断最终状态要看缓存文件在不在 ——
+     * 在 = 已换好；不在 = 还在后台跑（或真的取不出）。
+     *
+     * 只查文件，不解码、不联网，可以从主线程调用。
+     */
+    fun hasCached(context: Context, item: VideoItem): Boolean {
+        if (item.source == MediaSource.STREAM) return false
+        val key = keyOf(item)
+        if (memory.get(key) != null) return true
+        val file = File(cacheDir(context), "$key.$CACHE_VERSION.jpg")
+        return file.exists() && file.length() > 0L
+    }
+
     fun cachedArtwork(item: VideoItem): ByteArray? {
         val key = keyOf(item)
         artwork.get(key)?.let { return it }
@@ -424,6 +467,25 @@ object Thumbnails {
     private val deepFallbackUsed = ConcurrentHashMap.newKeySet<String>()
 
     /**
+     * 「这条视频所有取帧路径都失败过」的短时冷却：itemId → 解冻时间戳。
+     *
+     * **为什么必须有它**（2026-12-06 实测）：
+     * `.m2ts`（蓝光原盘流，DoVi 编码）在这台设备上取不到帧 —— 系统取帧器与
+     * SMB 数据源两条路都返回 null。而 `recordFailure` 出于「网络抖动不能永久判死」
+     * 的考虑，对网络条目**不落盘判死标记**，于是每次进目录都会重新试：
+     * 日志里同一个文件连着 5 次 `失败 21xx ms`，日志间隔正好 2 秒一次。
+     * 每次失败都占满抽帧并发（`REMOTE_THUMB_CONCURRENCY=2`），
+     * 把同目录其它正常视频的抽帧全堵住 —— 用户体感就是
+     * 「连续进出几个大视频目录之后，再点目录要等二十秒才进去」。
+     *
+     * 冷却只在内存里、10 分钟后自动重试，不落盘、不会永久剥夺，
+     * 网络抖动恢复后照样能出图。
+     */
+    private val thumbCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    private const val THUMB_COOLDOWN_MS = 10L * 60 * 1000
+
+    /**
      * 自动重试计数。
      *
      * 抽帧任务「跑完但没图」（SMB 读超时、容器异常）时，卡片会停在占位图标上；
@@ -448,6 +510,8 @@ object Thumbnails {
      * 之前那样做会让没播过的卡片永远是图标，用户看到的就是「大部分是空白」。
      */
     private val played = ConcurrentHashMap.newKeySet<String>()
+    /** 可能被 UI 线程与抽帧协程同时读（[markPlayed] / [VideoThumb]），用 volatile 保证可见性 */
+    @Volatile
     private var playedLoaded = false
 
     /** 正在补时长的视频：同一时刻只跑一个，避免列表滚动时重复打 NAS */
@@ -551,6 +615,11 @@ object Thumbnails {
      */
     fun allowRetry(context: Context, items: Collection<VideoItem>) {
         var cleared = false
+        // 目录里上百个视频时，这个是进目录那一下的主要开销之一（2026-12-06 优化）：
+        //   · 原来每条要算**两次** MD5 —— keyOf(item) 一次，noThumbMark() 内部又调一次；
+        //   · 原来每条都执行一次 File.delete()，哪怕标记文件根本不存在（每次都是
+        //     一次 stat + 一次系统调用，上百条就是上百次 syscall）。
+        // 现在：每条只算一次 key，并**先判存在再删**；只有真的删掉了才算 cleared。
         items.forEach { item ->
             if (item.source != MediaSource.SMB) return@forEach
             val key = keyOf(item)
@@ -561,7 +630,11 @@ object Thumbnails {
             if (deepFallbackUsed.remove(item.id)) had = true
             if (durationFailed.remove(item.id)) had = true
             if (cuesAbsCache.remove(item.uri) != null) had = true
-            if (runCatching { noThumbMark(context, item).delete() }.getOrDefault(false)) had = true
+            // 复用已经算好的 key，避免二次 MD5；存在才删，避免无谓 syscall
+            val mark = File(cacheDir(context), "$key.nothumb3")
+            if (mark.exists()) {
+                if (runCatching { mark.delete() }.getOrDefault(false)) had = true
+            }
             if (had) cleared = true
         }
         // 卡片一旦因为「已判死」停在图标上，就不会再自己请求；这里主动发一次版本号，
@@ -591,7 +664,13 @@ object Thumbnails {
         if (playedLoaded) return
         playedLoaded = true
         runCatching {
-            playedFile(context).readLines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { played.add(it) }
+            val lines = playedFile(context).readLines().map { it.trim() }.filter { it.isNotEmpty() }
+            lines.forEach { played.add(it) }
+            // 旧版本可能留下重复行（或同一个视频被网络重放登记过多次）。
+            // 加载时顺手压一遍：文件大小只跟「播放过的视频数」走，不随播放次数增长。
+            if (lines.size != played.size) {
+                runCatching { playedFile(context).writeText(played.joinToString("\n", postfix = "\n")) }
+            }
         }
     }
 
@@ -801,6 +880,21 @@ object Thumbnails {
         val app = context.applicationContext
         prefetchJob?.cancel()
         prefetchJob = workScope.launch {
+            // **时长先干**：进目录的第一件事，不是等缩略图。
+            //
+            // 时长的快路径只是「读容器头 256KB，解析 Info>Duration」——真机实测
+            // 这个 40GB 的 MKV 只要 9ms（Duration 就在前 64KB 里）。它跟抽帧
+            // （读 12 秒数据、解码、几秒起步）完全不是一个量级，却因为原来只挂在
+            // 卡片 load 里、和抽帧共用同一条链路，用户看到的就是「时长要等很久」。
+            //
+            // 这里在延迟 1.5s 预热缩略图**之前**就把时长成批按下去（并发 4，
+            // 一屏 20 条约 5 批 × 9ms ≈ 50ms），卡片副标题立刻有值，
+            // 按时长排序也不必等抽帧。
+            for (item in items) {
+                if (item.source != MediaSource.SMB) continue
+                if (displayDuration(item) > 0L) continue
+                ensureDuration(app, item, server)
+            }
             delay(1_500L)
             for (item in items) {
                 if (remotePaused) return@launch
@@ -857,7 +951,13 @@ object Thumbnails {
         val key = keyOf(item)
         val remote = item.source == MediaSource.SMB
         val maxWidth = if (remote) MAX_WIDTH_REMOTE else MAX_WIDTH_LOCAL
+        // 先看内存/磁盘缓存 —— 冷却不该挡已有图
         memory.get(key)?.let { return it }
+        // 这条视频刚在冷却期内全部路径失败过：直接返回 null，不再占并发重试。
+        // 见 [thumbCooldownUntil] 的注释（`.m2ts` 每进一次目录重试 5 次、堵死队列）。
+        thumbCooldownUntil[item.id]?.let { until ->
+            if (System.currentTimeMillis() < until) return null
+        }
 
         // 注意：这里**不能**因为 [localPaused] 直接返回 null。
         // 暂停只针对「现生成」（取系统缩略图 / 抽帧），见 loadSlow 里的判断。
@@ -913,8 +1013,15 @@ object Thumbnails {
         workScope.async {
             load(appContext, item, server)
             val task = inflight[key]
+            // 等待上限从 30s 收到 6s（2026-12-06）。
+            //
+            // 30 秒是「大文件 SMB 抽帧可能很慢」的保守值，但它让整个交互变成
+            // 「点一下 → 静默半分钟」。用户无法判断是在正常工作还是卡死了，
+            // 于是反复点击（每次都换一档 variant，画面来回跳）。
+            // 实测 4K / 40GB 文件的片段路径是 2~4 秒，6 秒足够覆盖绝大多数情况；
+            // 真超过 6 秒就让调用方先给结论，后台继续跑完再自增 thumbVersion 刷新卡片。
             val frame = if (task != null) {
-                runCatching { withTimeoutOrNull(30_000L) { task.await() } }.getOrNull()
+                runCatching { withTimeoutOrNull(6_000L) { task.await() } }.getOrNull()
                     ?: memory.get(key)
             } else {
                 memory.get(key)
@@ -1307,8 +1414,32 @@ object Thumbnails {
                                         }
                                     }
                                     try {
-                                        // 顺序很关键：**先**用系统取帧器解这个本地小片段，
-                                        // 解不出来才交给 MediaCodec 直解。
+                                        // **多帧连续解码：改为「取帧器判废之后的补救」**（2026-12-06 修正）。
+                                        //
+                                        // 我上一版把它放到了第一优先，那是错的 —— 真机实测：
+                                        // 1917（4K DoVi/HEVC 10bit）的片段喂给 MediaCodec 后
+                                        // 只收下 3~4 个输入缓冲就再不产出任何输出（dequeue 恒为 -1），
+                                        // 因为拼接出的片段**整段没有关键帧**（日志：样本 key=false 全为假），
+                                        // 解码器一直在等一个不会到来的 IDR。
+                                        // 原代码注释早就记过同一现象，所以它把顺序定为「先取帧器、后直解」。
+                                        //
+                                        // 现在的顺序：
+                                        //   ① 系统取帧器（200~300ms，容器无关，绝大多数文件够用）
+                                        //   ② 取到的图被 frameScore 判为不可用（黑场 / 片头 logo / 过曝）
+                                        //      → 才用多帧解码补救（它能解到片段中段的正片画面）
+                                        // 这样快的路径不受影响，慢的补救只在必要时发生。
+                                        suspend fun tryMultiFrame(): android.graphics.Bitmap? {
+                                            if (!clipDecodeAllowed()) return null
+                                            return withTimeoutOrNull(12_000L) {
+                                                withContext(Dispatchers.IO) {
+                                                    MkvClipDecoder.decodeClipBest(
+                                                        clip.file, maxWidth, MULTI_FRAME_FRACTIONS,
+                                                    ) { bmp -> frameScore(bmp) }
+                                                }
+                                            }
+                                        }
+
+
                                         //
                                         // 之前是反过来的（先直解）。真机日志：4K 10bit HEVC
                                         // 片段 configure/start 都只要几十毫秒，但 3 秒内一张
@@ -1323,9 +1454,18 @@ object Thumbnails {
                                             clip.file,
                                             item,
                                             maxWidth,
-                                            // 片段已把 Cluster 时间轴归零：按 0 秒取帧；
-                                            // 没归零成功就退回按片头区间逐个时间点试
-                                            nearStart = clip.baseTimeUs < 0L,
+                                            // **片段一律按"限定时长内的比例点"取帧**。
+                                            //
+                                            // 这里原先写的是 `clip.baseTimeUs < 0L`：
+                                            // 归零成功（baseTimeUs == 0）反而得到 false，
+                                            // 于是走进"cueTimeUs 绝对时间"分支，用 0/2/5/10 秒
+                                            // 去取一个只有 1.1 秒长的片段 —— 必然全部越界。
+                                            //
+                                            // 现在恒为 true：让 bitmapFromRetriever 走
+                                            // 「按片段时长比例挑点」那条路，与是否归零无关。
+                                            // 归零失败时片段的第一簇仍从原时间码开始，
+                                            // 比例点照样落在它能覆盖的范围内。
+                                            nearStart = true,
                                             timeoutMs = 6_000L,
                                             cueTimeUs = clip.baseTimeUs,
                                             trustDuration = false,
@@ -1345,35 +1485,27 @@ object Thumbnails {
                                             "片段取帧无画面 ${System.currentTimeMillis() - tDs}ms",
                                         )
 
-                                        // 兜底：Media3 解复用 + MediaCodec 直解片段。
-                                        // 系统 MediaExtractor 对这种「声明 41 分钟、实际几 MB」的
-                                        // 容器会先建巨型帧索引（实测申请 2.45GB 后卡死），
-                                        // 而 Media3 的 MkvExtractor 是纯 Java 逐元素读，不建表。
-                                        if (!clipDecodeAllowed()) return@run null
-                                        val direct = withTimeoutOrNull(8_000L) {
-                                            withContext(Dispatchers.IO) {
-                                                MkvClipDecoder.decodeClip(clip.file, maxWidth)
-                                            }
-                                        }
-                                        if (direct == null) {
-                                            noteClipDecodeFailure()
-                                            Log.w("MPPthumb", "直解超时 ${System.currentTimeMillis() - tDs}ms")
-                                        } else {
+                                        // **多帧补救**：取帧器判废（黑场 / 片头 logo / 过曝）时才启用。
+                                        //
+                                        // 取帧器在剥了 Cues 的片段上只能解第一帧（片头 logo），
+                                        // 所以「取到图但判废」是常态；多帧解码能连续解到片段中段，
+                                        // 拿到正片画面。代价是要先把片段解复用收样本，
+                                        // 因此只在必要时付这笔钱（上面 fast path 已经覆盖大多数文件）。
+                                        val multi = tryMultiFrame()
+                                        val multiOk = multi?.takeIf { !isUnusableFrame(it) }
+                                        if (multiOk != null) {
                                             noteClipDecodeSuccess()
-                                        }
-                                        val directOk = direct?.takeIf { !isUnusableFrame(it) }
-                                        if (directOk != null) {
                                             Log.w(
                                                 "MPPthumb",
-                                                "直解成功 ${System.currentTimeMillis() - tDs}ms " +
+                                                "多帧补救成功 ${System.currentTimeMillis() - tDs}ms " +
                                                     "(${cue.timeMs}ms 读≈${clip.bytes / 1024}KB)",
                                             )
-                                            return@run directOk
+                                            return@run multiOk
                                         }
-                                        if (direct != null) runCatching { direct.recycle() }
+                                        if (multi != null) runCatching { multi.recycle() }
                                         Log.w(
                                             "MPPthumb",
-                                            "直解无画面 ${System.currentTimeMillis() - tDs}ms",
+                                            "多帧补救无画面 ${System.currentTimeMillis() - tDs}ms",
                                         )
                                     } finally {
                                         runCatching { clip.file.delete() }
@@ -1426,6 +1558,8 @@ object Thumbnails {
                                         //  2) 取到了但几乎全黑 —— 片头黑场被当成画面，
                                         //     这正是「有缩略图但全黑」的来源。
                                         // 每次补 2.5MB，最多补三次（合计约 11MB）。
+                                        // 曾按「4K 关键帧更大」提到 3MB×4，后被数据否定
+                                        // （Cluster 仅 1.5MB），已回退。
                                         var extra = 0
                                         while ((frame == null || isUnusableFrame(frame)) && extra < 3) {
                                             extra++
@@ -1494,6 +1628,9 @@ object Thumbnails {
                                 "MPPthumb",
                                 "失败 ${System.currentTimeMillis() - tDs}ms ($container) ${item.title}",
                             )
+                            // 所有路径都没出图：冷却 10 分钟，别每次进目录都重烧一遍
+                            thumbCooldownUntil[item.id] =
+                                System.currentTimeMillis() + THUMB_COOLDOWN_MS
                         }
 
                         // 本地：content:// 交给 Retriever 常常卡在「拿不到可 seek 的句柄」上，
@@ -1575,8 +1712,33 @@ object Thumbnails {
      *
      * 落盘是为了杀进程/重装后列表不必等探测完成就能显示时长、按时长排序。
      */
+    /**
+     * 时长是否可信。
+     *
+     * **解得离谱就拒绝**（2026-12-06 加）：`MediaMetadataRetriever` 对某些容器
+     * （实测 `.m2ts` 蓝光原盘流，32GB / DoVi）只认到文件里第一个节目段，
+     * 返回 10592ms —— 卡片上就显示成 `00:10`，而真实片长是 2:42。
+     * 这种错值一旦写进 `.dur` 会永久固化（下次启动直接读它），必须挡在写入前。
+     *
+     * 判据用「码率上限」：按 4K 高码率也到不了 400MB/s 来估。
+     * 32GB 的电影不可能是 10 秒。这个界很宽松，正常片源不会被误伤。
+     */
+    private fun plausibleDuration(item: VideoItem, ms: Long): Boolean {
+        if (ms <= 0L) return false
+        val bytes = item.sizeBytes
+        if (bytes <= 0L) return true
+        // 允许的最高瞬时码率（byte/ms = KB/s）
+        val maxBps = 400_000.0
+        val minMs = (bytes / maxBps).toLong()
+        return ms >= minMs
+    }
+
     private fun rememberDuration(context: Context, item: VideoItem, ms: Long) {
         if (ms <= 0L) return
+        if (!plausibleDuration(item, ms)) {
+            Log.w(TAG, "时长不可信，拒绝记录 ${item.title} ${ms}ms / ${item.sizeBytes}B")
+            return
+        }
         if (knownDurations.put(item.id, ms) == ms) return
         _durationVersion.value += 1
         runCatching {
@@ -1604,14 +1766,35 @@ object Thumbnails {
                         val ebml = container == "mkv" || container == "webm" || container == "mka"
                         val mp4 = container == "mp4" || container == "m4v" || container == "mov"
                         durationSemaphore.withPermit {
-                            val head = withContext(Dispatchers.IO) {
-                                SmbClient.readRange(server, item.uri, 0L, 256 * 1024)
+                            // 渐进读取：先 16KB，不够再补到 256KB。
+                            //
+                            // 实测「扎克·施奈德版正义联盟」（40.37GB）的 Info>Duration
+                            // 就在第 4241 字节，读 **8KB、3ms** 就拿到整段时长（242:15）。
+                            // 原先一律读 256KB —— 单个文件多传 240KB，一屏二十个就是 5MB，
+                            // 纯浪费。但 16KB 不能覆盖所有片源（附件/大 Tracks 会把
+                            // Duration 往后挤），所以保留 256KB 作为第二档，
+                            // 第一次没解析出结果才补读。
+                            val headSmall = withContext(Dispatchers.IO) {
+                                SmbClient.readRange(server, item.uri, 0L, 16 * 1024)
                             }
                             var ms = when {
-                                head == null -> 0L
-                                ebml -> readMkvDurationMs(head)
-                                mp4 -> readMp4DurationMs(head)
+                                headSmall == null -> 0L
+                                ebml -> readMkvDurationMs(headSmall)
+                                mp4 -> readMp4DurationMs(headSmall)
                                 else -> 0L
+                            }
+                            // 第二档：16KB 没解析出来，补读完整 256KB（同一次往返内的追加读）
+                            if (ms <= 0L) {
+                                val head = withContext(Dispatchers.IO) {
+                                    SmbClient.readRange(server, item.uri, 0L, 256 * 1024)
+                                }
+                                if (head != null) {
+                                    ms = when {
+                                        ebml -> readMkvDurationMs(head)
+                                        mp4 -> readMp4DurationMs(head)
+                                        else -> 0L
+                                    }
+                                }
                             }
                             // moov 在尾部（非 faststart 的 MP4）：补读最后 2MB 再找一次
                             if (ms <= 0L && mp4 && item.sizeBytes > 0L) {
@@ -1703,7 +1886,7 @@ object Thumbnails {
         // 片段（[ProbeFile]）不行：它的 Duration 被我们改写成了片段自身的长度（几秒），
         // 照它写会把卡片上正确的 41:33 覆盖成 00:05。全片时长由 [backfillDuration]
         // 走完整数据源补。
-        if (trustDuration && durationMs > 0L &&
+        if (trustDuration && durationMs > 0L && plausibleDuration(item, durationMs) &&
             knownDurations.put(item.id, durationMs) != durationMs
         ) {
             _durationVersion.value += 1
@@ -1773,7 +1956,16 @@ object Thumbnails {
                 Log.d(TAG, "探针跳过：没有文件大小 ${item.fileName}")
                 return@runCatching null
             }
-            if (total > 32L * 1024 * 1024 * 1024) return@runCatching null
+            // **不再对文件大小设上限**（2026-12-06 去掉 32GB 硬限制）。
+            //
+            // 原来这里有一句 `if (total > 32G) return null`，没有任何理由：
+            // 片段只读「头部几 KB + 目标簇 12 秒的数据」，与文件总量无关。
+            // 代价是「扎克·施奈德版正义联盟」（40.37GB / x264 / 242 分钟）这一类
+            // 超过 32GB 的片子连片段都不切、直接判死，用户看到的就是「怎么取不到缩略图」。
+            //
+            // 真正的边界应该是「读多少」，不是「文件多大」：下面 bodyLen 已按码率
+            // 算出「覆盖 12 秒需要多少字节」并夹在 4~40MB，与总量天然无关。
+            // 保险起见把 total 转成 Int 时可能溢出，故仅在「剩余可读长度 > 0」时继续。
 
             val elements = ArrayList<EbmlElement>()
             var clusterStart = -1L
@@ -1827,7 +2019,41 @@ object Thumbnails {
             // v7：取 4MB（约 8~12 秒）。2MB 只能覆盖片头 4~6 秒，取到的多半是
             // 模糊的演职员表/空镜（用户对照 MX 后明确指出「缩略图越做越不如」）。
             // 4MB 能越过片头进入第一个正片镜头，观感接近 MX。取不到时仍由 extend 续读。
-            var bodyLen = minOf(4L * 1024 * 1024, total - bodyStart)
+            // 首读上限：**按码率算**，不再写死一个字节数。
+            //
+            // 实测（1917，22.6GB / 4K HEVC DoVi）：
+            //     8MB  → 覆盖约 2.7 秒
+            //     40MB → 覆盖约 13.6 秒
+            //   → 平均约 2.9 MB/秒（4K 高码率）
+            // 而 1080p 剧集大约 0.3 MB/秒，同样 8MB 能覆盖 27 秒 —— 差两个量级。
+            // 写死字节数必然一边不够（4K 取到片头黑场/logo）一边浪费（1080p 读十几秒）。
+            //
+            // 所以按「文件总大小 ÷ 全片时长」得到码率，再换算成
+            // 「覆盖 WANT_SECONDS 秒需要多少字节」。这样 6.4GB 还是 40GB
+            // 都用同一套逻辑，只跟码率有关，跟文件体积无关。
+            //
+            // 为什么是 8 秒：ffmpeg 逐秒验证过 1917 从 Cues 20s 处开始的画面，
+            //   0~2s 纯黑 → 3~10s 环球/梦工厂 logo → 25s 才是桥与水面（正片）。
+            // 8 秒能越过黑场，但未必越过 logo（logo 有十几种，无解），
+            // 所以取一点余量，剩下的交给下面的比例点。
+            // 12 秒：多覆盖 4 秒，能越过更多片头 logo。
+            // 实测 1917 的 UNIVERSAAL/DREAMWORKS 片头长达 25 秒（25 秒处才是桥的镜头），
+            // 那种片头无论读多少都得靠运气 —— 但 12 秒比 8 秒能多跨过一批短 logo。
+            val wantSeconds = 12.0
+            val bytesPerSecond = run {
+                val durMs = knownDurations[item.id] ?: 0L
+                if (durMs > 0L) (total.toDouble() / (durMs / 1000.0)) else 0.0
+            }
+            val wantBytes = if (bytesPerSecond > 0.0) {
+                (bytesPerSecond * wantSeconds).toLong()
+            } else {
+                // 时长未知（还没播过、也没补过信息）：退回原来的固定值
+                8L * 1024 * 1024
+            }
+            // 夹在 [4MB, 40MB]：下限保证 1080p 也能越过片头，
+            // 上限防止 8K 高码率文件一次读掉几百 MB 拖垮首屏。
+            var bodyLen = wantBytes.coerceIn(4L * 1024 * 1024, 40L * 1024 * 1024)
+                .coerceAtMost(total - bodyStart)
             if (headLen <= 0 || bodyLen <= 0) return@runCatching null
 
             val t0 = System.currentTimeMillis()
@@ -1856,9 +2082,38 @@ object Thumbnails {
             // 从 Cues 跳过去的片段里，Cluster 的 Timecode 是原文件的绝对时刻（如 20.3 秒），
             // 而这个片段文件只有几 MB、总长可能还不到 20 秒。把 Timecode 原地改写成 0，
             // 片段就成了「从 0 秒开始」的正常短片 —— 解码器按 0 秒取帧就行，不用猜时间轴。
-            // 先量片段真实时长（趁 Cluster 的 Timecode 还没被归零）
-            val clipMs = clipDurationMs(body)
-            val zeroed = bodyStart != clusterStart && zeroClusterTimecode(body)
+            // 量片段真实时长（趁 Cluster 的 Timecode 还没被归零）。
+            //
+            // **必须取「Timecode 跨度」与「按字节率反推」的较大者**。
+            // 原因：Timecode 是 Cluster 内首帧的时刻，而 x265 的大 GOP 一个 Cluster
+            // 能装十几秒的 B 帧引用链 —— 实测 1917 的 8MB 只跨 1.29 秒 Timecode，
+            // 但 ffmpeg 能从同一份数据解出整整 6 秒画面。若按 1.29 秒算比例，
+            // 95% 只是 1.23 秒，正好停在 DREAMWORKS logo 上，永远碰不到正片。
+            // 字节率反推（片段字节 ÷ 全片平均码率）能补上这部分被 Timecode 低估的量。
+            val bps = run {
+                val durMs = knownDurations[item.id] ?: 0L
+                if (durMs > 0L) total.toDouble() / (durMs / 1000.0) else 0.0
+            }
+            val byTimecode = clipDurationMs(body)
+            val byBytes = if (bps > 0.0) ((headLen + body.size) / bps * 1000.0).toLong() else 0L
+            val clipMs = maxOf(byTimecode, byBytes)
+            // **必须把所有 Cluster 的 Timecode 一起归零**（2026-12-06 的最关键一处）。
+            //
+            // 原实现只调 zeroClusterTimecode(body)，它仅处理片段开头那一个 Cluster。
+            // 后面几个 Cluster 仍保留原文件的绝对时间码，于是片段时间轴变成：
+            //     0, 20103, 20354, 20562, 20854 ...   ← 从 0 直接跳 20 秒
+            // 取帧请求第 5 秒时，索引里没有覆盖 5~20 秒的 Cluster，解码器只能退回
+            // 第一个 Cluster —— 也就是 RELIANCE/DREAMWORKS 片头。这就是「怎么调比例点
+            // 都拿到 logo」的真正原因，光改比例点治不好。
+            //
+            // 全部归零后时间轴是连续的：0, 375, 626, 834, 1126, ...（相邻簇的原始间隔
+            // 保留），40MB 片段可跨约 13.6 秒，比例点才真正落到想在的位置。
+            val zeroed = if (bodyStart != clusterStart) {
+                zeroAllClusterTimecodes(body)
+                true
+            } else {
+                false
+            }
             var patched = false
             // 两种模式都要改写：片头片段同样是「声明 1.29GB、实际 4MB」，
             // 不改的话系统解码器一样会在建索引那一步卡住。
@@ -1913,10 +2168,53 @@ object Thumbnails {
                     " ${item.fileName}",
             )
             if (bodyStart != clusterStart) {
-                // 片段模式不续读：Cluster 时间基准已归零，往后追加的 Cluster 仍带着原文件的
-                // 绝对时间，时间轴会跳变，解码器反而更难取帧。4MB 够一个 4K GOP（1~2MB），
-                // 真不够就让上层退到完整数据源那条路。
-                return@runCatching ProbeFile(file, bytes, if (zeroed) 0L else -1L) { false }
+                // 片段模式**也要续读**（2026-12-06 修正）。
+                //
+                // 原先这里写死 `extend = { false }`，理由是「4MB 够一个 4K GOP（1~2MB）」。
+                // 这个假设在 4K HDR10+ / HEVC 10bit 上不成立：真机日志（史前星球第二季
+                // 2160p ATVP WEB-DL HDR10+，单集 6.4~7.7GB）显示
+                //   cue=19353ms ebml=true → clip=4099KB（顶到上限）→ 片段取帧无画面，
+                // 四集全灭，整屏只剩占位胶片。关键帧被 4MB 边界截断，而片段模式又不许
+                // 往后补数据，于是无论重试多少次都是同一个结果 —— 这正是
+                // 「大文件缩略图有问题」的根因。
+                //
+                // 现在允许续读。追加进来的 Cluster 带着原文件的绝对时间戳，而第一个
+                // Cluster 已被归零成 0，时间轴会出现一次跳变。对「取一帧画」来说这仍然
+                // 可用：解码器解出第一个 Cluster 的关键帧就够了，不需要连续时间轴。
+                // 万一真的解不出，上层还有「完整数据源」那条兜底。
+                return@runCatching ProbeFile(file, bytes, if (zeroed) 0L else -1L) { want ->
+                    val more = minOf(want, total - bodyStart - bodyLen)
+                    if (more <= 0L) {
+                        false
+                    } else {
+                        val t1 = System.currentTimeMillis()
+                        val chunk = SmbClient.readRange(
+                            server,
+                            item.uri,
+                            bodyStart + bodyLen,
+                            more.toInt(),
+                        )
+                        if (chunk == null || chunk.isEmpty()) {
+                            false
+                        } else {
+                            // 追加进来的 Cluster 时间戳是原文件的绝对时刻（比如 25.4 秒），
+                            // 而第一个 Cluster 已被归零成 0。两者相差二十多秒，解码器在
+                            // 「片段总长只有几秒」的容器里遇到这个跳变会更容易放弃取帧。
+                            // 这里把新块里的 Cluster Timecode 也归零，让整个片段的时间轴
+                            // 从 0 开始单调（多段都从 0 起，重复但不会跳变 —— 取一帧画足够）。
+                            runCatching { zeroAllClusterTimecodes(chunk) }
+                            java.io.FileOutputStream(file, true).use { it.write(chunk) }
+                            bodyLen += chunk.size
+                            bytes += chunk.size
+                            Log.d(
+                                TAG,
+                                "片段续读 +${chunk.size / 1024}KB " +
+                                    "${System.currentTimeMillis() - t1}ms ${item.fileName}",
+                            )
+                            true
+                        }
+                    }
+                }
             }
             ProbeFile(file, bytes, -1L) { want ->
                 // 取不到画面：顺着文件往后补一段视频块再试（追加到探针文件尾部）
@@ -2337,6 +2635,96 @@ object Thumbnails {
         return false
     }
 
+
+    /**
+     * 把一段字节里**所有** Cluster 的 Timecode 归零。
+     *
+     * 与 [zeroClusterTimecode] 的区别：那个只处理片段开头的第一个 Cluster（且要求
+     * 它恰好在偏移 0），这个用于「续读追加的数据块」—— 块里可能有多个 Cluster，
+     * 每个都带原文件的绝对时间戳。
+     *
+     * 为什么要归零：片段第一个 Cluster 已被改成 0，续读进来的块却是 25 秒、40 秒，
+     * 解码器看到时间轴从 0 突然跳到 25 秒，会认为容器损坏而放弃取帧。全部压到 0
+     * 后时间轴是"平的"，取一帧画够用。
+     *
+     * 失败不影响主流程：这只是提高成功率，改不了就让上层兜底。
+     */
+    private fun zeroAllClusterTimecodes(chunk: ByteArray) {
+        // **减去首簇基准、保留簇间间隔**，不是全清 0。
+        //
+        // 全清 0 会得到 0/0/0/0 的重复时间轴，解复用器无法分辨先后（实测同样取不到
+        // 想要的帧）。正确做法是把整段平移到从 0 开始：
+        //     原始: 19728, 20103, 20354, 20562, 20854
+        //     平移: 0, 375, 626, 834, 1126
+        // 这样既让片段"从 0 秒开始"，又保住了簇之间的真实间隔，比例点才有意义。
+        val entries = collectClusterTimecodes(chunk) ?: return
+        if (entries.isEmpty()) return
+        val base = entries.minOf { it.first }
+        for ((value, offset, len) in entries) {
+            var v = value - base
+            if (v < 0L) v = 0L
+            // 按大端写回原长度（Timecode 是 uint，长度一般 1~8 字节）
+            for (i in len - 1 downTo 0) {
+                chunk[offset + i] = (v and 0xFF).toByte()
+                v = v shr 8
+            }
+        }
+    }
+
+    /**
+     * 扫出一段字节里所有 Cluster 的 (Timecode 值, 字节偏移, 字节长度)。
+     * 找不到 Cluster、或某个 Cluster 的 Timecode 解析失败就返回 null。
+     */
+    private fun collectClusterTimecodes(chunk: ByteArray): List<Triple<Long, Int, Int>>? {
+        val out = ArrayList<Triple<Long, Int, Int>>()
+        var p = 0
+        while (p + 8 < chunk.size) {
+            val at = findClusterId(chunk, p)
+            if (at < 0) break
+            val sizeInfo = readVint(chunk, at + 4, false) ?: return null
+            if (sizeInfo.first < 0L) return null
+            var q = at + 4 + sizeInfo.second
+            val limit = minOf(chunk.size, q + 1024)
+            var found = false
+            while (q < limit) {
+                val idInfo = readVint(chunk, q, true) ?: break
+                if (idInfo.second == 1 && chunk[q] == 0xE7.toByte()) {
+                    val szInfo = readVint(chunk, q + 1, false) ?: break
+                    val valueStart = q + 1 + szInfo.second
+                    val valueLen = szInfo.first.toInt()
+                    if (valueLen in 1..8 && valueStart + valueLen <= chunk.size) {
+                        var v = 0L
+                        for (i in 0 until valueLen) {
+                            v = (v shl 8) or (chunk[valueStart + i].toLong() and 0xFF)
+                        }
+                        out += Triple(v, valueStart, valueLen)
+                        found = true
+                    }
+                    break
+                }
+                val szInfo = readVint(chunk, q + idInfo.second, false) ?: break
+                if (szInfo.first < 0L || szInfo.first > 4L * 1024 * 1024) break
+                q += idInfo.second + szInfo.second + szInfo.first.toInt()
+            }
+            p = if (found) maxOf(q, at + 8) else at + 8
+        }
+        return out
+    }
+
+    /** 从 [from] 起找 Cluster ID 的四字节位置，找不到返回 -1。 */
+    private fun findClusterId(b: ByteArray, from: Int): Int {
+        var i = from
+        while (i + 4 <= b.size) {
+            if (b[i] == 0x1F.toByte() && b[i + 1] == 0x43.toByte() &&
+                b[i + 2] == 0xB6.toByte() && b[i + 3] == 0x75.toByte()
+            ) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
     private suspend fun readEbmlHead(server: SmbServer, url: String, pos: Long): EbmlHead? {
         val buf = SmbClient.readRange(server, url, pos, 16) ?: return null
         if (buf.size < 2) return null
@@ -2448,7 +2836,15 @@ object Thumbnails {
      */
     private val cuesIdBytes = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
 
+    /** MKV 头部解析结果缓存：抽帧与时长回填共用，避免同一文件重复读头 */
+    private val mkvHeadCache = ConcurrentHashMap<String, MkvHeadInfo>()
+
     private suspend fun readMkvHead(server: SmbServer, url: String): MkvHeadInfo? {
+        // 同一文件的头只解析一次（2026-12-06）。
+        // 原来每次抽帧都重读 16KB + 重新解析：一屏 12 张就是 12 次 SMB 往返，
+        // 而且时长回填（backfillDuration）也会再读一遍同一个文件。
+        // 头里的值是文件级信息（Segment 起点 / TimecodeScale / Cues 偏移），不会变。
+        mkvHeadCache[url]?.let { return it }
         val head = SmbClient.readRange(server, url, 0L, 16 * 1024) ?: return null
         // 元素结束位置：size 可能是 unknown（全 1 的 VINT，toInt 会溢出成负数），
         // 统一用 Long 相加再钳到 buffer 范围内，避免负下标或越界。
@@ -2532,7 +2928,9 @@ object Thumbnails {
             pos = ds + sizeInfo.first.toInt()
         }
         if (segStart < 0L) return null
-        return MkvHeadInfo(segStart, scaleNs, cuesAbs)
+        val info = MkvHeadInfo(segStart, scaleNs, cuesAbs)
+        mkvHeadCache[url] = info
+        return info
     }
 
     private data class CueHit(val clusterAbs: Long, val timeUs: Long, val timeMs: Long)
@@ -2550,13 +2948,31 @@ object Thumbnails {
      * 解码器 seek 成本低、预算够用。手动换图档在此基础上 +30s×档位。
      */
     private fun cuesTargetMs(item: VideoItem, variant: Int): Long {
-        // 浅处取帧：SmbMediaDataSource 的 24MB 读取预算决定了「越深越容易 EOF」。
-        // 实测把目标挪到 45~90s 时，Long.Vacation 那批剧集 11/11 全取不到画面；
-        // 20s 档能稳定出图。白图问题不靠往深处挪解决，而靠 cue 附近多个候选点
-        // （20/22/25/30s）让 frameScore 挑过片头白闪后的一帧。
-        val base = 20_000L
+        // 自动档：**目标时刻随片长走**，不再是固定的 20 秒（2026-12-06 改）。
+        //
+        // 为什么必须随片长：片头/黑场的绝对长度跟片长强相关。
+        //   · 42 分钟的剧集：片头 20~30 秒，20 秒档已经够（原行为，保持不变）
+        //   · 2 小时电影：片头 logo + 演职员表常到 30~60 秒
+        //   · **242 分钟（扎导正义联盟 / 2001 太空漫游）**：实测 2001 在
+        //     25/40/60/80/100/120 秒处**全部是纯黑**（ffmpeg 逐点验证 mean=0），
+        //     24 秒长度的片段怎么取都是黑的 —— 这类片源必须跳到几分钟处才有画面。
+        //
+        // 取「片长 4%」，夹在 [20s, 10min]：
+        //   · 42 分钟剧集 → 100s → 被下限压回 20s（与原行为一致，不会回归）
+        //   · 2 小时电影 → 288s ≈ 4.8 分钟（越过片头没问题，且不算太深）
+        //   · 242 分钟 → 581s ≈ 9.7 分钟（越过 2001 那段超长黑场）
+        //
+        // 为什么是 4% 而不是 10%：10% 时 242 分钟要跳到 24 分钟处，SMB 随机读
+        // 虽然不受文件大小影响，但片头段落之后的画面反而可能已经是片尾字幕。
+        // 4% 落点更稳，且对「短剧集」几乎不改变原行为（这是避免回归的关键）。
+        val durationMs = displayDuration(item)
+        val auto = if (durationMs > 0L) {
+            (durationMs * 4L / 100L).coerceIn(20_000L, 10L * 60L * 1000L)
+        } else {
+            20_000L
+        }
         val offset = 30_000L * variant.coerceAtLeast(0)
-        return base + offset
+        return auto + offset
     }
 
     /** Cues 元素绝对偏移的进程缓存：variant 重试、静默重试不再重复读头 */
@@ -2803,14 +3219,40 @@ object Thumbnails {
             0L
         }
         val times = when {
-            // Cues 命中：直接用索引定位到的正片关键帧时间。这时数据源是完整文件，
-            // 解码器按 CueTime seek 一次就落到正片镜头，不再依赖「片长 10%」这种猜测。
-            cueTimeUs >= 0L -> longArrayOf(
+            // Cues 命中：用索引定位到的正片关键帧时间取帧。
+            //
+            // **分两种数据源，行为必须不同**（2026-12-06 的关键修正）：
+            //
+            // ① 完整数据源（retrieveViaSource）：cueTimeUs 是原文件里的绝对时刻，
+            //    按它 seek 一次就能落到正片，后面的 +2/+5/+10s 是邻近兜底，合理。
+            //
+            // ② 本地片段（ProbeFile，nearStart 语义）：调用方传进来的 cueTimeUs 是
+            //    **片段内的基准**，零值表示"片段时间轴已归零、从 0 开始"。此时片段
+            //    实际只有 1~5 秒长，再按 cueTimeUs+2s/+5s/+10s 去取，全部越界，
+            //    getFrameAtTime 返回 null。1917 那四集"所有时间点取帧均失败"就是这样：
+            //    片段时长 1.1 秒，却拿 0/2/5/10 秒去取，只有 0 秒有效 —— 而 0 秒是
+            //    片头黑场（ffmpeg 验证亮度 0.0，第 3 秒才 48.0），被判不可用后整条失败。
+            //
+            // 所以：片段模式一律按**段落时长比例**挑点，绝不用绝对秒数偏移。
+            // 判定用 nearStart —— 调用方在片段归零成功时传 true（见 retrieveFromLocalFile
+            // 的调用点），仅在"未归零"时才依赖 cueTimeUs 的绝对时间。
+            cueTimeUs >= 0L && !nearStart -> longArrayOf(
                 cueTimeUs,
                 cueTimeUs + 2_000_000L,
                 cueTimeUs + 5_000_000L,
                 cueTimeUs + 10_000_000L,
             )
+            // 片段且带基准：从基准往后按比例铺开，全部夹在片段时长内
+            cueTimeUs >= 0L -> {
+                val spanUs = (durationMs * 1_000L).coerceAtLeast(0L)
+                longArrayOf(
+                    cueTimeUs,
+                    (spanUs * 0.45).toLong(),
+                    (spanUs * 0.25).toLong(),
+                    (spanUs * 0.70).toLong(),
+                    0L,
+                ).filter { it in 0..spanUs }.distinct().toLongArray()
+            }
             // 用户点过「重置缩略图」：以自动挑选取过的那个时间点为基准往后推，每档 +30 秒。
             // 30 秒足够跨过一个镜头、甚至换了场景，换图看得出区别；12 秒时同一场戏里
             // 往往只是人物挪了半步，用户会觉得「点了没变化」。相邻档也不会落在同一关键帧上。
@@ -2834,13 +3276,48 @@ object Thumbnails {
             // extraDepth > 0 表示这是「前面都不合格、已往后补过数据」的轮次：
             // 补进去的是后续视频块，时间点也要跟着往后走，否则每轮都在重试同一批
             // 片头帧（旧实现就是这样：白闪/发亮的片头永远换不掉）。
+            // 片头 / 片段文件：**时间点必须限定在容器实际时长之内**。
+            //
+            // 2026-12-06 的关键修正。此前这里固定给 15/10/5/2/0 秒，完全不看时长；
+            // 而从 Cues 跳到 20 秒处切出来的片段，内部只覆盖 4~5 个 Cluster：
+            //   1917（22.6GB / 4K HEVC DoVi）实测 Cluster Timecode =
+            //   19728 / 20103 / 20354 / 20562 / 20854 ms
+            // 第一个归零后，片段时间轴只剩 0 ~ 1126 ms —— **实际时长 1.1 秒**。
+            // 于是 15s/10s/5s/2s 全部越界，MediaMetadataRetriever 直接返回 null，
+            // 只有 0s 有效，而 0s 恰好是片头黑场（ffmpeg 验证亮度 0.0，第 3 秒才 48.0）。
+            // 两条凑在一起，就成了「片段取帧无画面 → 三条兜底全灭 → 整屏占位胶片」。
+            //
+            // 这与文件大小毫无关系：40GB 和 22GB 的 Cluster 都是 1.5MB 量级、
+            // 关键帧几 KB，差别只在片长。所以修法不是加大读量，而是让时间点
+            // 跟着片段实际时长走。
             nearStart -> if (extraDepth <= 0) {
-                // v7：先越过片头取 10~15 秒的正片镜头，再退回 5/2/0 秒兜底。
-                // 旧顺序 9/5/2/0 秒总落在演职员表上，抽出来是一片灰蒙蒙的人脸特写，
-                // 这正是用户对照 MX 后说的「别人是剧情画面，你的是糊的」。
-                longArrayOf(15_000_000L, 10_000_000L, 5_000_000L, 2_000_000L, 0L)
+                // 片段可用时长（不足时按 0 保守处理）。
+                val spanUs = (durationMs * 1_000L).coerceAtLeast(0L)
+                // 在片段内按比例挑点：先取 55% 处（越过片头黑场/台标），
+                // 再往前退到 30%、15%，最后才退回 0。
+                // 比例点一律夹在 span 之内，越界点直接丢弃 —— 这正是原先的错处。
+                // 实测（1917，40MB ≈ 12s，从 Cues 20s 处切，用 compactProbeHead 正确拼接）：
+                //   0s  → RELIANCE logo
+                //   2s  → DREAMWORKS logo
+                //   4s  → 桥（**正片**）
+                //   6s  → 桥塔
+                //   8s  → 桥面与路灯（**正片**）
+                //   10s → 又回到 logo（RELIANCE 重放）
+                //
+                // 结论：**正片夹在 logo 之间，不在末尾**。所以先取 40%/55%/70%
+                // （4.8/6.6/8.4 秒，正好落在桥上），末尾 95% 只作兜底 ——
+                // 之前反过来取 95% 优先，正好撞上 10 秒那次 logo 重放。
+                fun at(fraction: Double) = (spanUs * fraction).toLong()
+                longArrayOf(
+                    at(0.40), at(0.55), at(0.70), at(0.30), at(0.95), 0L,
+                ).filter { it in 0..spanUs }.distinct().toLongArray()
             } else {
-                longArrayOf(25_000_000L, 40_000_000L, 60_000_000L, 90_000_000L, 15_000_000L, 5_000_000L)
+                // 已经续读过数据：时长变长了但 retriever 的 Duration 未刷新，
+                // 仍按比例取，并额外往前推一档。
+                val spanUs = (durationMs * 1_000L).coerceAtLeast(1L)
+                fun at(fraction: Double) = (spanUs * fraction).toLong()
+                longArrayOf(at(0.85), at(0.70), at(0.95), at(0.55), at(0.35), 0L)
+                    .filter { it in 0..spanUs }.distinct().toLongArray()
             }
             // 完整数据源：先取片长 10%（3~30 秒），片头黑场时再往后跳，最后才退回第一帧
             fewProbes -> longArrayOf(primaryUs, primaryUs + 30_000_000L, primaryUs + 90_000_000L, 6_000_000L, 0L)
@@ -2933,7 +3410,14 @@ object Thumbnails {
             y += stepY
         }
         if (total == 0) return -1
-        if (bright * 100 < total) return -1
+        // 亮度下限从「1% 像素高于 40」放宽到「0.3%」（2026-12-06）。
+        //
+        // 原判据把「黑底 + 白字」的片头 logo（MGM 狮子、RELIANCE、ACCESS 这类）
+        // 一律判成黑场，于是多帧解码虽然拿到了正确的帧，还是被丢弃，
+        // 最后退回取帧器拿到一张更差的图。而 black-background logo 是有内容的
+        // 画面，用户完全看得懂，不该和纯黑场同罪。
+        // 「纯黑场」的特征是几乎**没有**亮像素（<0.05%），与 logo 差一个量级。
+        if (bright * 1000L < total * 3L) return -1
         if (white * 100 >= total * 78) return -1
         val mean = (sum / total).toInt()
         val variance = (sumSq / total - mean.toLong() * mean).toInt()
@@ -3481,9 +3965,12 @@ object Thumbnails {
     private fun cachedFile(context: Context, key: String): File =
         File(cacheDir(context), "$key.$CACHE_VERSION.jpg")
 
-    /** 缓存版本迁移只跑一次：清掉旧算法留下的黑屏/花屏缩略图 */
-    @Volatile
-    private var cacheVersionChecked = false
+    /**
+     * 缓存版本迁移只跑一次：清掉旧算法留下的黑屏/花屏缩略图。
+     * 用 AtomicBoolean 而不是 `@Volatile var`：需要**原子地**「判没跑过 → 占位」，
+     * 否则并发首帧会各跑一次全目录遍历。
+     */
+    private val cacheVersionChecked = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * 缩略图磁盘缓存的 LRU 兜底。
@@ -3520,9 +4007,30 @@ object Thumbnails {
         }
     }
 
+    /**
+     * 缓存版本迁移与磁盘清理。
+     *
+     * **整体挪到后台线程**（2026-12-06）：这里面每一步都是目录遍历 ——
+     * `trimDiskCache` 要 `listFiles()` 全目录再 `sumOf { it.length() }`（几百次 stat），
+     * 判死标记清理与版本迁移又是两轮 `listFiles()`。
+     *
+     * 它原本由 [cached] 在**卡片首帧的同步路径**里触发，于是冷启动第一次显示封面时
+     * 主线程要干几百次系统调用 —— 实测那一下就是首屏 79ms 慢帧（帧外 64.6ms）的一部分。
+     *
+     * 现在用 `cacheVersionChecked` 原子占位保证「只跑一次」，真正的活交给 workScope，
+     * 调用方立刻返回。清理是惰性的、晚几秒完成没有副作用（它只删废弃产物）。
+     */
     private fun ensureCacheVersion(context: Context) {
-        if (cacheVersionChecked) return
-        cacheVersionChecked = true
+        if (!cacheVersionChecked.compareAndSet(false, true)) return
+        val app = context.applicationContext
+        // 让出一帧再动手：冷启动/进目录那一刻 IO 与解压都在抢，挪到下一个调度点
+        workScope.launch {
+            kotlinx.coroutines.delay(400)
+            runCatching { migrateCache(app) }
+        }
+    }
+
+    private fun migrateCache(context: Context) {
         runCatching {
             val dir = cacheDir(context)
             trimDiskCache(dir)

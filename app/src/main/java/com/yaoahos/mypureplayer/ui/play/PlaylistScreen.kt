@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.play
 
+import com.yaoahos.mypureplayer.ui.components.EmptyState
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
@@ -273,11 +274,14 @@ fun PlaylistScreen(navController: NavHostController) {
                 }
                 if (playlists.isEmpty()) {
                     item(key = "playlists-empty") {
-                        Text(
-                            "尚未创建列表，点击右下角「+」新建；长按列表可重命名、删除或置顶。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                        // 走全站统一空态（图标 + 标题 + 说明），与本地/回收站等页面一致；
+                        // 之前这里只有一行 bodySmall，是各页面空态里唯一没跟上的地方。
+                        EmptyState(
+                            icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                            title = "还没有播放列表",
+                            message = "尚未创建列表，点击右下角「+」新建；长按列表可重命名、删除或置顶。",
+                            // LazyColumn 的 item 高度不受限，空态只占内容高度即可，不要把整页撑开
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }

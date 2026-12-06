@@ -1,7 +1,11 @@
 package com.yaoahos.mypureplayer.ui.more
 
+import com.yaoahos.mypureplayer.data.IssueText
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,12 +54,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.util.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -286,7 +296,7 @@ fun AboutScreen(navController: NavHostController) {
                                     if (info.hasUpdate) update = info
                                     else Notice.success("已是最新版本 ${info.current}")
                                 },
-                                onFailure = { Notice.error(it.message ?: "检查更新失败") },
+                                onFailure = { Notice.error(IssueText.reason(it, "检查更新失败")) },
                             )
                         }
                     }
@@ -683,10 +693,27 @@ private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Uni
     }
     val pagerState = rememberPagerState(pageCount = { docs.size })
     val scope = rememberCoroutineScope()
+    // 点标签时自增，驱动正文做一次淡入（拖拽翻页不走这条，仍跟手横移）
+    var fadeTick by remember { mutableIntStateOf(0) }
+    // 面板高度上限由宿主给：UpdateDialogs 里是 heightIn(max = windowHeight - 48dp)
+    // 再整块 verticalScroll。以前 pager 与正文列写死 420dp，横屏窗口只剩 300 多 dp 时
+    // 面板先被限高开始滚，里面还套一层 420dp 的滚动 —— 就是「弹窗里再套滚动、内容被裁」。
+    // 现在按窗口高度算正文可用高度（180dp = 面板上限扣掉的 48dp + 标题/标签行/内边距约 132dp），
+    // 不再写死；正文自己滚，外层就不会再滚。上下限都要收窄：
+    // 下限太小正文没法读，上限太大竖屏会白占一大片。
+    val windowHeight = with(LocalDensity.current) {
+        LocalWindowInfo.current.containerSize.height.toDp()
+    }
+    val bodyMax = (windowHeight - 180.dp).coerceIn(120.dp, 560.dp)
     GlassPanelDialog(title = "开源许可", onDismiss = onDismiss) {
         Column(Modifier.fillMaxWidth()) {
+            // 四个标签在 1.0 号字下正好排满一行；系统字号放大后会溢出被面板裁掉
+            // （「libass ISC」只剩「lib」），所以让这一行自己横向滚，而不是缩字或换行。
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 docs.forEachIndexed { i, (label, _) ->
@@ -703,21 +730,42 @@ private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Uni
                                 RoundedCornerShape(9.dp),
                             )
                             .clickable {
-                                // 点标签也走同一套翻页动画，不再硬切
-                                scope.launch { pagerState.animateScrollToPage(i) }
+                                // **点标签不再 animateScrollToPage**（2026-12-06 按用户要求）。
+                                // 原来会横向滑过一整屏正文，观感是"文字横着溜过去"。
+                                // 现在改为：无位移跳到该页 + 正文淡入（fadeTick 驱动）。
+                                scope.launch { pagerState.scrollToPage(i) }
+                                fadeTick++
                             }
                             .padding(horizontal = 7.dp, vertical = 6.dp),
                     )
                 }
             }
+            // **点标签淡入、拖拽才翻页**（2026-12-06 按用户要求改）。
+            //
+            // 原来是纯 HorizontalPager + animateScrollToPage：点标签会让整屏正文
+            // 横向滑过（"文字横着溜过去"），观感不够利落。
+            // 现在：点标签用 scrollToPage 无位移定位（由上面的标签点击触发），
+            // 再由 pager 内部的淡入负责过渡；左右拖仍然跟手翻页 —— 那本来就是
+            // "滑动"该有的样子，不需要改。
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxWidth().height(420.dp),
+                // 高度由窗口决定（heightIn 的上限来自上面的 bodyMax），不再写死 420dp：
+                // 横屏时正文跟着窗口一起变矮，不会出现「外层限高滚动 + 内层 420dp 滚动」
+                modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = bodyMax),
             ) { page ->
+                // 点标签（fadeTick 变化）时做一次淡入：alpha 从 0 回到 1。
+                // 拖拽翻页时 fadeTick 不变，走 pager 自己的横移，不被这里干扰。
+                val fade = remember(fadeTick) { Animatable(if (fadeTick == 0) 1f else 0f) }
+                LaunchedEffect(fadeTick) {
+                    if (fadeTick > 0) {
+                        fade.animateTo(1f, tween(durationMillis = 160))
+                    }
+                }
+                val alpha = fade.value
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .height(420.dp)
+                        .fillMaxHeight()
                         .verticalScroll(rememberScrollState()),
                 ) {
                     Text(
@@ -727,6 +775,7 @@ private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Uni
                         // 等宽：许可文本里有大量缩进与条款编号，比例字体读起来会散
                         fontFamily = FontFamily.Monospace,
                         lineHeight = 17.sp,
+                        modifier = Modifier.alpha(alpha),
                     )
                 }
             }

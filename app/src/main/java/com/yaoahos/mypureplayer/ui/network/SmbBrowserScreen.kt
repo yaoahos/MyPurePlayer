@@ -95,6 +95,7 @@ import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.MediaFolderRow
 import com.yaoahos.mypureplayer.ui.components.MediaInfoDialog
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
+import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.mediaDuration
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
@@ -197,6 +198,15 @@ fun SmbBrowserScreen(
     var reloadKey by remember { mutableStateOf(0) }
     // 列目录是一次阻塞式网络调用：连续下拉会让多次 list 同时打 NAS，
     // 谁最后结束谁清 spinner，转圈就被拖到最慢那次。同一时刻只允许一次在飞。
+    //
+    // **用 Mutex 而不是「mutableStateOf + while(delay(60))」**（2026-12-06）：
+    // 原实现每 60ms 唤醒一次主线程轮询，而且 reloadRunning 是 mutableState，
+    // 每次置位/收旗都触发重组。实测这一条造成：
+    //   · gfxinfo 的 High input latency 高达 302 次
+    //   · 进入目录的慢帧里「帧外占用」占 60~68ms（帧总耗时 80ms 里的大头）
+    // Mutex 在挂起时完全不唤醒线程，锁本身也不参与 View 的状态快照，
+    // 语义完全等价（等上一轮收尾再继续），但不再有任何轮询开销。
+    val reloadMutex = remember { kotlinx.coroutines.sync.Mutex() }
     var reloadRunning by remember { mutableStateOf(false) }
     var gridMode by rememberSaveable { mutableStateOf(settings.smbBrowserGrid) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -208,8 +218,10 @@ fun SmbBrowserScreen(
         ascending = settings.smbBrowserAscending
         gridMode = settings.smbBrowserGrid
     }
-    var sortSheetOpen by remember { mutableStateOf(false) }
-    var sortDraft by remember { mutableStateOf<MediaSortDraft?>(null) }
+    // 面板的预览会立刻改进上面的正式设置（按一下排序就变了），快照若在旋转时丢掉，
+    // 再点「取消」回滚到的就是被预览改过的值 —— 回不到打开面板之前。
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
     var infoItem by remember { mutableStateOf<VideoItem?>(null) }
     // 待确认的「删除历史」目标：只清观看记录，不动 NAS 文件
     var pendingHistoryDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
@@ -246,7 +258,8 @@ fun SmbBrowserScreen(
         // 新的立刻启动，此刻旧协程的 finally 还来不及把旗放下 —— 新目录的加载被
         // 这一行挡掉后就不会再触发，页面一直空着。用户看到的就是「网络列表经常
         // 刷不出来，返回重进又立马正常」。正确做法是等上一轮收尾再继续。
-        while (reloadRunning) kotlinx.coroutines.delay(60L)
+        // 等上一轮列目录收尾：挂起等待，不轮询主线程
+        reloadMutex.lock()
         reloadRunning = true
         error = null
         // 只有下拉刷新（reloadKey 递增且来自下拉手势）才驱动顶部弧线；
@@ -302,6 +315,7 @@ fun SmbBrowserScreen(
             loading = false
             refreshing = false
             reloadRunning = false
+            runCatching { reloadMutex.unlock() }
         }
     }
 
@@ -320,9 +334,16 @@ fun SmbBrowserScreen(
     // 每次进入目录，给这一批网络视频一次重新生成缩略图的机会。
     // 旧逻辑对「连续两次取不出画面」落盘失败标记（有效期一周），用户第一次进目录时
     // 网络抖动被误判后，之后再进同一个文件夹也永远只剩图标。
+    // 一次进入目录只 toVideoItems 一次，结果给下面复用（2026-12-06）。
+    // 原来 LaunchedEffect 里算一次、`videos` 的 remember 里又算一次，两次都在主线程；
+    // 目录里视频多时（一屏之外还有几十上百条），map + sort 的成本翻倍。
+    val videoItems = remember(entries, path, activeServer?.id) {
+        activeServer?.let { SmbClient.toVideoItems(it, entries, path) } ?: emptyList()
+    }
+
     LaunchedEffect(entries, path, activeServer?.id) {
         val srv = activeServer ?: return@LaunchedEffect
-        val items = SmbClient.toVideoItems(srv, entries, path)
+        val items = videoItems
         // 逐条算 key（MD5）+ 删失败标记都是文件操作，目录里几百个视频就是上千次
         // 系统调用，占着主线程进目录会明显掉帧
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -338,9 +359,7 @@ fun SmbBrowserScreen(
     // 网络视频的时长靠抽帧补出来，补一条重排一次；其他排序方式不受影响
     val durationVersion by Thumbnails.durationVersion.collectAsStateWithLifecycle()
     val durationTick = if (sortKey == SortKey.DURATION) durationVersion else 0
-    val videos = remember(entries, path, activeServer?.id) {
-        activeServer?.let { SmbClient.toVideoItems(it, entries, path) } ?: emptyList()
-    }
+    val videos = videoItems
     val filteredVideos = remember(videos, query, sortKey, ascending, durationTick) {
         val base = videos.filter { query.isBlank() || it.title.contains(query, ignoreCase = true) }
         val comparator: Comparator<VideoItem> = when (sortKey) {
@@ -451,7 +470,19 @@ fun SmbBrowserScreen(
     var navigationPending by remember { mutableStateOf(false) }
     // 正在预检的目录地址：这段时间内卡片右上角转圈、不接受第二次点击
     var probingFolder by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(navigationPending) {
+    // **必须同时以 probingFolder 为 key**（2026-12-06 修死锁）。
+    //
+    // 原来只 key 了 navigationPending，配合「预检成功后保持 pending=true、
+    // 交给这里复位」的做法就成了死锁：预检开始时 pending 与 probingFolder 是
+    // 同一帧设上的，本效果启动那一次看到 probingFolder != null、不进复位分支；
+    // 预检结束时只把 probingFolder 置空、pending 仍是 true ——
+    // 而 pending 没变化，本效果不会重跑，**再也没人复位它**。
+    // 之后 openFolder 一进门 `if (navigationPending) return` 就挡住，
+    // 表现为「点击视频目录没反应」，整页再也进不去。
+    //
+    // 现在 key 上 probingFolder：预检收尾时它从 target 变 null，本效果重跑，
+    // 此时 pending=true 且 probingFolder==null → 走 600ms 复位，与有缓存那条路径一致。
+    LaunchedEffect(navigationPending, probingFolder) {
         if (navigationPending && probingFolder == null) {
             kotlinx.coroutines.delay(600) // 大于转场时长，短于用户再次点击的间隔
             navigationPending = false
@@ -482,7 +513,15 @@ fun SmbBrowserScreen(
             }.getOrDefault("这个位置")
             val probed = runCatching { SmbClient.list(srv, target) }
             probingFolder = null
-            navigationPending = false
+            // **预检成功时不要在这里把 navigationPending 放回 false**（2026-12-06 修）。
+            //
+            // 原代码无论成败都执行 `navigationPending = false`，紧接着 `go()` 压栈。
+            // 于是「转场正在跑」这段时间里旧页面**完全不受保护** —— 旧层还活着、
+            // 卡片还能点，第二次点击会再压一层。用户看到的就是：
+            //   「点了 A 没反应 → 突然进了 B → 返回又进 A」
+            // （A 的预检期间点了 B，B 也被压栈；退一层落在 A，再退一层才回来）
+            // 现在成功路径保持 pending=true，由 LaunchedEffect 的 600ms 自动复位收尾，
+            // 与「有缓存直接 go()」那条路径的行为一致。
             val failure = probed.exceptionOrNull()
             when {
                 failure != null -> Alerts.error(
@@ -493,7 +532,10 @@ fun SmbBrowserScreen(
                     "目录「$label」未响应连接请求",
                     Alerts.Title.LOCATION,
                 )
-                else -> go()
+                else -> {
+                    // navigationPending 保持 true，交给 600ms 自动复位（见 LaunchedEffect）
+                    go()
+                }
             }
         }
     }
@@ -615,14 +657,26 @@ fun SmbBrowserScreen(
                             ) {
                                 selection.exit()
                                 scope.launch {
-                                    // 先给反馈再生成：网络抽帧要四五秒，等结果再提示
-                                    // 这段时间界面毫无反应，用户会以为没点上、连着点好几次。
+                                    // 三段式反馈，不再是「提示一下 → 静默几十秒 → 才出结果」。
+                                    //
+                                    // 原实现只有首尾两条提示，中间全靠干等（内部最长 30s），
+                                    // 用户原话：「点击会提示一下，然后就没反应，要等结果才有提示，
+                                    // 很难判定到底是在正常还是有问题需要刷新」。
+                                    //
+                                    // 现在：
+                                    //   ① 立刻说「正在重新生成」（已缓存清掉，卡片会先回到占位）
+                                    //   ② 6 秒内拿到结果就直接说结论
+                                    //   ③ 拿不到（大文件仍在后台跑）就说「还在处理，稍后自动刷新」，
+                                    //      不再谎报失败 —— 后台跑完会自增 thumbVersion 换图。
                                     Notice.info("正在重新生成缩略图…")
                                     val ok = runCatching {
                                         Thumbnails.resetThumbnail(context, target, activeServer).await()
                                     }.getOrDefault(false)
+                                    val finished = Thumbnails.hasCached(context, target)
                                     if (ok) {
                                         Notice.success("已换一帧画面")
+                                    } else if (!finished) {
+                                        Notice.info("这张图还在后台生成，稍后会自己刷出来")
                                     } else {
                                         Notice.error("这个视频取不到其它画面")
                                     }
@@ -948,8 +1002,15 @@ fun SmbBrowserScreen(
                 pendingAdd = null
                 scope.launch {
                     commitAdd(targetId, name, items)
-                    // 回到列表详情页；若不是从播放列表进来的（addMode=false），popBackStack 无匹配则停在当前页
-                    if (addMode) navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)
+                    // 回到列表详情页。popBackStack 找不到目标时返回 false，页面不会动 ——
+                    // 从播放列表标签页直接「添加视频」进来时栈里根本没有详情页，视频加完了
+                    // 却停在 SMB 目录、多选态还亮着，看着像没生效。这里补一条兜底导航。
+                    if (addMode && !navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                        navController.navigateOnce(Routes.playlistDetail(targetId)) {
+                            launchSingleTop = true
+                            popUpTo(Routes.PLAY) { inclusive = false }
+                        }
+                    }
                 }
             },
         )

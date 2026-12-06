@@ -279,7 +279,7 @@ class MainActivity : FragmentActivity() {
                 state.item != null &&
                 // 保险箱视频不进小窗：内容会直接挂在桌面之上，且小窗里的 FLAG_SECURE
                 // 表现因机型而异，不能指望它挡住画面
-                state.item?.id?.startsWith("vault:") != true &&
+                state.item.id.startsWith("vault:") != true &&
                 state.playing &&
                 !state.backgroundAudio &&
                 !Playback.pictureInPicture

@@ -4,6 +4,7 @@ import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -90,6 +92,7 @@ import com.yaoahos.mypureplayer.data.VaultRepo
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.components.ActionDivider
+import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.ActionRow
 import com.yaoahos.mypureplayer.ui.components.AdaptiveSheet
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -102,6 +105,7 @@ import com.yaoahos.mypureplayer.ui.components.MediaFolderGridCard
 import com.yaoahos.mypureplayer.ui.components.MediaFolderRow
 import com.yaoahos.mypureplayer.ui.components.MediaSectionLabel
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
+import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
@@ -166,8 +170,8 @@ fun VaultScreen(navController: NavHostController) {
     var gridMode by rememberSaveable { mutableStateOf(appSettings.vaultGrid) }
     var sortName by rememberSaveable { mutableStateOf(appSettings.vaultSort) }
     var ascending by rememberSaveable { mutableStateOf(appSettings.vaultAscending) }
-    var sortSheetOpen by remember { mutableStateOf(false) }
-    var sortDraft by remember { mutableStateOf<MediaSortDraft?>(null) }
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
     var currentFolder by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(appSettings.vaultGrid, appSettings.vaultSort, appSettings.vaultAscending) {
         gridMode = appSettings.vaultGrid
@@ -316,7 +320,13 @@ fun VaultScreen(navController: NavHostController) {
                 throw cancel
             } catch (t: Throwable) {
                 progressTitle = null
-                message = t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试"
+                // 失败走弹窗：列表上方那行小字同时承载「正在解密…」进度与结果，
+                // 失败与成功同色同位置，很容易被当成一条普通说明滑过去。
+                message = null
+                Alerts.error(
+                    t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试",
+                    Alerts.Title.OPERATION,
+                )
             }
         }
     }
@@ -348,7 +358,12 @@ fun VaultScreen(navController: NavHostController) {
             } else {
                 // 分两种：文件没了 / 密钥对不上。以前统一写"文件可能已损坏"，
                 // 用户既不知道能不能救，也不知道该找谁 —— 现在按真实原因说话。
-                message = Graph.vault.lastPlaybackError ?: "解密失败，文件可能已损坏"
+                // 这是「点了没打开」，属于被阻断的操作，走弹窗而不是列表上方的小字。
+                message = null
+                Alerts.error(
+                    Graph.vault.lastPlaybackError ?: "解密失败，文件可能已损坏",
+                    Alerts.Title.PLAYBACK,
+                )
             }
         }
     }
@@ -663,15 +678,6 @@ fun VaultScreen(navController: NavHostController) {
                     message = "在「本地」长按视频或文件夹，选择「隐藏到保险箱」即可加入。",
                 )
 
-                visibleFolders.isEmpty() && visibleVideos.isEmpty() -> {
-                    val searching = query.isNotBlank()
-                    EmptyState(
-                        icon = if (searching) Icons.Rounded.Search else Icons.Rounded.LockOpen,
-                        title = if (searching) "没有匹配的内容" else "这个文件夹是空的",
-                        message = if (searching) "换个关键词试试。" else "这里的视频可能已被移出或删除。",
-                    )
-                }
-
                 else -> Column(Modifier.fillMaxSize()) {
                     if (searchOpen) {
                         SearchField(
@@ -681,7 +687,19 @@ fun VaultScreen(navController: NavHostController) {
                             placeholder = "搜索保险箱内的视频",
                         )
                     }
-                    if (gridMode) {
+                    // 搜到 0 条也要把搜索框留在原地。
+                    //
+                    // 以前这个空态是外层 when 的一个分支：一旦没有匹配，整块内容被它
+                    // 顶掉，搜索框跟着消失、关键词却还在 —— 用户只看到「没有匹配的内容」，
+                    // 想改关键词只能按返回键，而返回键又把整个搜索撤了。
+                    if (visibleFolders.isEmpty() && visibleVideos.isEmpty()) {
+                        val searching = query.isNotBlank()
+                        EmptyState(
+                            icon = if (searching) Icons.Rounded.Search else Icons.Rounded.LockOpen,
+                            title = if (searching) "没有匹配的内容" else "这个文件夹是空的",
+                            message = if (searching) "换个关键词试试。" else "这里的视频可能已被移出或删除。",
+                        )
+                    } else if (gridMode) {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
                             modifier = Modifier.fillMaxSize(),
@@ -823,7 +841,7 @@ fun VaultScreen(navController: NavHostController) {
             },
             title = { Text("验证当前密码") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         "修改密码前，请先输入当前密码确认身份。",
                         style = MaterialTheme.typography.bodySmall,
@@ -1076,7 +1094,7 @@ fun VaultScreen(navController: NavHostController) {
             onDismissRequest = { dismissDialog() },
             title = { Text("关闭保险箱") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         "保险箱里的 ${entries.size} 个视频会被解密并放回原目录，" +
                             "密码与指纹设置一并清除。",

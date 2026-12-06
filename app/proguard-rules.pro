@@ -1,9 +1,10 @@
 # ---------------------------------------------------------------- 发布日志
-# release 不保留 verbose/debug 日志：其中带媒体文件路径、SMB 地址、投屏流地址等隐私信息。
-# warn/error 保留用于必要诊断，且不打印凭据。
+# release 裁掉调试日志：保留 w/e 便于线上排障，去掉 v/d/i 与其字符串拼接。
+# v/d 里带媒体文件路径、SMB 地址、投屏流地址等隐私信息；isLoggable 一并裁掉。
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
+    public static int i(...);
     public static int isLoggable(...);
 }
 

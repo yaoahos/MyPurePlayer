@@ -37,6 +37,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,30 @@ data class MediaSortDraft(
     val key: String,
     val ascending: Boolean,
     val browseMode: Int = 1,
+)
+
+/**
+ * 让「取消回滚」那套快照能活过配置变更（旋转、深色切换、分屏重排）。
+ *
+ * 原先 [MediaSortDraft] 只记在普通 remember 里，而面板的**预览**是立刻写进
+ * rememberSaveable 的正式设置（排序按一下就变了）。于是旋转之后：面板消失、
+ * 预览留着、快照丢了 —— 再打开面板点「取消」，回滚到的是此时的（已被预览改过的）
+ * 值，永远回不到打开面板之前的样子。存成四个基础类型即可，不需要 Parcelable。
+ */
+val MediaSortDraftSaver: Saver<MediaSortDraft?, Any> = listSaver(
+    save = { draft ->
+        if (draft == null) emptyList()
+        else listOf(draft.grid, draft.key, draft.ascending, draft.browseMode)
+    },
+    restore = { saved ->
+        if (saved.isEmpty()) null
+        else MediaSortDraft(
+            grid = saved[0] as Boolean,
+            key = saved[1] as String,
+            ascending = saved[2] as Boolean,
+            browseMode = saved[3] as Int,
+        )
+    },
 )
 
 /** 与补充图一致的短标签 */
@@ -134,10 +160,16 @@ fun SortLayoutSheet(
     val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     val windowHeight = with(density) { windowInfo.containerSize.height.toDp() }
-    val compact = windowHeight < 560.dp
+    // 字号放大时一行文字占的高度成倍增加，同一块屏幕能容纳的行数就跟变矮了一样。
+    // 只看像素高度会在「竖屏 + 大字号」上误判成"放得下"，选项区不滚、按钮被顶出屏幕
+    // —— 也就是注释里反复提到的「按钮不见了，退不出去」在大字号下复现。
+    // 折成「1 倍字号下的等效高度」再判断，横屏与大字号两个条件任一成立都开滚动。
+    val fontScale = density.fontScale.coerceAtLeast(1f)
+    val compact = windowHeight / fontScale < 560.dp
     val scrollState = rememberScrollState()
-    // 标题 + 分割线 + 按钮 + 上下留白约 190dp，扣掉后的部分给选项区滚动
-    val optionsMaxHeight = (windowHeight - 210.dp).coerceAtLeast(140.dp)
+    // 标题 + 分割线 + 按钮 + 上下留白约 190dp（大字号下随之放大），扣掉后的部分给选项区滚动
+    val reserved = 210.dp * fontScale
+    val optionsMaxHeight = (windowHeight - reserved).coerceAtLeast(140.dp)
 
     // M3 的 ModalBottomSheet 已换成 AppBottomSheet，原因与动画参数见 AppBottomSheet.kt 文件头：
     // 它靠"布局偏移"逐帧挪面板、靠一条很软的空间弹簧收尾，横屏位移大时就是

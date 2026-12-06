@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -68,6 +69,7 @@ import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.HistoryEntry
+import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.VideoItem
@@ -88,6 +90,8 @@ import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
+import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
+import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SelectionBadge
@@ -119,17 +123,31 @@ fun HistoryScreen(navController: NavHostController) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var refreshing by remember { mutableStateOf(false) }
+    // 排序：历史页也是列表页，却没入口 —— 排序只看「最近播放」一种，
+    // 想按标题找一部片子只能自己翻。这里补齐与其它五个列表页同一套面板。
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var historySort by rememberSaveable { mutableStateOf(SortKey.DATE) }
+    var historyAscending by rememberSaveable { mutableStateOf(false) }
+    // 打开面板时的排序快照，「取消」按它回滚（面板里的每次点选都会实时改列表）
+    var sortDraft by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
     val selectedEntries = remember(history, selection.ids) {
         history.filter { selection.contains(it.id.toString()) }
     }
-    val shown = remember(history, query) {
-        if (query.isBlank()) history
+    val shown = remember(history, query, historySort, historyAscending) {
+        val filtered = if (query.isBlank()) history
         else history.filter {
             it.title.contains(query, ignoreCase = true) ||
                 it.fileName.contains(query, ignoreCase = true) ||
                 it.folderName.contains(query, ignoreCase = true) ||
                 it.uri.contains(query, ignoreCase = true)
         }
+        val by: Comparator<HistoryEntry> = when (historySort) {
+            SortKey.NAME -> compareBy { it.title.lowercase() }
+            SortKey.DATE -> compareBy { it.updatedAt }
+            SortKey.DURATION -> compareBy { it.durationMs }
+            SortKey.SIZE -> compareBy { it.sizeBytes }
+        }
+        filtered.sortedWith(if (historyAscending) by else by.reversed())
     }
 
     BackHandler(enabled = selection.active) { selection.exit() }
@@ -199,6 +217,13 @@ fun HistoryScreen(navController: NavHostController) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
                         if (history.isNotEmpty()) {
+                            IconButton(onClick = {
+                                // 记下打开面板前的排序，点「取消」按它回滚（预览已经改过列表）
+                                sortDraft = historySort to historyAscending
+                                sortSheetOpen = true
+                            }) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                            }
                             IconButton(onClick = { clearConfirm = true }) {
                                 Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空历史")
                             }
@@ -397,6 +422,34 @@ fun HistoryScreen(navController: NavHostController) {
 
     infoTarget?.let { item ->
         MediaInfoDialog(item = item, onDismiss = { infoTarget = null })
+    }
+
+    if (sortSheetOpen) {
+        // 历史只有列表一种呈现方式，所以不显示「宫格/列表」那一节；
+        // 面板本身与其它页共用，排序方式与升降序保持一致的四项。
+        SortLayoutSheet(
+            onDismiss = {
+                sortSheetOpen = false
+                sortDraft?.let { (key, asc) -> historySort = key; historyAscending = asc }
+                sortDraft = null
+            },
+            initialGrid = false,
+            initialSort = historySort,
+            initialAscending = historyAscending,
+            entries = listOf(SortKey.NAME, SortKey.DATE, SortKey.DURATION, SortKey.SIZE),
+            showLayout = false,
+            onApply = { _, key, asc ->
+                historySort = key
+                historyAscending = asc
+                sortDraft = null
+                sortSheetOpen = false
+            },
+            // 预览：每次点选立刻重排列表，与其它页一致（确定之后才写回设置）。
+            onPreview = { _, key, asc ->
+                historySort = key
+                historyAscending = asc
+            },
+        )
     }
 
     pendingDelete?.let { entries ->

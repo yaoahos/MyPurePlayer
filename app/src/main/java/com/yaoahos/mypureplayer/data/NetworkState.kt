@@ -181,7 +181,7 @@ object NetworkState {
     }
 
     /** "192.168.1.10" → 32 位整数；不是合法 IPv4 字面量返回 null（不做 DNS 解析）。 */
-    private fun ipv4ToInt(value: String): Int? {
+    internal fun ipv4ToInt(value: String): Int? {
         val parts = value.split('.')
         if (parts.size != 4) return null
         var out = 0
@@ -194,7 +194,7 @@ object NetworkState {
     }
 
     /** 私有网段 + 链路本地（169.254/16：连不上 DHCP 时 Android 会给这种地址）。 */
-    private fun isPrivateV4(ip: Int): Boolean {
+    internal fun isPrivateV4(ip: Int): Boolean {
         val a = (ip ushr 24) and 0xFF
         val b = (ip ushr 16) and 0xFF
         return a == 10 ||
@@ -203,12 +203,20 @@ object NetworkState {
             (a == 169 && b == 254)
     }
 
-    private fun sameSubnet(link: LinkAddress, target: Int): Boolean {
-        val local = ipv4ToInt(link.address.hostAddress.orEmpty()) ?: return false
-        val prefix = link.prefixLength.coerceIn(0, 32)
+    /**
+     * 同网段判断的纯整数版本：给 JVM 单测直接覆盖用，Android 入口 [sameSubnet] 委托到这里。
+     * 逻辑与原先完全一致（prefix=0 视为与任何地址同网段）。
+     */
+    internal fun sameSubnet(local: Int, prefixLength: Int, target: Int): Boolean {
+        val prefix = prefixLength.coerceIn(0, 32)
         if (prefix == 0) return true
         val mask = -1 shl (32 - prefix)
         return (local and mask) == (target and mask)
+    }
+
+    private fun sameSubnet(link: LinkAddress, target: Int): Boolean {
+        val local = ipv4ToInt(link.address.hostAddress.orEmpty()) ?: return false
+        return sameSubnet(local, link.prefixLength, target)
     }
 
     private fun isIpv4DefaultRoute(route: RouteInfo): Boolean {
@@ -222,7 +230,16 @@ object NetworkState {
      * **默认路由不算证据**：移动数据的 `0.0.0.0/0` 会"覆盖"任何地址，但把包交给
      * 运营商并不等于家里的 NAS 可达 —— 那正是外网连内网时白等 3 秒的原因。
      * 只认具体的前缀（/8 及更细），它们才代表"本机知道这个网段在哪条链路上"。
+     *
+     * 这里是纯整数版本（给 JVM 单测直接覆盖用）；Android 入口 [routeCovers] 委托到这里，
+     * prefixLength <= 0（默认路由）一律不算证据，保持原语义。
      */
+    internal fun routeCovers(base: Int, prefixLength: Int, target: Int): Boolean {
+        if (prefixLength <= 0) return false
+        val mask = -1 shl (32 - prefixLength)
+        return (base and mask) == (target and mask)
+    }
+
     private fun routeCovers(route: RouteInfo, target: Int): Boolean {
         val prefix = route.destination as? IpPrefix ?: return false
         val addr = prefix.address
@@ -230,8 +247,7 @@ object NetworkState {
         val length = prefix.prefixLength
         if (length <= 0) return false
         val base = ipv4ToInt(addr.hostAddress.orEmpty()) ?: return false
-        val mask = -1 shl (32 - length)
-        return (base and mask) == (target and mask)
+        return routeCovers(base, length, target)
     }
 }
 

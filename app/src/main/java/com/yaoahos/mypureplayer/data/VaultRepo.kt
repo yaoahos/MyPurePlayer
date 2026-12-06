@@ -57,6 +57,21 @@ class VaultRepo(
     private val _unlocked = MutableStateFlow(false)
     val unlocked: StateFlow<Boolean> = _unlocked.asStateFlow()
 
+    /**
+     * 配置文件损坏 / 丢失，但磁盘上还有加密文件。
+     *
+     * 这种状态下**不能**把「配置为空」当成「从未启用保险箱」：照向导重设一次密码
+     * 就会生成新的数据密钥，旧密文从此永远解不开。界面据此显示错误页并禁止设置密码。
+     */
+    private val _configBroken = MutableStateFlow(false)
+    val configBroken: StateFlow<Boolean> = _configBroken.asStateFlow()
+
+    /** 保险箱目录里是否还有密文（判断配置丢失时是否会误伤已有文件） */
+    private fun hasCiphertexts(): Boolean = runCatching {
+        root.isDirectory && root.listFiles()
+            ?.any { it.isFile && it.name.endsWith(".bin") } == true
+    }.getOrDefault(false)
+
     private val mutex = Mutex()
 
     /**
@@ -152,6 +167,14 @@ class VaultRepo(
         // 不在冷启动时解密钥：v3 密钥需要 PIN 才能解，必须等用户验证。
         // 旧格式（仅 Keystore 包裹）保持原样，解锁时会走对应的兼容解包路径。
         _config.value = stored
+        // 两种「配置看起来是空」的情况都要当成损坏：文件解析失败（已留底备份），
+        // 或文件直接没了但密文还在。后者多半是用户清了应用数据、或从没同步过备份。
+        _configBroken.value = configStore.corruptBackupFile != null || (!stored.enabled && hasCiphertexts())
+        // 播放缓存里是解密出来的明文，只在播放期间需要。进程被杀/崩溃时来不及清，
+        // 启动时统一清一遍（正常退出也会清，这里是兜底）。
+        withContext(Dispatchers.IO) {
+            runCatching { playCache.listFiles()?.forEach { it.deleteRecursively() } }
+        }
         val raw = entryStore.read()
         val sorted = raw.sortedByDescending { it.addedAt }
         val healed = ensureUniqueIds(sorted)
@@ -183,7 +206,9 @@ class VaultRepo(
         val out = mutableListOf<VaultEntry>()
         dir.listFiles().orEmpty().forEach { f ->
             if (!f.isFile) return@forEach
-            if (f.name.endsWith(".tmp")) {
+            // .tmp 是加密/解密中断留下的半截文件，.del 是移出时删不掉的密文：
+            // 两者都不能被认领，否则会变成一条永远解不开的占位记录。
+            if (f.name.endsWith(".tmp") || f.name.endsWith(".del")) {
                 runCatching { f.delete() }
                 return@forEach
             }
@@ -236,6 +261,9 @@ class VaultRepo(
     fun isPinValid(pin: String): Boolean =
         pin.length in MIN_PIN..MAX_PIN && pin.all { it.isLetterOrDigit() }
 
+    /** 设置密码界面用它判断「刚好是下限」，好提示一声弱密码（只提示、不阻断）。 */
+    fun minPinLength(): Int = MIN_PIN
+
     /**
      * 把输入规整成半角字母数字。
      *
@@ -276,6 +304,14 @@ class VaultRepo(
             return@withContext false
         }
         val cfg = _config.value
+
+        // 配置丢了但密文还在：这里绝不能新建密钥。旧实现在这种状态下会直接生成一把
+        // 新 DEK，用户以为「重置了密码」，其实保险箱里所有文件从此解不开。
+        if (!cfg.enabled && hasCiphertexts()) {
+            _configBroken.value = true
+            lastSetPinError = "保险箱里还有加密文件，但配置已丢失或损坏。此时设置新密码会让这些文件永远打不开，请先恢复 vault_config.json 的备份。"
+            return@withContext false
+        }
 
         // 关键：改密码只换「包裹 DEK 的钥匙」，DEK 本身必须保持不变。
         //
@@ -837,7 +873,12 @@ class VaultRepo(
             runCatching { if (target.length() == 0L) target.delete() }
             return null
         }
-        runCatching { source.delete() }
+        // 密文删不掉（被占用/只读）时改名成 `.del`：条目已经索引里删掉了，
+        // 若这个 `.bin` 留在原地，下次加载的 adoptOrphans 会把它当孤儿认领回来，
+        // 用户看到的就是「移出的视频又变成一条打不开的占位记录」。`.del` 由加载时清扫。
+        if (!source.delete()) {
+            runCatching { source.renameTo(File(source.parentFile, source.name + ".del")) }
+        }
         // 解密写出的是新文件，mtime 是刚才那一刻；把加密前记录的时间写回去。
         // 必须放在 FileOps.scan 之前：媒体库会按文件 mtime 记 DATE_MODIFIED。
         if (entry.originalModified > 0L) {

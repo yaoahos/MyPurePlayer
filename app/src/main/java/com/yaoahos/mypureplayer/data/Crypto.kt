@@ -280,19 +280,22 @@ object Crypto {
         if (combined.size <= 28) return null
         val cipher = Cipher.getInstance(WRAP_TRANSFORM)
         cipher.init(Cipher.DECRYPT_MODE, bioKey(), GCMParameterSpec(128, combined.copyOfRange(0, 12)))
-        // 把待解密的密文暂存，认证成功后由 unwrapWithBioCipher 使用
-        pendingBioCiphertext = combined.copyOfRange(12, combined.size)
+        // 把待解密的密文与这个 Cipher 实例绑定，认证成功后由 unwrapWithBioCipher 取用。
+        // 不能只存一个字段：连续两次弹指纹（取消后重试）时，后一次的密文会覆盖前一次，
+        // 先完成的那次就会拿自己的 Cipher 去解别人的密文，结果必然是解不开。
+        pendingBio[cipher] = combined.copyOfRange(12, combined.size)
         cipher
     }.getOrNull()
 
-    private var pendingBioCiphertext: ByteArray? = null
+    /** Cipher 没有覆写 equals，WeakHashMap 按实例身份区分；弹窗关掉后条目可被回收 */
+    private val pendingBio: MutableMap<Cipher, ByteArray> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap())
 
     /** 指纹认证成功后，用系统返回的 Cipher 解出 DEK 并安装 */
     fun unwrapWithBioCipher(cipher: Cipher): Boolean = runCatching {
-        val body = pendingBioCiphertext ?: return false
+        val body = pendingBio.remove(cipher) ?: return false
         val raw = cipher.doFinal(body)
         dataKey = SecretKeySpec(raw, "AES")
-        pendingBioCiphertext = null
         true
     }.getOrDefault(false)
 
@@ -640,6 +643,12 @@ object Crypto {
          * 从明文偏移 [plainOffset] 读取至多 [length] 字节到 [buffer]。
          * 返回实际读到的字节数；已在末尾则返回 -1。
          */
+        /**
+         * 同一实例可能被播放线程与后台抽帧并发读：`cached`/`cachedIndex`/`raf` 都不是
+         * 线程安全的，seek 与 read 交错会读到别的块。整段加锁，块缓存本身很小，
+         * 串行化不会成为瓶颈。
+         */
+        @Synchronized
         fun read(plainOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
             if (plainOffset >= plainLength) return -1
             val want = minOf(length.toLong(), plainLength - plainOffset).toInt()
@@ -684,6 +693,7 @@ object Crypto {
             return plain
         }
 
+        @Synchronized
         override fun close() {
             runCatching { raf.close() }
             cached = null

@@ -120,4 +120,81 @@ object IssueText {
 
     /** 播放页错误态：只说是什么问题，不附带一整段「怎么办」。 */
     const val PLAYBACK_FAILED_SHORT = "无法打开网络文件"
+
+    // ---------------------------------------------------------------- UI 兜底翻译
+
+    /**
+     * 把 [Throwable] 翻成一句能直接给用户看的话。
+     *
+     * ## 为什么需要它
+     *
+     * 全项目原先有 21 处 `onFailure = { it.message ?: "xxx失败" }` —— 这是一类
+     * 系统性问题，不是个别遗漏：`it.message` 只兜住了「异常没有消息」这一种情况，
+     * 而真正会让用户困惑的是**消息有内容但不可读**：
+     *
+     *  - `UnknownHostException` → `Unable to resolve host "api.github.com"`
+     *  - `ConnectException` → `Failed to connect to /192.168.1.5:445`
+     *  - `IOException` → `open failed: EACCES (Permission denied)`
+     *  - `SecurityException` → `Permission Denial: opening provider ...`
+     *  - `IllegalArgumentException` → 常常是一整段参数名与值
+     *
+     * 界面上的用户看到这些会以为是软件坏了，实际九成是「没网 / 没权限 / 文件没了」。
+     *
+     * ## 规则
+     *
+     * 1. **我们自己抛的已包装异常原样透出**：凡是在 `IllegalStateException` /
+     *    `IllegalArgumentException` 里手写了中文整句的（`"复制失败，请检查存储空间"`
+     *    之类），说明那句本来就是给用户看的，不要再翻一次 —— 翻反而会把具体信息
+     *    磨成一句泛泛的"操作失败"。
+     * 2. **系统/网络异常按类型翻译**，不看原文案。
+     * 3. **认不出的一律回落到调用方给的 [fallback]**，绝不把原文拼上去。
+     *    完整异常请调用方自行写 logcat（本函数不负责日志）。
+     *
+     * @param fallback 认不出时用的那句话，应该是这个动作的「失败」说法（如"重命名失败"）
+     */
+    fun reason(t: Throwable, fallback: String): String {
+        // 先看链上有没有我们自己包的、已经写好中文的异常
+        generateSequence(t) { it.cause }.take(6).forEach { e ->
+            if (isCurated(e)) return e.message!!.trim()
+        }
+
+        generateSequence(t) { it.cause }.take(6).forEach { e ->
+            when (e) {
+                is java.net.UnknownHostException -> return BAD_HOST
+                is java.net.ConnectException -> return UNREACHABLE_SHORT
+                is java.net.SocketTimeoutException -> return TIMEOUT_SHORT
+                is java.net.NoRouteToHostException -> return NO_ROUTE_SHORT
+                is java.io.FileNotFoundException -> return FILE_GONE
+                is SecurityException -> return ACCESS_DENIED_SHORT
+                is java.io.IOException -> {
+                    val m = e.message.orEmpty().lowercase()
+                    return when {
+                        "enospc" in m || "no space" in m -> NO_SPACE
+                        "eacces" in m || "permission denied" in m -> ACCESS_DENIED_SHORT
+                        "read-only" in m || "erofs" in m -> NO_WRITE
+                        else -> IO_FAILED
+                    }
+                }
+            }
+        }
+        return fallback
+    }
+
+    /**
+     * 这条异常的消息是不是「我们自己写的、本来就给人看的中文整句」。
+     *
+     * 判据：消息里有中日韩统一表意文字，且长度不至于是一句日志。
+     * 不用异常类型判断 —— 我们自己抛的统一是 `IllegalStateException`，
+     * 但系统库里同类异常也可能带英文消息，靠类型分不开。
+     */
+    private fun isCurated(e: Throwable): Boolean {
+        val m = e.message?.trim().orEmpty()
+        if (m.isEmpty() || m.length > 120) return false
+        return m.any { it in '\u4e00'..'\u9fff' }
+    }
+
+    const val FILE_GONE = "文件已不存在"
+    const val NO_SPACE = "存储空间不足"
+    const val NO_WRITE = "目标不可写"
+    const val IO_FAILED = "读写失败，请重试"
 }

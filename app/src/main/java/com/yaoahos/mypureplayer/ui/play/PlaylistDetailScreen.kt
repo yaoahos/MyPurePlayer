@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -178,12 +179,14 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     var pendingClear by remember { mutableStateOf(false) }
     // 待确认的「删除历史」目标：只清观看记录，不移出列表
     var pendingHistoryDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
-    var sortSheetOpen by remember { mutableStateOf(false) }
-    var sortKey by remember { mutableStateOf(SortKey.DATE) }
-    var ascending by remember { mutableStateOf(true) }
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
     val appSettings by Graph.settings.settings.collectAsStateWithLifecycle(
         initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
     )
+    // 排序原先只在内存里：全站其它五个列表页都写 DataStore，只有这里退出再进来
+    // 又回到「日期 · 升序」，用户以为排序没生效。现在与宫格一起落盘。
+    var sortKey by rememberSaveable { mutableStateOf(runCatching { SortKey.valueOf(appSettings.playlistSort) }.getOrDefault(SortKey.DATE)) }
+    var ascending by rememberSaveable { mutableStateOf(appSettings.playlistAscending) }
     val context = androidx.compose.ui.platform.LocalContext.current
     var gridMode by remember { mutableStateOf(appSettings.playlistGrid) }
     LaunchedEffect(appSettings.playlistGrid) { gridMode = appSettings.playlistGrid }
@@ -258,7 +261,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空")
                         }
                         IconButton(onClick = { sortSheetOpen = true }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "排序")
+                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                         }
                     } else if (selection.active) {
                         IconButton(onClick = {
@@ -585,14 +588,24 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                             }
                                         }
                                         Spacer(Modifier.size(8.dp))
-                                        Box(Modifier.size(width = 104.dp, height = 60.dp)) {
-                                            VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = PageMetrics.ThumbRadius)
-                                        }
+                                        // 缩略图不再写死 104×60：宽度定死、高度按 104:60 的比例保底，
+                                        // 行被 2 行标题撑高时图不再被拉伸，大字号下也不会把标题挤扁。
+                                        // 不能只用 heightIn(min = 60.dp)：列表 item 的高度是不设上限的，
+                                        // 上下没有边界时 VideoThumb 内部 fillMaxSize 的图会量到 0 高，
+                                        // 所以比例仍然要给，heightIn 只负责保底。
+                                        VideoThumb(
+                                            item,
+                                            Modifier
+                                                .width(104.dp)
+                                                .heightIn(min = 60.dp)
+                                                .aspectRatio(104f / 60f),
+                                            cornerRadius = PageMetrics.ThumbRadius,
+                                        )
                                         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                                             Text(
                                                 item.title,
                                                 style = MaterialTheme.typography.titleSmall,
-                                                maxLines = 1,
+                                                maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                             if (total > 0L) {
@@ -609,7 +622,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                                     } else {
                                                         MaterialTheme.colorScheme.onSurfaceVariant
                                                     },
-                                                    maxLines = 1,
+                                                    maxLines = 2,
                                                 )
                                             }
                                             // 只有真有观看进度的视频才画进度条，不只是当前播放项。
@@ -666,7 +679,10 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                 previewSort = null
                 previewGrid = null
                 sortSheetOpen = false
-                scope.launch { Graph.settings.setPlaylistGrid(grid) }
+                scope.launch {
+                    Graph.settings.setPlaylistGrid(grid)
+                    Graph.settings.setPlaylistSort(key.name, asc)
+                }
                 if (isNowPlaying) {
                     Playback.reorderQueue(ordered)
                 } else {

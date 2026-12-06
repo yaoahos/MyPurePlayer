@@ -7,6 +7,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.BoxScope
@@ -36,6 +38,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -144,11 +149,56 @@ fun PullRefreshBox(
         }
     }
 
+    // **横向滑动时不要触发下拉刷新**（2026-12-06 用户实测复现）。
+    //
+    // M3 的 PullToRefreshBox 只看 nestedScroll 上报的**垂直余量**，不判断手势主方向。
+    // 斜着横滑（实测 200,400 → 950,900，垂直分量占 40%）时它照样当成下拉，
+    // 于是「横向滑动时也会触发下拉刷新」。
+    //
+    // 这里在最外层包一个仲裁：从按下开始记录累计的 |dx| / |dy|，
+    // 一旦判定为横向主导（|dx| 明显大于 |dy|），本次手势内所有垂直余量全部由我们吞掉，
+    // M3 再也看不到下拉量，自然不会刷新。纵向滑动、纯下拉都不受影响。
+    val horizontalArbiter = androidx.compose.runtime.remember {
+        HorizontalDragArbiter()
+    }
     PullToRefreshBox(
         isRefreshing = spinning,
         onRefresh = startRound,
         state = state,
-        modifier = modifier,
+        // 下拉刷新本身只有手势入口：读屏 / 开关控制等无障碍用户没有等价操作。
+        // 在内容根节点挂一个自定义动作，TalkBack 的「操作」菜单里就能直接刷新；
+        // 走 startRound 而不是裸调 onRefresh，正在刷新时不会重复触发。
+        modifier = modifier
+            .nestedScroll(horizontalArbiter.connection)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        // 等一次按下，记录起点
+                        val down = awaitPointerEvent()
+                            .changes.firstOrNull { it.pressed } ?: continue
+                        horizontalArbiter.reset()
+                        val start = down.position
+                        // 跟随这次手势的移动，累计 dx/dy 判断主方向
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull() ?: break
+                            if (!ch.pressed) break
+                            horizontalArbiter.update(
+                                ch.position.x - start.x,
+                                ch.position.y - start.y,
+                            )
+                        }
+                    }
+                }
+            }
+            .semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction("刷新") {
+                        startRound()
+                        true
+                    },
+                )
+            },
         indicator = {
             RefreshIndicator(
                 state = state,
@@ -247,6 +297,61 @@ private fun RefreshIndicator(
                 style = Stroke(width = stroke, cap = StrokeCap.Round),
             )
         }
+    }
+}
+
+/**
+ * 横向手势仲裁：本次手势一旦判定为「横向主导」，就吞掉所有垂直滚动余量，
+ * 让外层下拉刷新看不到下拉量。
+ *
+ * 为什么需要它：M3 的 PullToRefreshBox 只从 nestedScroll 的垂直余量判断下拉，
+ * 不判断主方向。斜着横滑（实测 dx=750 / dy=500）会被它当成下拉并真的触发刷新。
+ *
+ * 判定依据（同一手势内取累计位移）：
+ *  - `|dx| > |dy| * [HORIZONTAL_RATIO]` 且 `|dx| > [MIN_TRIGGER_PX]` → 横向；
+ *  - 纵向占优则不干预，纯下拉刷新完全照原样工作；
+ *  - 手势结束（手指抬起）由 [reset] 清空，下个手势重新判断。
+ */
+@androidx.compose.runtime.Stable
+private class HorizontalDragArbiter {
+    private var horizontal = false
+
+    fun reset() {
+        horizontal = false
+    }
+
+    fun update(dx: Float, dy: Float) {
+        if (horizontal) return
+        val ax = kotlin.math.abs(dx)
+        val ay = kotlin.math.abs(dy)
+        if (ax > MIN_TRIGGER_PX && ax > ay * HORIZONTAL_RATIO) horizontal = true
+    }
+
+    val connection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+        // **必须在 onPreScroll 拦**（2026-12-06 实测）。
+        //
+        // 先试过 onPostScroll：那时 M3 的 PullToRefreshBox 已经把下拉量吃掉了，
+        // 我们再「吞余量」已经晚一步 —— 实测同样的斜向横滑照样触发 3 次刷新。
+        // onPreScroll 是列表滚动之前、也是 M3 之前的一环，这里把垂直分量扣掉，
+        // 下游（含 M3）就完全看不到下拉手势。
+        override fun onPreScroll(
+            available: androidx.compose.ui.geometry.Offset,
+            source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+        ): androidx.compose.ui.geometry.Offset {
+            if (horizontal && available.y != 0f) {
+                // 返回「我们消费掉的部分」= 全部垂直量，下游收到的就是 0
+                return androidx.compose.ui.geometry.Offset(0f, available.y)
+            }
+            return androidx.compose.ui.geometry.Offset.Zero
+        }
+    }
+
+    companion object {
+        /** 横向位移要超过这个值才认为「这是一次横滑」，避免轻点抖动被误判 */
+        const val MIN_TRIGGER_PX = 24f
+
+        /** dx 至少是 dy 的这么多倍才算横向主导（越小越容易判横向） */
+        const val HORIZONTAL_RATIO = 1.15f
     }
 }
 

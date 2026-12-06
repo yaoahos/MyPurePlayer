@@ -27,6 +27,18 @@ class JsonStore<T>(
     @Volatile
     private var cached: T? = null
 
+    /**
+     * 上次读取时因文件损坏而回退的留底文件（没损坏则为 null）。
+     *
+     * 有些调用方不能把「回退默认值」当成「数据本来就是空的」：保险箱把
+     * `vault_config.json` 的默认值理解成「从未设置过密码」，用户照着向导重设一次
+     * 就会生成新的数据密钥，旧密文从此永远解不开。这里把留底文件暴露出来，
+     * 让上层能区分「空」与「坏了」。
+     */
+    @Volatile
+    var corruptBackupFile: File? = null
+        private set
+
     suspend fun read(): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             cached ?: load().also { cached = it }
@@ -96,7 +108,7 @@ class JsonStore<T>(
                 android.util.Log.e(TAG, "读取 ${file.name} 失败，已回退到空表：${t.message}", t)
                 runCatching {
                     val keep = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
-                    file.renameTo(keep)
+                    if (file.renameTo(keep)) corruptBackupFile = keep
                 }
                 fallback()
             }

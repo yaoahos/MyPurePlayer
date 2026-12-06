@@ -137,8 +137,8 @@ fun NetworkScreen(navController: NavHostController) {
         servers.filter { selection.contains(it.id.toString()) }
     }
     val soloServer = selectedServers.singleOrNull()
-    var searchOpen by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
     var sortName by rememberSaveable { mutableStateOf(settings.networkSort) }
     var ascending by rememberSaveable { mutableStateOf(settings.networkAscending) }
     var gridMode by rememberSaveable { mutableStateOf(settings.networkGrid) }

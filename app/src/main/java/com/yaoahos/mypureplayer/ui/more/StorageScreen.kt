@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.more
 
+import com.yaoahos.mypureplayer.data.IssueText
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -112,7 +113,7 @@ fun StorageScreen(navController: NavHostController) {
                 }
             }
             result.onSuccess { Notice.success("日志已保存到所选位置") }
-                .onFailure { Notice.error(it.message ?: "导出失败") }
+                .onFailure { Notice.error(IssueText.reason(it, "导出失败")) }
         }
     }
 

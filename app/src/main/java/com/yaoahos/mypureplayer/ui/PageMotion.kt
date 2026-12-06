@@ -2,8 +2,10 @@ package com.yaoahos.mypureplayer.ui
 
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -57,8 +59,22 @@ object PageMotion {
      */
     const val TAB_DURATION_MS = 180
 
-    /** 主曲线：Material standard easing。 */
+    /** 主曲线：Material standard easing。页面转场（300ms）用它，加速快、收尾稳。 */
     val Easing = FastOutSlowInEasing
+
+    /**
+     * 底栏互切专用曲线：**起步不突兀、收尾不拖沓**。
+     *
+     * 原来底栏与页面共用 [FastOutSlowInEasing]，在 180ms 这种短时长上副作用很明显：
+     * 该曲线在 **131ms 就走完 95% 位移**，剩下的 49ms（占时长 27%）画面几乎不动。
+     * 5 倍慢放实测印证了这一点 —— 转场在第二帧就基本到位，之后连续四帧画面
+     * 完全没有变化；主观上就是「前冲急刹、然后僵住等下一下」。
+     *
+     * [FastOutLinearInEasing] 72ms 时只走 22%、162ms 时 84%，全程都在移动，
+     * 短距离对穿最跟手。页面转场（300ms）保持原曲线：时长够长，缓出才有从容感，
+     * 两者场景不同，不要统一。
+     */
+    val TabEasing = FastOutLinearInEasing
 
     /**
      * 播放页进出改用明确时长的 tween。
@@ -90,6 +106,34 @@ object PageMotion {
      */
     val PlayerControlFadeIn = tween<Float>(durationMillis = 140, easing = Easing)
     val PlayerControlFadeOut = tween<Float>(durationMillis = 120, easing = Easing)
+
+    // ---------------------------------------------------------------- 底部面板
+
+    /**
+     * 底部面板（[com.yaoahos.mypureplayer.ui.components.AppBottomSheet]）的时序。
+     *
+     * 原先这四个值散在 AppBottomSheet.kt 里（`ENTER_MS = 220`、`EXIT_MS = 150`
+     * 加两处内联 spring），而本文件自称"全软件唯一的页面转场参数"——
+     * 面板另起一套，就与项目约定「规格只在 PageMotion.kt 定义」冲突：
+     * 想统一调节奏得翻两个文件，还容易只改一处。
+     *
+     * 数值一律照原样搬过来，属纯重构，**不改任何行为**。
+     */
+    const val SHEET_ENTER_MS = 220
+    const val SHEET_EXIT_MS = 150
+
+    /**
+     * 下拉关闭手势的落定：略欠阻尼，会有一点点"弹回"的收尾感。
+     */
+    val SheetDragSettle = SpringSpec<Float>(dampingRatio = 0.9f, stiffness = 700f)
+
+    /**
+     * 下拉手势被打断（取消）时的回位：临界阻尼，干脆停住不晃。
+     *
+     * 与 [SheetDragSettle] 分开是有意的 —— 取消不是"落定"，是一次作废，
+     * 多余的回弹会被读成"还在响应"。
+     */
+    val SheetDragCancel = SpringSpec<Float>(dampingRatio = 1f, stiffness = 700f)
 }
 
 /**
@@ -111,7 +155,7 @@ private val tabSpec: FiniteAnimationSpec<IntOffset> =
     if (DIAG_SLOW_MS > 0) {
         tween(durationMillis = DIAG_SLOW_MS, easing = androidx.compose.animation.core.LinearEasing)
     } else {
-        tween(durationMillis = PageMotion.TAB_DURATION_MS, easing = PageMotion.Easing)
+        tween(durationMillis = PageMotion.TAB_DURATION_MS, easing = PageMotion.TabEasing)
     }
 
 /** 视差比例：旧页 / 目标页只走 1/3 屏，暗示它是「下一层」而不是被替换掉。 */

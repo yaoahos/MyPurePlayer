@@ -206,9 +206,15 @@ class TrashRepo(
         }.getOrNull()
     }
 
-    suspend fun load() {
+    suspend fun load() = withContext(Dispatchers.IO) {
+        // 与 moveToTrash / restoreMany 共用一把锁：重建索引时会读写 _entries 与目录，
+        // 若此时刚好有条目被移入，重建结果会把新条目漏掉（表现为「刚删的视频不在回收站」）。
+        mutex.withLock { loadLocked() }
+    }
+
+    private suspend fun loadLocked() {
         val stored = store.read()
-        val merged = withContext(Dispatchers.IO) {
+        val merged = runCatching {
             val alive = stored.filter { isReachable(it) }
             // 旧版可见目录（`Android/media/<包名>/trash`）里的条目顺手搬进 `.trash`。
             // 只做同卷 rename，搬不动就留在原地，条目照样能用。
@@ -223,6 +229,9 @@ class TrashRepo(
                     .sortedByDescending { it.deletedAt },
             )
             ensureUniqueIds(all)
+        }.getOrElse {
+            android.util.Log.w("TrashRepo", "回收站索引重建失败，沿用上次落盘内容", it)
+            stored
         }
         // 重建结果与落盘内容不一致才回写（认领/自愈/迁移都会改它）。
         // 走 writeIndex 而不是直接 store.write：load 是页面进入时的第一跳，
@@ -814,12 +823,31 @@ class TrashRepo(
         return Result.success(entry)
     }
 
-    /** rename 优先（同分区瞬间完成），跨分区退化为递归复制 + 删除 */
+    /**
+     * rename 优先（同分区瞬间完成），跨分区退化为递归复制 + 删除。
+     *
+     * 复制失败时必须清掉目标位置已经写了一半的文件：跨卷恢复（回收站在私有目录、
+     * 原文件在共享存储）走的就是这条路径，磁盘满或权限中断时会在原目录留下一个
+     * 不完整视频 —— 用户看到的是「恢复了但打不开」，下次再恢复还会撞上同名文件。
+     */
     private fun movePath(source: File, target: File): Boolean {
         if (source.renameTo(target)) return true
-        return runCatching {
-            source.copyRecursively(target, overwrite = false) && source.deleteRecursively()
+        val copied = runCatching {
+            source.copyRecursively(target, overwrite = false)
         }.getOrDefault(false)
+        if (!copied) {
+            runCatching {
+                if (target.isDirectory) target.deleteRecursively() else target.delete()
+            }
+            return false
+        }
+        // 副本已完整落盘。源删不掉（被占用、只读）时仍算成功：
+        // 目标文件是用户要的那一份，留着源最多多占一份空间，
+        // 但若在这里返回失败，界面上就变成「恢复失败」而文件其实已经回去了。
+        if (!source.deleteRecursively()) {
+            android.util.Log.w("TrashRepo", "恢复后源文件未能删除：${source.absolutePath}")
+        }
+        return true
     }
 
     /** 批量恢复的结果：成功条数 + 失败明细（文件名 → 原因） */
@@ -957,8 +985,10 @@ class TrashRepo(
     ): Result<String> {
         // 只认数据文件（.trash）：目录里还有每个视频的 .meta 和目录级 folder.meta，
         // 它们是恢复用的索引，不能被当成视频搬回原目录。
-        val files = bucket.listFiles().orEmpty()
-            .filter { it.isFile && it.extension.equals(DATA_SUFFIX, true) }
+        // listFiles() 返回 null 是 IO 错误（目录读不了），不能当成"目录是空的"：
+        // 那样会直接删掉 bucket 并抹掉记录，用户以为文件被清空了。
+        val files = bucket.listFiles()?.filter { it.isFile && it.extension.equals(DATA_SUFFIX, true) }
+            ?: return Result.failure(IllegalStateException("无法读取回收站目录"))
         if (files.isEmpty()) {
             // 只剩空壳：没有可恢复的内容，直接收掉这条记录
             runCatching { bucket.deleteRecursively() }
@@ -1004,8 +1034,11 @@ class TrashRepo(
         }
 
         // 部分成功：更新剩余数量与体积，让回收站里这条记录仍是"真实的样子"
-        val left = bucket.listFiles().orEmpty()
-            .filter { it.isFile && it.extension.equals(DATA_SUFFIX, true) }
+        // 读不出目录时按「什么都没搬走」记，宁可数量偏大也不要写成 0：
+        // 写成 0 会让回收站里这条记录显示"空文件夹"，用户以为内容没了。
+        val left = bucket.listFiles()
+            ?.filter { it.isFile && it.extension.equals(DATA_SUFFIX, true) }
+            ?: files
         val updated = entry.copy(
             fileCount = left.size,
             sizeBytes = left.sumOf { it.length() },
