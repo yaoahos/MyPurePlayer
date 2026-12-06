@@ -389,7 +389,8 @@ object Thumbnails {
      * 真机上表现为「播过一次网络视频之后，历史记录里的网络封面再也不出现」。
      */
     fun resumeRemoteThumbs() {
-        if (!remotePaused) return
+        // 即使 remotePaused 已是 false 也要自增版本号：下拉刷新/进入页面时
+        // 卡片可能正停在「等 thumbVersion 再取」的状态，早退会让它永远不出图。
         remotePaused = false
         _thumbVersion.value = _thumbVersion.value + 1
     }

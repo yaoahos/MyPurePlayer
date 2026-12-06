@@ -672,7 +672,8 @@ fun PlayerScreen(navController: NavHostController) {
     // 重组范围就收在那一小块里。
     val playbackPosition = Playback.positionMs.collectAsStateWithLifecycle()
     val pipActive by Playback.pictureInPictureState.collectAsStateWithLifecycle()
-    val queue by Playback.queue.collectAsStateWithLifecycle()
+    // 面板用 displayQueue：普通播放=正在播放队列，回收站/保险箱临时播放=当前那一条
+    val queue by Playback.displayQueue.collectAsStateWithLifecycle()
     val tracks by Playback.subtitleTracks.collectAsStateWithLifecycle()
     val subtitleFiles by Playback.subtitleFiles.collectAsStateWithLifecycle()
     val audioTracks by Playback.audioTracks.collectAsStateWithLifecycle()
@@ -1012,10 +1013,18 @@ fun PlayerScreen(navController: NavHostController) {
     }
 
     fun rotateScreen() {
-        // 按当前屏幕方向切到另一档，不依赖上一次按钮状态
-        val target = if (landscape) 2 else 1
+        // **必须按「当前屏幕方向」切档，不能按 `landscape`**（2026-12-07 修）。
+        //
+        // `landscape` 是**视频自身的朝向**（见上面的定义：页面版式跟随视频朝向），
+        // 竖屏视频它恒为 false。原实现 `if (landscape) 2 else 1` 于是对竖屏视频
+        // 永远设成横屏 —— 用户点旋转按钮想转竖屏，结果还是横屏，
+        // 再点一次才靠 `rotationMode` 分支翻回竖屏。这就是「第一次旋转不生效」。
+        //
+        // 用配置里的实际窗口宽高判断：当前竖屏 → 设横屏，当前横屏 → 设竖屏。
+        val screenIsLandscape = configuration.screenWidthDp > configuration.screenHeightDp
+        val target = if (screenIsLandscape) 2 else 1
         Playback.setOrientationLock(target)
-        seekHint = if (landscape) "旋转：竖屏" else "旋转：横屏"
+        seekHint = if (screenIsLandscape) "旋转：竖屏" else "旋转：横屏"
     }
 
     /** A-B 循环：一次设 A、再次设 B、第三次取消（与 MX 的点击顺序一致） */
@@ -1199,10 +1208,22 @@ fun PlayerScreen(navController: NavHostController) {
                 // 自动旋转开着时等同感应翻转，关着（方向锁定）时直接用锁定值。
                 // 不用 SENSOR_LANDSCAPE：它无视方向锁，手机稍微倾斜就会被判成反向横屏、
                 // 随姿态稳定再翻回正向 —— 用户看到的是「方向不对、转了两次」。
-                orientedWidth > orientedHeight -> if (appSettings.landscapeFlip) {
-                    ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                // 系统自动旋转关闭时，USER_LANDSCAPE 会跟随系统锁定值（竖屏），
+                // 横屏视频就转不过去。改为按系统开关决定：关着用 LANDSCAPE 强制横屏。
+                // 竖屏视频走下面的 PORTRAIT 分支，不受影响。
+                orientedWidth > orientedHeight -> {
+                    val autoRotate = runCatching {
+                        android.provider.Settings.System.getInt(
+                            context.contentResolver,
+                            android.provider.Settings.System.ACCELEROMETER_ROTATION,
+                            0,
+                        ) != 0
+                    }.getOrDefault(false)
+                    if (appSettings.landscapeFlip && autoRotate) {
+                        ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    }
                 }
                 orientedHeight > orientedWidth -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 // 尺寸未知：**什么都不写**，保持进入时的朝向，等第一帧报出真实尺寸再定。
@@ -1270,7 +1291,7 @@ fun PlayerScreen(navController: NavHostController) {
     // 另外它还必须在**页面销毁时立刻停**：LaunchedEffect 的 while(true) 里 delay 期间
     // 页面被销毁时协程会被取消，但如果这一秒内正好跑过一轮，就会对已经离开播放页的
     // Activity 再写一次横屏 —— 这正是「退出播放页时列表页先横一下」的来源之一。
-    LaunchedEffect(activity, pipActive, rotationMode) {
+    LaunchedEffect(activity, pipActive, rotationMode, orientationItem?.id) {
         if (rotationMode != null) return@LaunchedEffect
         while (true) {
             delay(1_000L)
@@ -1286,7 +1307,7 @@ fun PlayerScreen(navController: NavHostController) {
     }
     // 从后台/锁屏回来时立刻校正一次，不必等下一秒
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    DisposableEffect(activity, lifecycleOwner) {
+    DisposableEffect(activity, lifecycleOwner, orientationItem?.id) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
                 !Playback.orientationReleaseRequested &&
@@ -3880,15 +3901,20 @@ private fun QueueSheet(
                     }
                     Spacer(Modifier.size(9.dp))
                     Column(Modifier.weight(1f)) {
+                        // 长文件名两行放不下：长按标题显示完整名称（触屏可靠）
+                        var titleExpanded by remember(item.id) { mutableStateOf(false) }
                         Text(
                             item.title,
                             style = MaterialTheme.typography.bodyMedium,
                             color = tint,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 2,
+                            maxLines = if (titleExpanded) 8 else 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.pointerInput(item.id) {
+                                detectTapGestures(onLongPress = { titleExpanded = !titleExpanded })
+                            },
                         )
-                        // 不再显示文件夹名：队列条目只保留标题，选中项用「正在播放」作状态标识
+                        // 只在选中项显示状态标识
                         if (selected) {
                             Spacer(Modifier.height(3.dp))
                             Text(

@@ -167,9 +167,12 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     // 「最近播放」项：当前正在播放的最优先；否则在自建列表里取历史中最近播放且属于本列表的一条。
     // 用来给那一行显示选中态（蓝竖条 + 蓝序号 + 淡蓝底），让用户一眼看出上次看到哪。
     val memberIds = remember(allMembers) { allMembers.map { it.id }.toSet() }
-    val recentId: String? = playerState.item?.id
-        ?: if (isNowPlaying) allMembers.firstOrNull()?.id
-        else history.firstOrNull { it.videoId in memberIds }?.videoId
+    // 临时播放（回收站/保险箱）时 playerState.item 不在队列里，不能让它占住「最近播放」。
+    // 回退到队列里历史最近的一条，让「正在播放」页仍指向用户原本的队列。
+    val playingIdInQueue = playerState.item?.id?.takeIf { it in memberIds }
+    val recentId: String? = playingIdInQueue
+        ?: history.firstOrNull { it.videoId in memberIds }?.videoId
+        ?: allMembers.firstOrNull()?.id
 
     val selection = remember { ListSelection() }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -286,6 +289,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         actions = listOf(
                             SelectionAction(Icons.Rounded.PlayArrow, "播放", enabled = soloItem != null) {
                                 soloItem?.let { item ->
+                                    // 播放队列用整份成员列表（已按页面排序写回），搜索只影响展示
                                     val start = allMembers.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                     Playback.playChecked(allMembers, start) {
                                         navController.openPlayer(item)
@@ -381,8 +385,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                     )
                     else -> {
                         val useGrid = previewGrid ?: gridMode
-                        // 播放这一项时的起播位置：成员列表以 allMembers 为准，
-                        // 搜索/排序只影响展示，不应改变队列的实际顺序。
+                        // 播放顺序按整份成员列表（已按页面排序写回），搜索只影响展示
                         fun playAt(item: VideoItem) {
                             val start = allMembers.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                             Playback.playChecked(allMembers, start) {
@@ -395,12 +398,16 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         // 「正在播放」详情页顶部 = 正在播放的内容（旧的播放列表就是这样）：
                         // 当前视频缩略图 + 播放状态 + 实时进度，点一下回到播放器。
                         // 冷启动后播放器状态还没恢复，用队列第一项兜底，保证顶部始终有内容。
-                        val heroItem: VideoItem? = playerState.item ?: allMembers.firstOrNull()
+                        // 临时播放的视频不在队列里，不能占住顶部大卡片；
+                        // 回退到队列里历史最近的一条（与 recentId 同一口径）
+                        val heroItem: VideoItem? = allMembers.firstOrNull { it.id == recentId }
+                            ?: allMembers.firstOrNull()
                         val hero: @Composable () -> Unit = {
                             if (isNowPlaying && heroItem != null) {
                                 NowPlayingHero(
                                     current = heroItem,
-                                    playing = playerState.playing,
+                                    // 临时播放时 heroItem 是队列里的另一条，不能套用临时视频的播放态
+                                    playing = playerState.item?.id == heroItem.id && playerState.playing,
                                     // 冷启动时播放器状态还没恢复，用视频自身时长兜底，保证参照图里的
                                     // 「位置 / 时长」一行始终有内容；只有确实是当前项才用实时时长。
                                     durationMs = if (playerState.item?.id == heroItem.id && playerState.durationMs > 0L) {
@@ -437,7 +444,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                     )
                                     .glassPressable(role = Role.Button, radius = PageMetrics.CardRadius) {
                                         flashClick {
-                                            Playback.playChecked(members, 0) {
+                                            Playback.playChecked(allMembers, 0) {
                                                 navController.openPlayer()
                                             }
                                         }

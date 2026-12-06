@@ -885,11 +885,22 @@ fun VideoListRow(
 
 /**
  * 视频的有效时长：先看列表项自带的 durationMs，再退到抽帧时记下的缓存，
- * 最后用历史记录里的总时长。网络视频的时长只能靠抽帧补齐，所以排序要用它而不是直接读 durationMs。
+ * 再退到历史记录里的总时长，最后对本地条目查当前媒体库。
+ *
+ * 最后一档专治「正在播放」列表里的 00:00：那份队列是从 queue.json 恢复的旧快照，
+ * 当时的 durationMs 可能是 0，之后 MediaStore 扫到了也不会回写快照。
  */
 fun mediaDuration(item: VideoItem): Long {
     val known = Thumbnails.displayDuration(item)
-    return if (known > 0L) known else Graph.history.historyDuration(item.id, item.source)
+    if (known > 0L) return known
+    val fromHistory = Graph.history.historyDuration(item.id, item.source)
+    if (fromHistory > 0L) return fromHistory
+    if (item.source == MediaSource.LOCAL) {
+        Graph.local.videos.value.firstOrNull {
+            it.id == item.id || (item.localPath != null && it.localPath == item.localPath)
+        }?.durationMs?.takeIf { it > 0L }?.let { return it }
+    }
+    return 0L
 }
 
 /**

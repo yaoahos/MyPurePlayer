@@ -341,7 +341,7 @@ fun VaultScreen(navController: NavHostController) {
                 Graph.vault.isRandomAccessible(entry)
             }
             if (randomAccessible) {
-                Playback.play(listOf(Graph.vault.entryToVideoItem(entry, source)), 0)
+                Playback.play(listOf(Graph.vault.entryToVideoItem(entry, source)), 0, ephemeral = true)
                 navController.openPlayer()
                 return@launchUi
             }
@@ -353,7 +353,7 @@ fun VaultScreen(navController: NavHostController) {
             progressTitle = null
             if (file != null) {
                 val item = Graph.vault.entryToVideoItem(entry, file)
-                Playback.play(listOf(item), 0)
+                Playback.play(listOf(item), 0, ephemeral = true)
                 navController.openPlayer()
             } else {
                 // 分两种：文件没了 / 密钥对不上。以前统一写"文件可能已损坏"，

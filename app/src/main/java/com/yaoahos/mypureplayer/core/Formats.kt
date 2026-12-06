@@ -95,6 +95,10 @@ object Formats {
 
     fun formatDuration(ms: Long): String {
         if (ms <= 0L) return "00:00"
+        // 不足 1 秒的真实时长（例如 988ms）按秒取整会得到 00:00，看着像没时长。
+        // 只把这一档提到 00:01；不做全局四舍五入，否则 59.6s 会显示成 01:00、
+        // 播放进度也会出现「显示播完了其实没播完」的错位。
+        if (ms < 1000L) return "00:01"
         val totalSec = ms / 1000
         val h = totalSec / 3600
         val m = (totalSec % 3600) / 60

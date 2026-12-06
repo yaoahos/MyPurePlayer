@@ -70,6 +70,7 @@ import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.HistoryEntry
 import com.yaoahos.mypureplayer.data.SortKey
+import com.yaoahos.mypureplayer.ui.play.sortedVideos
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.VideoItem
@@ -122,6 +123,10 @@ fun HistoryScreen(navController: NavHostController) {
     // 搜索：与本地页/保险箱同一套交互，返回键先收搜索框再退出选择态
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
+    // 进入历史页就恢复网络抽帧（对齐 SMB 目录页与播放列表详情页）。
+    // 少了这一句，播完网络视频返回历史页时 remotePaused 可能仍是 true，
+    // 加上卡片拿到 null 后只在 thumbVersion 变化时重取 —— 封面就一直不出。
+    androidx.compose.runtime.LaunchedEffect(Unit) { Thumbnails.resumeRemoteThumbs() }
     var refreshing by remember { mutableStateOf(false) }
     // 排序：历史页也是列表页，却没入口 —— 排序只看「最近播放」一种，
     // 想按标题找一部片子只能自己翻。这里补齐与其它五个列表页同一套面板。
@@ -637,7 +642,15 @@ private fun resume(
     val stub = entry.toStub()
     scope.launchUi {
         val list: List<VideoItem> = when (entry.source) {
-            MediaSource.LOCAL -> Graph.local.videosInFolder(entry.folderKey).ifEmpty { listOf(stub) }
+            MediaSource.LOCAL -> {
+                // 按视频所在目录当前的排序方式排列（本地排序是全局设置，不按目录分开存），
+                // 从历史点开后播完切下一集的顺序与在那个目录里点开一致。
+                val cfg = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings()
+                val key = runCatching { SortKey.valueOf(cfg.localSort) }
+                    .getOrDefault(SortKey.DATE)
+                val folder = Graph.local.videosInFolder(entry.folderKey)
+                sortedVideos(folder, key, cfg.localAscending).ifEmpty { listOf(stub) }
+            }
             MediaSource.SMB -> {
                 // 只用已缓存的同目录列表：cold 连接列目录可能要十几秒，不能堵在跳转前。
                 // 没缓存就单条播放这一集，进播放页后仍可从播放列表里看同目录队列。

@@ -358,20 +358,22 @@ fun LocalScreen(
     val baseVideos = remember(videos, currentFolderKey) {
         if (currentFolderKey == null) videos else videos.filter { it.folderKey == currentFolderKey }
     }
-    val filtered = remember(baseVideos, query, sortKey, ascending, durationTick) {
-        val base = baseVideos.filter { item ->
-            query.isBlank() ||
-                item.title.contains(query, ignoreCase = true) ||
-                item.fileName.contains(query, ignoreCase = true) ||
-                item.folderName.contains(query, ignoreCase = true)
-        }
+    // 播放队列用这份：只按页面排序，不含搜索过滤 —— 搜索只影响显示
+    val orderedAll = remember(baseVideos, sortKey, ascending, durationTick) {
         val comparator: Comparator<VideoItem> = when (sortKey) {
             SortKey.NAME -> compareBy(NaturalOrder) { it.title }
             SortKey.DATE -> compareBy { it.dateModified }
             SortKey.DURATION -> compareBy { mediaDuration(it) }
             SortKey.SIZE -> compareBy { it.sizeBytes }
         }
-        base.sortedWith(if (ascending) comparator else comparator.reversed())
+        baseVideos.sortedWith(if (ascending) comparator else comparator.reversed())
+    }
+    val filtered = remember(orderedAll, query) {
+        if (query.isBlank()) orderedAll else orderedAll.filter { item ->
+            item.title.contains(query, ignoreCase = true) ||
+                item.fileName.contains(query, ignoreCase = true) ||
+                item.folderName.contains(query, ignoreCase = true)
+        }
     }
 
     // 文件夹分组只有首页用得到：目录页不分文件夹，也不显示文件夹卡片。
@@ -593,7 +595,7 @@ fun LocalScreen(
                             when {
                                 soloVideo != null -> {
                                     selection.exit()
-                                    startPlayback(navController, soloVideo)
+                                    startPlayback(navController, soloVideo, orderedAll)
                                 }
                                 soloGroup != null -> {
                                     selection.exit()
@@ -765,7 +767,7 @@ fun LocalScreen(
                                 onClick = {
                                     if (selection.active) selection.toggle("v:${item.id}")
                                     else {
-                                        playFromFocus(item) { startPlayback(navController, item) }
+                                        playFromFocus(item) { startPlayback(navController, item, orderedAll) }
                                     }
                                 },
                                 onLongClick = { selection.enter("v:${item.id}") },
@@ -811,7 +813,7 @@ fun LocalScreen(
                                     onClick = {
                                         if (selection.active) selection.toggle("v:${item.id}")
                                         else {
-                                            playFromFocus(item) { startPlayback(navController, item) }
+                                            playFromFocus(item) { startPlayback(navController, item, orderedAll) }
                                         }
                                     },
                                     onLongClick = { selection.enter("v:${item.id}") },
@@ -1226,16 +1228,28 @@ private fun hideToVault(
 /**
  * 播放本地视频时，自动把同目录下的全部视频排进播放列表，并从点击的这一个开始播。
  */
-fun startPlayback(navController: NavHostController, item: VideoItem) {
-    val folderVideos = when (item.source) {
-        MediaSource.LOCAL -> Graph.local.videosInFolder(item.folderKey)
+fun startPlayback(
+    navController: NavHostController,
+    item: VideoItem,
+    /** 当前页已经按用户所选方式排好的列表；传入后播放顺序与界面完全一致 */
+    ordered: List<VideoItem>? = null,
+    /** 回收站：不写入「正在播放」 */
+    ephemeral: Boolean = false,
+) {
+    val folderVideos = when {
+        ordered != null -> ordered
+        item.source == MediaSource.LOCAL -> Graph.local.videosInFolder(item.folderKey)
         else -> emptyList()
     }
     val list = folderVideos.ifEmpty { listOf(item) }
     val index = list.indexOfFirst { it.id == item.id }
     // 目录列表里已经没有这一条（扫描之后又被删掉）时只播它自己：
     // 按 0 起播会默默换成同目录的第一条，用户看到的是「点 A 播了 B」。
-    Playback.playChecked(if (index >= 0) list else listOf(item), index.coerceAtLeast(0)) {
+    Playback.playChecked(
+        if (index >= 0) list else listOf(item),
+        index.coerceAtLeast(0),
+        ephemeral = ephemeral,
+    ) {
         // 把即将播放的这一条显式传进去：只读 Playback.state 可能还是上一次的对象，
         // 首次进入按上一条的方向起转场就会「先竖一下」
         navController.openPlayer(item)

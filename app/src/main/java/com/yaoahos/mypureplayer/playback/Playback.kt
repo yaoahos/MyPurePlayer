@@ -63,6 +63,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -159,12 +162,20 @@ object Playback {
     private const val SUB_SHIFT_DEBOUNCE_MS = 320L
 
     /**
-     * 续播提示的起点门槛：40 秒以内不提示。
+     * 续播提示的门槛，两个条件满足其一即提示：
      *
-     * 用户看两秒就退出去的情形很常见（点错了、跳着找片），每次都弹一条「从 00:02 继续」
-     * 就成了噪音。一分钟上下是「确实看过一段」的自然分界，也不至于漏掉真正想接着看的。
+     * 1. 绝对门槛 40 秒：长视频即使只看了很短的比例也提示，避免长片永远没通知；
+     * 2. 比例门槛：进度达到片长的 25%，让几十秒的短视频也能提示。
+     *
+     * 比例门槛另设 10 秒片长下限 —— 总时长几秒的短片即使看完大半也不提示，
+     * 否则点开一个 3 秒的小视频就弹「从 00:01 继续」，纯属噪音。
+     *
+     * 用户看两秒就退出去的情形很常见（点错了、跳着找片），所以比例与绝对门槛都要过，
+     * 单靠任何一条都不够：只看绝对门槛则短视频永远没通知，只看比例则长视频漏通知。
      */
     private const val RESUME_HINT_MIN_MS = 40_000L
+    private const val RESUME_HINT_RATIO = 0.25f
+    private const val RESUME_HINT_MIN_DURATION_MS = 10_000L
 
     /** 首帧上屏后等这么久再截缩略图：跳过片头黑场、台标与开场字幕 */
     private const val THUMB_CAPTURE_DELAY_MS = 2_500L
@@ -347,6 +358,14 @@ object Playback {
     private var localRepo: LocalVideoRepo? = null
     private var progressRepo: PlaybackProgressRepo? = null
     private var queueRepo: QueueRepo? = null
+
+    /**
+     * 临时队列：回收站里的视频播完不该出现在「正在播放」里。
+     * 只影响落盘，内存队列照常工作（上一集/下一集仍可用）。
+     */
+    private var ephemeralQueue = false
+    /** 回收站/保险箱的临时播放列表：只供 startAt 取片，不替换「正在播放」展示队列 */
+    private var ephemeralItems: List<VideoItem> = emptyList()
     private var settingsRepo: SettingsRepo? = null
     private lateinit var playbackPrefs: com.yaoahos.mypureplayer.data.PlaybackPrefsRepo
 
@@ -499,6 +518,27 @@ object Playback {
 
     private val _queue = MutableStateFlow<List<VideoItem>>(emptyList())
     val queue: StateFlow<List<VideoItem>> = _queue.asStateFlow()
+
+    /**
+     * 播放页「播放列表」面板用的队列：普通播放 = 正在播放队列；
+     * 回收站/保险箱临时播放 = 当前那一条。
+     *
+     * 不能直接给面板用 [queue]：临时播放刻意不替换 _queue（否则会清空「正在播放」），
+     * 面板就会显示之前的队列，与正在播的对不上。
+     */
+    private val _ephemeralDisplay = MutableStateFlow<List<VideoItem>?>(null)
+    // 由 _queue 与临时覆盖派生：_queue 任何一处变化都会自动反映，无需逐个同步
+    val displayQueue: StateFlow<List<VideoItem>> = kotlinx.coroutines.flow.combine(
+        _queue, _ephemeralDisplay,
+    ) { q, ephemeral -> ephemeral ?: q }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 临时播放开始/结束时设置面板队列覆盖 */
+    private fun syncDisplayQueue() {
+        _ephemeralDisplay.value = if (ephemeralQueue && ephemeralItems.isNotEmpty()) {
+            ephemeralItems
+        } else null
+    }
 
     /** 递增计数：界面观察到变化就跳到播放页（用于「用其它应用打开」） */
     /** 上一次起播请求的条目与时刻，用于丢弃转场期间的连点（见 playChecked） */
@@ -2401,7 +2441,15 @@ object Playback {
      * 队列与下标，若在这里不补读进度，每次点开同一视频都会从第 0 秒开始，等于「记忆播放
      * 进度失效」。历史页点「从头播放」会显式传 0L，必须原样尊重，不能被自动续播覆盖。
      */
-    fun play(items: List<VideoItem>, startIndex: Int, startPositionMs: Long? = null) {
+    fun play(
+        items: List<VideoItem>,
+        startIndex: Int,
+        startPositionMs: Long? = null,
+        ephemeral: Boolean = false,
+    ) {
+        ephemeralQueue = ephemeral
+        ephemeralItems = if (ephemeral) items else emptyList()
+        syncDisplayQueue()
         if (items.isEmpty()) return
         val index = startIndex.coerceIn(0, items.lastIndex)
         val original = items[index]
@@ -2415,7 +2463,14 @@ object Playback {
             original
         }
         _pendingItem.value = target
-        setQueue(if (target === original) items else items.map { if (it.id == target.id) target else it })
+        val playItems = if (target === original) items else items.map { if (it.id == target.id) target else it }
+        if (ephemeral) {
+            // 临时播放：只更新自己的列表，不碰「正在播放」展示队列
+            ephemeralItems = playItems
+            syncDisplayQueue()
+        } else {
+            setQueue(playItems)
+        }
         warmUpSmbHandle(target)
         val start = startPositionMs ?: resumePositionOf(target)
         requestStart(index, start)
@@ -2474,8 +2529,13 @@ object Playback {
         items: List<VideoItem>,
         startIndex: Int,
         startPositionMs: Long? = null,
+        /** 回收站播放：不写入「正在播放」队列 */
+        ephemeral: Boolean = false,
         onStart: () -> Unit = { requestOpenPlayer() },
     ) {
+        ephemeralQueue = ephemeral
+        ephemeralItems = if (ephemeral) items else emptyList()
+        syncDisplayQueue()
         if (items.isEmpty()) return
         val index = startIndex.coerceIn(0, items.lastIndex)
         val target = items[index]
@@ -2557,11 +2617,16 @@ object Playback {
                     Log.i("MPPplay", "起播请求已被后一次取代，放弃 · ${target.fileName}")
                     return@launch
                 }
-                if (corrected != null) {
+                val playItems = if (corrected != null) {
                     _pendingItem.value = corrected
-                    setQueue(items.map { if (it.id == corrected.id) corrected else it })
+                    items.map { if (it.id == corrected.id) corrected else it }
+                } else items
+                if (ephemeral) {
+                    // 临时播放：不替换「正在播放」展示队列
+                    ephemeralItems = playItems
+                    syncDisplayQueue()
                 } else {
-                    setQueue(items)
+                    setQueue(playItems)
                 }
                 requestStart(index, startPositionMs ?: resumePositionOf(target))
                 onStart()
@@ -2659,6 +2724,7 @@ object Playback {
      */
     private fun correctQueueSizesAsync() {
         scope.launch(Dispatchers.IO) {
+            if (ephemeralQueue) return@launch
             val snapshot = _queue.value
             if (snapshot.size <= 1) return@launch
             var changed = false
@@ -2810,6 +2876,7 @@ object Playback {
         // "Key ... was already used" 把播放页带走，而且队列会落盘、重启后照样崩。
         // 正常入口（addToQueue）已经保证唯一，这里防的是外部数据（备份恢复、旧 json）。
         _queue.value = if (items.size <= 1) items else items.distinctBy { it.id }
+        if (!ephemeralQueue) syncDisplayQueue()
         if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) resetShuffleRound()
         persistQueue()
     }
@@ -2844,7 +2911,16 @@ object Playback {
      * 就用单条队列起播 —— 总比停在黑屏上强，队列会在下一次打开目录时重建。
      */
     fun playFromEntry(item: VideoItem) {
-        val queue = _queue.value
+        // 从「正在播放」页点开的是队列里的视频（临时播放的 hero 已回退到队列）。
+        // 此时若还在临时模式，activeItems 指向 ephemeralItems（单条），
+        // 目标不在其中会走兜底把 _queue 换成一条，且继续播临时视频 ——
+        // 必须先退出临时状态，才能按真正的「正在播放」队列起播。
+        if (ephemeralQueue && item !in ephemeralItems) {
+            ephemeralQueue = false
+            ephemeralItems = emptyList()
+            syncDisplayQueue()
+        }
+        val queue = activeItems
         val index = queue.indexOfFirst { it.id == item.id }
         Log.i(TAG, "进入播放页补起播：${item.fileName} 队列=${queue.size} index=$index")
         if (index >= 0) {
@@ -3016,7 +3092,7 @@ object Playback {
             return
         }
         val index = _state.value.queueIndex
-        if (index >= 0 && index < _queue.value.lastIndex) requestStart(index + 1)
+        if (index >= 0 && index < activeItems.lastIndex) requestStart(index + 1)
         else finishQueue()
     }
 
@@ -3026,6 +3102,7 @@ object Playback {
     }
 
     private fun persistQueue() {
+        if (ephemeralQueue) return
         val repo = queueRepo ?: return
         val items = _queue.value
         // 写盘失败不能完全静默：内存队列已经变了、磁盘没变，杀进程回来就是旧内容。
@@ -3040,9 +3117,13 @@ object Playback {
 
     // ---------------------------------------------------------------- 播放内核
 
+    /** 当前起播队列：临时播放（回收站/保险箱）用独立列表，绝不动「正在播放」展示队列 */
+    private val activeItems: List<VideoItem>
+        get() = if (ephemeralQueue && ephemeralItems.isNotEmpty()) ephemeralItems else _queue.value
+
     /** 请求播放队列中的第 [index] 个视频。换片第一时间清掉上一集的字幕状态。 */
     private fun requestStart(index: Int, startPositionMs: Long = 0L) {
-        val items = _queue.value
+        val items = activeItems
         if (index !in items.indices) return
         // 真正换片：上一轮"静默重开"的窗口不能带进来，否则新视频起播时该转圈也不转
         endSilentRestart()
@@ -3067,7 +3148,7 @@ object Playback {
             _audioTracks.value = emptyList()
             lastAudioTracks = emptyList()
         }
-        startAt(index, startPositionMs)
+        startAt(index, startPositionMs, resetOrientation = true)
     }
 
     private fun startAt(
@@ -3083,10 +3164,14 @@ object Playback {
          * 开始播了 —— 用户明确要求"原来是暂停就保持暂停"。
          */
         autoPlay: Boolean = true,
+        /** 用户主动起播：手动朝向必须回自动，不能带上一条残留的横屏/竖屏锁 */
+        resetOrientation: Boolean = false,
         /** 失败重试时传 false：否则这里一清计数，onPlayerError 的「只重试一次」永远生效不了 */
         resetRetry: Boolean = true,
     ) {
-        val items = _queue.value
+        // 临时播放（回收站/保险箱）：用独立列表起播，绝不动 _queue，
+        // 这样「正在播放」页展示的仍是用户原本的队列，不会被替换/清空。
+        val items = activeItems
         // I 级：MIUI 上正式包的 D 级日志会被系统丢掉，起播基线必须看得见
         Log.i(TAG, "startAt index=$index/${items.size} start=${startMs}ms soft=$soft")
         if (index !in items.indices) {
@@ -3205,7 +3290,7 @@ object Playback {
             // 换片（不是重开同一视频）就回到自动朝向：手动横屏/竖屏属于"这一条"，
             // 不能带到下一集。这一句是「竖屏视频被强制横屏」的结构性修复 ——
             // 以前朝向记在播放页的局部状态里，换集时它不会重置。
-            orientationLock = if (sameItem) prev.orientationLock else 0,
+            orientationLock = if (!resetOrientation && sameItem) prev.orientationLock else 0,
             // 换集保留本列表倍速，换列表（setQueue）才会把它清回 1×
             playbackRate = if (sameItem) prev.playbackRate else sessionRate,
             hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
@@ -3221,8 +3306,18 @@ object Playback {
             //
             // 条目自带尺寸来自 MediaStore（已按旋转角换回显示宽高），起播前就准确；
             // 解码器首帧到达后由 onVideoSizeChanged 覆盖成真实值，有偏差也能纠回来。
-            videoWidth = if (sameItem) prev.videoWidth else item.width,
-            videoHeight = if (sameItem) prev.videoHeight else item.height,
+            // 换集时优先用「之前抽帧/播放记下的真实显示尺寸」播种（网络条目自身
+            // 没有宽高，取 0 会让播放页先维持上一条朝向、等首帧再转 —— 用户看到
+            // 「换集后先竖后横 / 先横后竖，还带一次旋转动画」）。本地条目在扫描时
+            // 已按旋转角校正，优先用它，缓存只作补位。
+            videoWidth = if (sameItem) prev.videoWidth else (
+                item.width.takeIf { it > 0 }
+                    ?: Thumbnails.cachedSize(app, item)?.first ?: 0
+                ),
+            videoHeight = if (sameItem) prev.videoHeight else (
+                item.height.takeIf { it > 0 }
+                    ?: Thumbnails.cachedSize(app, item)?.second ?: 0
+                ),
             rendererName = prev.rendererName,
             // 起播就是「要播」：网络片源要连服务器、读片头，这段等待里如果把 playing
             // 置成 false，控制条会先画成「待播放」，等首帧到了才切成暂停图标 ——
@@ -3276,8 +3371,14 @@ object Playback {
         // 续播提示只在「用户主动点开一条之前看过的视频」时给：
         // soft 是换字幕重开，sameItem 是同集失败重试，两者都不该再提示一次；
         // 自动下一集与「从头播放」传的是 0，天然落在门槛之下。
+        // 两个条件满足其一：绝对时长门槛（长视频）或片长比例（短视频）。
+        // 比例路径要求片长至少 10 秒，避免几秒的短片也弹续播提示。
+        val hintDuration = _state.value.durationMs
+        val hintByAbsolute = startMs >= RESUME_HINT_MIN_MS
+        val hintByRatio = hintDuration >= RESUME_HINT_MIN_DURATION_MS &&
+            startMs >= hintDuration * RESUME_HINT_RATIO
         pendingResumeHintMs =
-            if (!soft && !sameItem && startMs >= RESUME_HINT_MIN_MS) startMs else 0L
+            if (!soft && !sameItem && (hintByAbsolute || hintByRatio)) startMs else 0L
         // 新一轮起播：首帧尚未渲染，递增代号让上一集的迟到回调失效
         startSeq++
         firstFrameShown = false
@@ -5210,14 +5311,28 @@ object Playback {
             // 按编码尺寸报。此时只要「条目在起播前从文件读到的显示尺寸」与回调方向
             // 相反，就以后者为准 —— 那是 MediaMetadataRetriever 根据 ROTATION 算的，
             // 比「解码器报的原始尺寸」更接近屏幕上看到的方向。
-            if (!swap) {
-                val item = _state.value.item
-                if (item != null && item.width > 0 && item.height > 0 &&
-                    (item.height > item.width) != (displayHeight > displayWidth)
-                ) {
-                    displayWidth = item.width
-                    displayHeight = item.height
-                }
+            // **只信本地条目的快照；网络条目一律以解码器为准**（2026-12-07 修）。
+            //
+            // 原实现不区分来源，只要条目快照与回调方向相反就覆盖。但网络条目的
+            // width/height 是缩略图抽帧时 rememberSize 写进去的，而抽帧经常读到
+            // **旋转前的编码尺寸**（1920x1080）—— 对横屏内容 + 旋转已做进 Surface 的
+            // 片源，回调的 displayWidth/Height 本来是对的，却被这个快照盖成反向。
+            // 后果：方向判定跟着错，用户点旋转按钮也纠正不回来。
+            //
+            // 本地条目的快照在扫描时按 MediaStore.ORIENTATION 交换过，可靠，保留纠正。
+            // **本地条目一律用扫描时按旋转角校正过的显示尺寸，不被编码尺寸回调盖掉。**
+            //
+            // 竖屏视频编码 1920x1080 + rotation 90，若解码器把旋转做进 Surface
+            // （unappliedRotationDegrees=0），回调就是 1920x1080 —— 一旦拿它覆盖，
+            // 正确的 1080x1920 就被改成横屏，触发转屏；下一次回调/看门狗又改回竖屏。
+            // 真机实测时序：orient 1080x1920 →（137ms）→ 1920x1080 → 转横 → 0.5s 后转回。
+            // 这就是「旋转来回转」和「底栏图标错乱」的根因。
+            val item = _state.value.item
+            if (item != null && item.source == MediaSource.LOCAL &&
+                item.width > 0 && item.height > 0
+            ) {
+                displayWidth = item.width
+                displayHeight = item.height
             }
             Log.i(
                 TAG,

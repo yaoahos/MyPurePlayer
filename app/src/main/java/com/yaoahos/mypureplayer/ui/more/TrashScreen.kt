@@ -255,7 +255,7 @@ fun TrashScreen(navController: NavHostController) {
         } else {
             // 单击即播放（与本地/历史/保险箱一致）。先闪一下再跳播放器。
             // 回收站里的文件是完整搬到暂存区的，可直接播放，不必先恢复。
-            flashClick { startPlayback(navController, entryItem(entry)) }
+            flashClick { startPlayback(navController, entryItem(entry), ephemeral = true) }
         }
     }
 
@@ -412,7 +412,7 @@ fun TrashScreen(navController: NavHostController) {
                 SelectionActionBar(
                     actions = listOf(
                         SelectionAction(Icons.Rounded.PlayArrow, "播放", enabled = playableVideo != null) {
-                            playableVideo?.let { startPlayback(navController, entryItem(it)) }
+                            playableVideo?.let { startPlayback(navController, entryItem(it), ephemeral = true) }
                             selection.exit()
                         },
                         SelectionAction(Icons.Rounded.Info, "详情", enabled = canAct && single) {
