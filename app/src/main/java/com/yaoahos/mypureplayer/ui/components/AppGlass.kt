@@ -98,7 +98,13 @@ data class AppGlassColors(
     val barEdge: Color,
     /** 栏位内容侧紧外侧的极细分界线（把栏位从页面里勾出来） */
     val barLine: Color,
-    /** 描边：上亮下暗 */
+    /**
+     * 描边：上亮下稍暗。
+     *
+     * **深色下也必须两条都亮于页面**：夜间页面底接近纯黑，给下沿配黑色描边
+     * 等于把卡片/弹窗的下边界彻底抹平（用户报的「深色下弹窗底部看不清」就是这一条，
+     * 同一条规格当时还作用在设置分组、更多页入口行、下拉指示器上）。
+     */
     val borderTop: Color,
     val borderBottom: Color,
     /** 悬浮按钮 / 强调块：比卡片更浓的一层主题色玻璃 */
@@ -241,8 +247,12 @@ fun appGlass(): AppGlassColors {
                 bar = mixToLuminance(cs.surface, tint, 0.030f).copy(alpha = 0.92f),
                 barEdge = Color.White.copy(alpha = 0.13f),
                 barLine = Color.White.copy(alpha = 0.05f),
-                borderTop = Color.White.copy(alpha = 0.14f),
-                borderBottom = Color.Black.copy(alpha = 0.22f),
+                borderTop = Color.White.copy(alpha = 0.16f),
+                // 深色下**下沿不能是黑线**。页面底接近纯黑（夜间 0.011 亮度），
+                // 22% 纯黑描边压在卡片下沿等于把边界抹掉：弹窗、设置分组、更多页入口行
+                // 全都会出现「下边界看不清」。改成 11% 白：比上沿暗一档（受光方向仍在），
+                // 但始终亮于页面，任何深色底色上都能勾出下缘。
+                borderBottom = Color.White.copy(alpha = 0.11f),
                 // 悬浮按钮：比栏位再亮一点点（深色下要"浮起来"，不是"挖下去"）。
                 // 早期在深色里只掺 0.075 的主题色，结果按钮就是一块比页面略深半档的
                 // 黑方块，蓝加号孤零零飘着 —— 用户会再次觉得"太深、没质感"。
@@ -422,14 +432,22 @@ fun Modifier.appDialogSurface(
     val colorTint = cs.glassTint()
     // 顶 / 底各自按「目标亮度」定档：日间比页面深一档并带明显的主题色相，
     // 夜间比页面亮一档（深色下"浮起来"要更亮，方向与日间相反，见 appGlass 的注释）
-    val top = if (dark) mixToLuminance(cs.surface, colorTint, 0.032f)
+    //
+    // 夜间这一档是**按「与页面底色的落差」**定的，不是按比例随手取。
+    // 页面（glassPageBackground）夜间底是 0.011，顶是 surface（约 0.014）；
+    // 弹窗底原来取 0.019，只比页面高 0.008 个亮度（实测 RGB 22,27,39 对 15,17,22），
+    // 再被下沿阴影压一档，底边与页面完全连成一片 —— 用户看到的就是
+    // 「深色模式下弹窗底部边界完全看不清」。
+    // 现在顶 0.040 / 底 0.034：整片明显浮在页面之上，底部仍比顶部暗一档，
+    // 保持「上受光、下收边」的玻璃走向，不会变成下亮上暗的反向渐变。
+    val top = if (dark) mixToLuminance(cs.surface, colorTint, 0.040f)
     else mixToLuminance(cs.background, colorTint, 0.900f)
-    val bottom = if (dark) mixToLuminance(cs.surface, colorTint, 0.019f)
+    val bottom = if (dark) mixToLuminance(cs.surface, colorTint, 0.034f)
     else mixToLuminance(cs.background, colorTint, 0.866f)
     // 受光只压顶部一段（22% 内衰减到 0），不再整片泛白 —— 整片白就是"白纸"的来源
     // 日间从 0.20 收到 0.16：页面底本身接近白色，再叠一层 20% 白，弹窗顶面会
     // 泛成"灰白纸"，和卡片（0.16）摆在一起像两种材质。收紧后强度与卡片同档，
-    // 厚度改由下沿的暗线表达（见 borderBottom）。
+    // 厚度改由下沿的描边表达（深色下也是亮线，见 AppGlassColors.borderBottom）。
     val topLight = if (dark) 0.11f else 0.16f
     val glass = appGlass()
     // 横向薄纱同样已移除（原因见 glassPageBackground）：弹窗宽度虽小一些，
@@ -457,7 +475,12 @@ fun Modifier.appDialogSurface(
         }
         .border(
             width = 1.dp,
-            brush = Brush.verticalGradient(listOf(glass.borderTop, glass.borderBottom)),
+            // 与卡片共用同一组描边（上亮、下稍暗但同样亮于页面）。
+            // 弹窗不再单独写一套：它和卡片是同一种玻璃材质，规格一旦分叉，
+            // 深色下就会出现「弹窗下沿亮成一道白箍、卡片下沿消失」这种互相矛盾的观感。
+            brush = Brush.verticalGradient(
+                listOf(glass.borderTop, glass.borderBottom),
+            ),
             shape = shape,
         )
 }
@@ -636,6 +659,24 @@ fun Modifier.appGlassSurface(
     val topLight = if (glass.isDark) 0.11f else 0.16f
     val bottomLight = if (glass.isDark) 0.03f else 0.05f
 
+    // 选中态（tinted）的描边必须跟着染色走，不能沿用卡片那套「近白高光 + 深色暗线」。
+    //
+    // 选中时面色换成 12% 主题色（比面板更深一档），而描边仍是 92% 白 ——
+    // 真机截图量出来的边缘是「4px 近白(252) 直接压 4px 淡蓝(219)」，
+    // 中间没有任何过渡，看上去就是沿上边框漏出的一条白线，像两道边没对齐。
+    // 未选中时面色本身就接近白，同一条描边会被吃掉，所以只有选中项暴露这个问题。
+    // 现在选中项改用主题色描边（上浅下深，保持玻璃的受光方向），与本体同一族。
+    val borderTop = if (tinted) {
+        glass.accent.copy(alpha = if (glass.isDark) 0.42f else 0.30f)
+    } else {
+        glass.borderTop
+    }
+    val borderBottom = if (tinted) {
+        glass.accent.copy(alpha = if (glass.isDark) 0.55f else 0.48f)
+    } else {
+        glass.borderBottom
+    }
+
     // 面色 + 竖向受光，预渲染成 1×256 贴图再缩放铺满（原版做法，按要求还原）。
     val tile = androidx.compose.runtime.remember(fill, glass.isDark, topLight, bottomLight) {
         cachedSurfaceTile(fill, topLight, bottomLight)
@@ -666,7 +707,7 @@ fun Modifier.appGlassSurface(
         .border(
             width = 1.dp,
             brush = Brush.verticalGradient(
-                listOf(glass.borderTop, glass.borderBottom),
+                listOf(borderTop, borderBottom),
             ),
             shape = shape,
         )

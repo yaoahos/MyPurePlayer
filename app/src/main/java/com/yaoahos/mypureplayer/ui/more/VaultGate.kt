@@ -238,7 +238,9 @@ fun VaultSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "隐藏的视频会加密存放在私有目录，媒体库与文件管理器都看不到。",
+                    if (Graph.vault.storageMode == VaultRepo.MODE_HIDDEN)
+                        "隐藏的视频会改名移入隐藏目录，普通文件管理器不会显示。"
+                    else "隐藏的视频会加密存放在私有目录，媒体库与文件管理器都看不到。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -624,8 +626,10 @@ private fun UnlockBody(
         Column(
             Modifier
                 .align(Alignment.Center)
-                .fillMaxWidth(0.92f)
+                // 先限上限再取百分比：反过来写会让 fillMaxWidth 把宽度固定成
+                // 「屏宽的 92%」，widthIn 的上限随之失效，平板横屏下横贯整屏。
                 .widthIn(max = com.yaoahos.mypureplayer.ui.components.PageMetrics.DialogMaxWidth)
+                .fillMaxWidth(0.92f)
                 .graphicsLayer {
                     alpha = enter.value
                     scaleX = 0.94f + 0.06f * enter.value

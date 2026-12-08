@@ -88,6 +88,7 @@ import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.GlassEdge
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
+import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import java.io.File
 import com.yaoahos.mypureplayer.ui.components.MediaInfoDialog
@@ -783,12 +784,11 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     if (localFoldersOpen) {
         val groups = remember(videos) { Graph.local.folders() }
         GlassChoiceDialog(title = "选择文件夹", onDismiss = { localFoldersOpen = false }) {
-            Text("选择文件夹", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(10.dp))
-            Spacer(Modifier.height(2.dp))
+            // 标题由 GlassChoiceDialog 统一画（titleMedium）。这里原来又写了一个
+            // headlineSmall 的同名标题，同一句话上下各一遍、字号还不一样。
             LazyColumn(
                 Modifier.heightIn(max = 320.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
             ) {
                 items(groups, key = { it.key }) { group ->
                     GlassChoiceRow(
@@ -812,12 +812,10 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
 
     if (serverPickerOpen) {
         GlassChoiceDialog(title = "选择共享位置", onDismiss = { serverPickerOpen = false }) {
-            Text("选择共享位置", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(10.dp))
-            Spacer(Modifier.height(2.dp))
+            // 同上：只保留弹窗自己画的标题
             LazyColumn(
                 Modifier.heightIn(max = 280.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
             ) {
                 items(servers, key = { it.id }) { server ->
                     GlassChoiceRow(

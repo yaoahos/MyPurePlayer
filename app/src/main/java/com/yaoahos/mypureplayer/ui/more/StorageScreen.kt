@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,7 @@ import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.StorageParts
+import com.yaoahos.mypureplayer.data.VaultRepo
 import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
@@ -76,11 +78,16 @@ fun StorageScreen(navController: NavHostController) {
     // 仓库里的条目数随时会变（在回收站里删了一个再回来），所以用 collect 而不是读一次
     val trash by Graph.trash.entries.collectAsStateWithLifecycle()
     val vault by Graph.vault.entries.collectAsStateWithLifecycle()
+    val vaultConfig by Graph.vault.config.collectAsStateWithLifecycle()
 
     // 统计要 walking 一遍文件树，几万个缩略图文件每个都要一次系统调用：
     // 不能放在组合期（那是主线程），算完再回填。先给 null，页面显示「计算中」。
     var parts by remember { mutableStateOf<StorageParts?>(null) }
     var reload by remember { mutableStateOf(0) }
+
+    // 保险箱配置与条目原本只在本地页 / 保险箱页加载。冷启动后直接进这一页时
+    // 内存还是默认值，会把隐藏保存显示成加密保存，切换判断也会用错当前值。
+    LaunchedEffect(Unit) { Graph.vault.load() }
 
     LaunchedEffect(trash.size, trash.sumOf { it.sizeBytes }, vault.size, reload) {
         parts = AppStorage.measure(
@@ -171,7 +178,7 @@ fun StorageScreen(navController: NavHostController) {
                 StorageRow(
                     title = "保险箱",
                     subtitle = if (vault.isEmpty()) "还没有加入视频"
-                    else "${vault.size} 个视频，加密存放在本机",
+                    else "${vault.size} 个视频，${if (vaultConfig.mode == VaultRepo.MODE_HIDDEN) "隐藏" else "加密"}存放在本机",
                     size = p?.vault,
                     onClick = { navController.navigateOnce(Routes.VAULT) },
                 )
@@ -233,6 +240,7 @@ fun StorageScreen(navController: NavHostController) {
             onDismiss = { logDialog = false },
         )
     }
+
 }
 
 /**
@@ -376,6 +384,7 @@ private fun StorageRow(
     subtitle: String,
     size: Long?,
     onClick: () -> Unit,
+    trailing: String? = null,
 ) {
     Row(
         Modifier
@@ -393,7 +402,13 @@ private fun StorageRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (size != null) {
+        if (trailing != null) {
+            Text(
+                trailing,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        } else if (size != null) {
             Text(
                 // formatSize(0) 返回空串，右侧留白会像「还没算完」。为零明写「无」，
                 // 与确认框里「当前没有……」的说法一致。

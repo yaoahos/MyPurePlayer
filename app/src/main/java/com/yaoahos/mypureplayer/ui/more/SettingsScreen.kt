@@ -25,12 +25,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -60,6 +62,7 @@ import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.PlayModes
+import com.yaoahos.mypureplayer.data.VaultRepo
 import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
@@ -67,6 +70,8 @@ import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.glassToggleable
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
+import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
+import com.yaoahos.mypureplayer.ui.components.ChoiceNoteGap
 import com.yaoahos.mypureplayer.ui.theme.ThemePalette
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -90,6 +95,11 @@ fun SettingsScreen(navController: NavHostController) {
         initialValue = Graph.settings.currentOrNull(),
     )
     val settings = settingsState ?: AppSettings()
+    // 保险箱保存方式移到了本页的「存储」分区；冷启动直接进设置页时也要读磁盘配置，
+    // 否则会把默认加密显示成当前值，切换的门禁判断也会用错。
+    val vaultEntries by Graph.vault.entries.collectAsStateWithLifecycle()
+    val vaultConfig by Graph.vault.config.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { Graph.vault.load() }
     // 存储占用只看总量：明细与逐类清理在独立页面里做。
     // 目录里可能几万个缩略图文件，listFiles + 逐项 length() 全是系统调用，
     // 不能在 remember 初值里同步做（那是组合期、主线程），否则每次进设置页都先卡一下；
@@ -109,6 +119,7 @@ fun SettingsScreen(navController: NavHostController) {
     val storageText = if (cacheSize > 0) Formats.formatSize(cacheSize) else "暂无缓存"
     var playModeDialog by remember { mutableStateOf(false) }
     var trashDaysDialog by remember { mutableStateOf(false) }
+    var vaultModeDialog by remember { mutableStateOf(false) }
     var newBadgeDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -328,6 +339,31 @@ fun SettingsScreen(navController: NavHostController) {
                         )
                     }
                 }
+                // 紧跟「保留天数」：两项都是「存多久 / 怎么存」的选择，放在同一「存储」分区。
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .glassPressable(onClick = { vaultModeDialog = true })
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("保险箱保存方式", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            if (vaultConfig.mode == VaultRepo.MODE_HIDDEN)
+                                "改名隐藏，移入移出更快"
+                            else "加密存储，移入移出较慢",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        if (vaultConfig.mode == VaultRepo.MODE_HIDDEN) "隐藏" else "加密",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -425,7 +461,7 @@ fun SettingsScreen(navController: NavHostController) {
                         }
                     },
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(ChoiceItemGap))
             }
         }
     }
@@ -453,7 +489,66 @@ fun SettingsScreen(navController: NavHostController) {
                         }
                     },
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(ChoiceItemGap))
+            }
+        }
+    }
+
+    // 与「保留天数」同一套单选弹窗。切换只决定之后加入的视频怎么写，
+    // 已有文件按自己的文件名判断格式，所以非空时整体灰化，不做"顺手迁移"。
+    if (vaultModeDialog) {
+        val canSwitch = vaultEntries.isEmpty()
+        GlassChoiceDialog(title = "保险箱保存方式", onDismiss = { vaultModeDialog = false }) {
+            Text(
+                "两种方式均需密码进入保险箱，区别只在文件本身：",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = ChoiceNoteGap),
+            )
+            GlassChoiceRow(
+                icon = Icons.Rounded.Lock,
+                title = "加密保存",
+                subtitle = "内容加密改写，移入移出较慢，安全性高",
+                selected = vaultConfig.mode != VaultRepo.MODE_HIDDEN,
+                enabled = canSwitch,
+                onClick = {
+                    vaultModeDialog = false
+                    if (vaultConfig.mode != VaultRepo.MODE_ENCRYPT) {
+                        scope.launchUi {
+                            Graph.vault.setMode(VaultRepo.MODE_ENCRYPT).fold(
+                                onSuccess = { Notice.success("已设为加密保存") },
+                                onFailure = { Notice.error(it.message ?: "切换失败") },
+                            )
+                        }
+                    }
+                },
+            )
+            Spacer(Modifier.height(ChoiceItemGap))
+            GlassChoiceRow(
+                icon = Icons.Rounded.VisibilityOff,
+                title = "隐藏保存",
+                subtitle = "混淆文件名称，移入移出更快，不做加密",
+                selected = vaultConfig.mode == VaultRepo.MODE_HIDDEN,
+                enabled = canSwitch,
+                onClick = {
+                    vaultModeDialog = false
+                    if (vaultConfig.mode != VaultRepo.MODE_HIDDEN) {
+                        scope.launchUi {
+                            Graph.vault.setMode(VaultRepo.MODE_HIDDEN).fold(
+                                onSuccess = { Notice.success("已设为隐藏保存") },
+                                onFailure = { Notice.error(it.message ?: "切换失败") },
+                            )
+                        }
+                    }
+                },
+            )
+            if (!canSwitch) {
+                Spacer(Modifier.height(ChoiceItemGap))
+                Text(
+                    "保险箱非空，无法切换。请先移出全部视频。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -476,7 +571,7 @@ fun SettingsScreen(navController: NavHostController) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 // 与标题、选项卡片同一条左缘：原来加了 6dp 起始缩进，
                 // 一行说明比上下都向右探出半个字，读起来像错位。
-                modifier = Modifier.padding(bottom = 10.dp),
+                modifier = Modifier.padding(bottom = ChoiceNoteGap),
             )
             GlassChoiceRow(
                 icon = Icons.Rounded.Restore,
@@ -490,7 +585,7 @@ fun SettingsScreen(navController: NavHostController) {
                     }
                 },
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(ChoiceItemGap))
             GlassChoiceRow(
                 icon = Icons.Rounded.DeleteSweep,
                 title = "清除全部标识",

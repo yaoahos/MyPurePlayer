@@ -128,7 +128,9 @@ private fun ConfirmBody(
             modifier = modifier
                 .align(Alignment.Center)
                 .padding(horizontal = 24.dp)
-                .widthIn(min = 280.dp, max = 420.dp)
+                // 原来是硬编码 420dp：手机上比其它弹窗窄一截，平板上又偏宽且与
+                // 其它弹窗不同档。统一到 PageMetrics.DialogMaxWidth。
+                .widthIn(min = 280.dp, max = PageMetrics.DialogMaxWidth)
                 .fillMaxWidth()
                 .graphicsLayer {
                     // 只写两个值：透明度与缩放。卡片内容仍然只录一次绘制指令。

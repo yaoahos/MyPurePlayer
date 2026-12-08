@@ -47,6 +47,14 @@ data class VideoItem(
      * 旧数据/历史快照里没有这个字段，反序列化时按 false 处理。
      */
     val hasSubtitle: Boolean = false,
+    /**
+     * 保险箱条目是否为密文（加密保存）。
+     *
+     * 只有保险箱拿出来播放时会置 true：加密保存要把 `vault://` 交给解密数据源，
+     * 隐藏保存是明文，必须像普通文件一样直接播 —— 两者都叫 `vault:<id>`，
+     * 只按 id 前缀判断会把明文也塞进解密器，表现就是「移入保险箱后播不了」。
+     */
+    val vaultEncrypted: Boolean = false,
 ) {}
 
 /**
@@ -365,6 +373,12 @@ data class VaultConfig(
     val failedAttempts: Int = 0,
     /** 锁定截止时间（毫秒时间戳），在此之前拒绝校验 */
     val lockedUntil: Long = 0L,
+    /**
+     * 内容的保存方式："encrypt" 逐块加密改写（默认，旧配置自然落到这一档），
+     * "hidden" 只改名并移入应用私有目录。只在保险箱为空时允许切换，
+     * 已有条目按自己的 storedName 前缀判断格式，不跟着这个字段变。
+     */
+    val mode: String = "encrypt",
 )
 
 /** 排序字段 */

@@ -824,10 +824,10 @@ fun PlaylistTargetSheet(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(ChoiceNoteGap))
         LazyColumn(
             Modifier.heightIn(max = 420.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
         ) {
             if (playlists.isEmpty()) {
                 item {
@@ -853,6 +853,15 @@ fun PlaylistTargetSheet(
         }
     }
 }
+
+// 弹窗里「标题 → 说明 → 首条选项」三处纵向间距必须看起来一样宽。
+//
+// 三处都是「文字盒 + padding」，但两种字体的行盒留白不同：titleMedium 行高 24sp、
+// labelSmall 行高 16sp，同样给 10dp 的 padding，标题到说明看起来比说明到卡片宽出
+// 将近一个字的距离（真机量：68px 对 50px）。所以显式 padding 要按行盒倒扣。
+internal val ChoiceTitleGap: androidx.compose.ui.unit.Dp = 7.dp
+internal val ChoiceNoteGap: androidx.compose.ui.unit.Dp = 9.dp
+internal val ChoiceItemGap: androidx.compose.ui.unit.Dp = 11.dp
 
 /**
  * 玻璃选择弹窗内部的圆条选项：用 [AppGlassColors.dialogItem] 这一档亮玻璃，
@@ -923,31 +932,49 @@ fun GlassChoiceRow(
                 .copy(alpha = contentAlpha),
         )
         Spacer(Modifier.size(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                color = (if (selected) accent else MaterialTheme.colorScheme.onSurface)
-                    .copy(alpha = contentAlpha),
-            )
-            // 没有副标题就不占那一行高度：空串仍然会画出一行字高，整条被撑高
-            if (subtitle.isNotBlank()) {
+        // 文字列 + 右侧对勾。对勾**叠加**在文字列之上、垂直居中于整块文字区。
+        //
+        // 这里踩过两次坑，注释留着避免再改回去：
+        //  1) 最初对勾和文字并排占一列，选中项的文字宽度比未选中项少 32dp，
+        //     字体放大 1.15 倍时「不做加密」的「密」被挤到第二行，两个选项行高还不一致；
+        //  2) 于是把对勾挪进标题行右侧 —— 换行修好了，但对勾跟着标题跑到上半部分，
+        //     整卡垂直居中丢了（用户：勾选位的对勾为什么不居中）。
+        //
+        // 现在用 Box 叠加：对勾不参与列宽测量，副标题可以一直占满整列；
+        // align(CenterEnd) 让它相对**整块文字区**居中，标题 / 副标题两行都在时也对得准。
+        // 标题自己留出右侧 26dp，避免长标题顶到对勾上。
+        Box(Modifier.weight(1f)) {
+            Column {
                 Text(
-                    subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = (if (selected) accent else MaterialTheme.colorScheme.onSurface)
+                        .copy(alpha = contentAlpha),
+                    modifier = Modifier.padding(end = 26.dp),
+                )
+                // 没有副标题就不占那一行高度：空串仍然会画出一行字高，整条被撑高
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        // 留一个换行的余地：字体再放大时宁可折成两行，也不要被截断
+                        maxLines = 2,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+                    )
+                }
+            }
+            if (selected) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = "当前设置",
+                    tint = accent.copy(alpha = contentAlpha),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(20.dp),
                 )
             }
-        }
-        if (selected) {
-            Spacer(Modifier.size(8.dp))
-            Icon(
-                Icons.Rounded.Check,
-                contentDescription = "当前设置",
-                tint = accent.copy(alpha = contentAlpha),
-            )
         }
     }
 }
@@ -1036,9 +1063,14 @@ private fun ChoiceBody(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth(0.86f)
-                // 手机上按 86% 宽，平板/横屏不超过 DialogMaxWidth，避免铺满整屏。
+                // **顺序不能反**：先 widthIn 限上限，再 fillMaxWidth(0.86f) 取百分比。
+                //
+                // 反过来写（fillMaxWidth 在前）时，fillMaxWidth 会把约束固定成
+                // 「屏宽的 86%」（min = max = 0.86 × parent），后面 widthIn 的 max
+                // 会被 constrain 到那个固定 min 上，520dp 的上限等于没写 ——
+                // 平板横屏（720dp 宽）下弹窗实占 619dp，横贯整屏、两侧几乎没留边。
                 .widthIn(max = PageMetrics.DialogMaxWidth)
+                .fillMaxWidth(0.86f)
                 .heightIn(max = (windowHeight - 48.dp).coerceAtLeast(240.dp))
                 .graphicsLayer {
                     alpha = enter.value
@@ -1071,7 +1103,7 @@ private fun ChoiceBody(
                     title,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(bottom = 12.dp),
+                    modifier = Modifier.padding(bottom = ChoiceTitleGap),
                 )
                 Column(
                     modifier = Modifier

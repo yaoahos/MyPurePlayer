@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.util.Base64
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
@@ -329,7 +331,7 @@ fun MainScaffold(
  * 控制器从 [LocalNavController] 读，不占参数位置 —— 详见该 Local 的注释。
  */
 @Composable
-private fun AppShell(tab: MainTab) {
+private fun AppShell(tab: MainTab, animateTabChange: Boolean) {
     val navController = LocalNavController.current ?: return
     // 每个标签页各自保存 rememberSaveable 状态：切走再切回来，
     // 滚动位置、搜索词、宫格/列表选择都还在（与 NavHost 的 saveState 等价）。
@@ -395,11 +397,18 @@ private fun AppShell(tab: MainTab) {
             androidx.compose.animation.AnimatedContent(
                 targetState = tab,
                 transitionSpec = {
-                    // 底栏转场：满宽对穿、方向按栏位左右顺序、
-                    // 180ms tween（见 PageMotion.tabEnter）。不做淡入 —— 新页从
-                    // 半透明淡入会让整页文字先虚后实，读起来就是"糊一下"。
-                    val toRight = tabDirection(initialState.route, targetState.route) ?: true
-                    tabEnter(toRight) togetherWith tabExit(toRight)
+                    // 只有「用户主动切底栏」（底栏 ↔ 底栏）才播满宽对穿。
+                    // 从内层页面返回 / 返回栈恢复时 tab 值也会变化，但那只是壳层状态
+                    // 在同步，此刻该动的是覆盖层（侧滑退出），底栏页必须原地不动 ——
+                    // 否则就会看到网络 / 播放 / 更多从右侧滑入（本地页本就是初值，不动）。
+                    if (!animateTabChange) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
+                        // 方向按栏位左右顺序、180ms tween（见 PageMotion.tabEnter）。
+                        // 不做淡入：新页从半透明淡入会让整页文字先虚后实，读起来就是"糊一下"。
+                        val toRight = tabDirection(initialState.route, targetState.route) ?: true
+                        tabEnter(toRight) togetherWith tabExit(toRight)
+                    }
                 },
                 label = "tab-content",
             ) { target ->
@@ -704,12 +713,35 @@ fun AppRoot() {
     //
     // 壳层只吃 [tab] 这一个参数（不直接读 route）：打开/关闭内层页面时 tab 不变，
     // 壳层就能整块跳过重组 —— 否则每进一次设置，整页（列表、缩略图、排序）都要重跑一遍 body。
-    var lastTab by remember { mutableStateOf(MainTab.LOCAL) }
+    // 初值必须按当前 route 推导，不能固定 LOCAL。
+    //
+    // rememberNavController 跨配置变化（旋转 / Activity 重建）会恢复返回栈：若恢复出来
+    // 停在 NETWORK / PLAY / MORE，而 lastTab 从 LOCAL 起步，壳层内容区的 AnimatedContent
+    // 就会看到 tab 从 LOCAL 变成目标页、播一次 tabEnter(toRight=true) —— 表现正是
+    // 「从内部页面或桌面返回时，底栏页面从右侧滑入」。本地页本就是 LOCAL、值不变，
+    // 所以三栏里只有本地看着正常。首帧取对之后，返回时 tab 值稳定，只剩覆盖层侧滑退出。
+    var lastTab by remember {
+        mutableStateOf(MainTab.entries.firstOrNull { it.route == route } ?: MainTab.LOCAL)
+    }
     val activeTab = MainTab.entries.firstOrNull { it.route == route }
     androidx.compose.runtime.SideEffect {
         if (activeTab != null) lastTab = activeTab
     }
     val tab = activeTab ?: lastTab
+
+    // 这次 tab 变化是不是「用户主动切底栏」（底栏 ↔ 底栏）。
+    // 从内层页面返回时 route 由内层页变成底栏（旧值不是底栏路由），壳层只是状态同步，
+    // 该动的是覆盖层（侧滑退出）；若也播横向对穿，就会看到网络 / 播放 / 更多从右侧滑入。
+    // 必须在组合期算好再传给 AppShell，放到 LaunchedEffect 里会晚一帧、赶不上 transitionSpec。
+    val prevRoute = remember { mutableStateOf<String?>(null) }
+    val userTabSwitch = remember(route) {
+        val previous = prevRoute.value
+        val result = previous != null && route != null && previous != route &&
+            MainTab.entries.any { it.route == previous } &&
+            MainTab.entries.any { it.route == route }
+        prevRoute.value = route
+        result
+    }
 
     // 壳层什么时候该烘成纹理：
     //  - NavHost 正在做转场（visibleEntries 里同时有两页）；
@@ -871,7 +903,7 @@ fun AppRoot() {
             // 不再各自去开一个 Dialog 窗口（开窗那一帧实测 50~65ms）
             LocalAppOverlayHost provides overlayHost,
         ) {
-            AppShell(tab = tab)
+            AppShell(tab = tab, animateTabChange = userTabSwitch)
 
             AppNavHost()
 

@@ -3500,13 +3500,14 @@ object Playback {
                     isNetwork = true
                 }
                 MediaSource.LOCAL -> {
-                    // 保险箱视频：localPath 指向的是密文（`.bin`），绝对不能当普通文件
-                    // 交给解码器。用 vault:// 交给 VaultDataSource 按块解密，播放器就能
-                    // 边读边解、拖动秒响应，也不必先解密一整份到缓存。
+                    // 保险箱**密文**：localPath 指向 `.bin`，绝对不能当普通文件交给解码器。
+                    // 用 vault:// 交给 VaultDataSource 按块解密，播放器就能边读边解、
+                    // 拖动秒响应，也不必先解密一整份到缓存。
+                    // 注意：隐藏保存是明文（`.vault`），走普通文件路径，不能进解密器。
                     // 这条分支必须在投屏判断之前：投屏是把 URL 推给电视，
                     // 电视那头没有密钥，推出去的只会是密文。
                     val vaultPath = item.localPath
-                    if (item.id.startsWith("vault:") && vaultPath != null) {
+                    if (item.vaultEncrypted && vaultPath != null) {
                         contentUri = Uri.Builder().scheme("vault").path(vaultPath).build()
                         isNetwork = false
                         return buildMediaItemWithSubtitles(contentUri, item, false)

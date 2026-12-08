@@ -345,7 +345,7 @@ fun VaultScreen(navController: NavHostController) {
                 navController.openPlayer()
                 return@launchUi
             }
-            progressTitle = "正在解密"
+            progressTitle = if (Graph.vault.isPlainStored(entry)) "正在移入" else "正在解密"
             progressDetail = entry.fileName
             progressValue = 0f
             val report = progressReporter()
@@ -361,7 +361,8 @@ fun VaultScreen(navController: NavHostController) {
                 // 这是「点了没打开」，属于被阻断的操作，走弹窗而不是列表上方的小字。
                 message = null
                 Alerts.error(
-                    Graph.vault.lastPlaybackError ?: "解密失败，文件可能已损坏",
+                    Graph.vault.lastPlaybackError ?: if (Graph.vault.isPlainStored(entry))
+                        "无法打开，文件可能已损坏" else "解密失败，文件可能已损坏",
                     Alerts.Title.PLAYBACK,
                 )
             }
@@ -658,7 +659,9 @@ fun VaultScreen(navController: NavHostController) {
                 !config.enabled -> EmptyState(
                     icon = Icons.Rounded.Shield,
                     title = "保险箱未启用",
-                    message = "设置密码后，视频会加密存放在私有目录，媒体库和文件管理器都看不到。",
+                    message = if (config.mode == com.yaoahos.mypureplayer.data.VaultRepo.MODE_HIDDEN)
+                        "设置密码后，视频会改名移入隐藏目录，普通文件管理器不会显示。"
+                    else "设置密码后，视频会加密存放在私有目录，媒体库和文件管理器都看不到。",
                     actionLabel = "设置密码",
                     onAction = {
                         setupWasEnabled = config.enabled
@@ -929,9 +932,9 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Text(
                     if (targets.size == 1) {
-                        "「${targets.first().fileName}」会被解密并放回原目录，之后会重新出现在本地视频列表中。"
+                        "「${targets.first().fileName}」会被放回原目录，之后会重新出现在本地视频列表中。"
                     } else {
-                        "选中的 ${targets.size} 个视频会被解密并放回各自原来的目录。"
+                        "选中的 ${targets.size} 个视频会被放回各自原来的目录。"
                     },
                 )
             },
@@ -956,10 +959,10 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Text(
                     if (targets.size == 1) {
-                        "「${targets.first().name}」里的 ${targets.first().entries.size} 个视频会解密回原目录，" +
+                        "「${targets.first().name}」里的 ${targets.first().entries.size} 个视频会放回原目录，" +
                             "文件夹结构保持不变。"
                     } else {
-                        "选中的 ${targets.size} 个文件夹会解密回原目录，文件夹结构保持不变。"
+                        "选中的 ${targets.size} 个文件夹会放回原目录，文件夹结构保持不变。"
                     },
                 )
             },
@@ -1096,7 +1099,7 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
-                        "保险箱里的 ${entries.size} 个视频会被解密并放回原目录，" +
+                        "保险箱里的 ${entries.size} 个视频会被放回原目录，" +
                             "密码与指纹设置一并清除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1298,8 +1301,8 @@ private fun parentFolderKey(current: String, folders: List<VaultFolder>): String
 /**
  * 保险箱视频卡（网格）。
  *
- * 尺寸、间距、标题行高都与 [com.yaoahos.mypureplayer.ui.components.VideoGridCard] 一致，
- * 只是缩略图位置换成"加密锁牌"：这里没有可截的帧，也不能为了预览去解密。
+ * 尺寸、间距、标题行高都与 [com.yaoahos.mypureplayer.ui.components.VideoGridCard] 一致。
+ * 缩略图优先用加入保险箱前随条目带进来的封面；没有才退回锁牌，不为预览去解密密文。
  */
 /** 保险箱进度条：进度存在 playback_marks.json（vault:<id>），不在历史里 */
 @Composable
@@ -1344,7 +1347,14 @@ private fun VaultGridCard(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
-                VaultArtwork(entry = entry, iconSize = 34.dp)
+                // 与普通网格卡一致：图片上两角跟着卡片圆角，下两角保持直角接标题区。
+                // 这里原来用默认 radius=0，直角图片盖在圆角卡片上，四边出现两层轮廓。
+                VaultArtwork(
+                    entry = entry,
+                    iconSize = 34.dp,
+                    radius = PageMetrics.CardRadius,
+                    topOnly = true,
+                )
                 SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(6.dp))
             }
             Column(
@@ -1454,6 +1464,7 @@ private fun VaultArtwork(
     entry: VaultEntry,
     iconSize: androidx.compose.ui.unit.Dp,
     radius: androidx.compose.ui.unit.Dp = 0.dp,
+    topOnly: Boolean = false,
 ) {
     val context = LocalContext.current
     // 以密文名为 key：条目在保险箱里不会变；移出时这张图也会跟着搬回本地路径
@@ -1463,7 +1474,7 @@ private fun VaultArtwork(
     val holder = thumb
     if (holder != null) {
         // 与本地/SMB 缩略图同一条路：位图当 Shader 铺进圆角，不建离屏图层
-        Box(Modifier.fillMaxSize().roundedBitmap(holder.bitmap, radius))
+        Box(Modifier.fillMaxSize().roundedBitmap(holder.bitmap, radius, topOnly))
         return
     }
     val glass = appGlass()
@@ -1475,12 +1486,12 @@ private fun VaultArtwork(
     Box(
         Modifier
             .fillMaxSize()
-            .roundedBrush(brush, radius),
+            .roundedBrush(brush, radius, topOnly),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             Icons.Rounded.Lock,
-            contentDescription = "已加密",
+            contentDescription = "已保护",
             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.70f),
             modifier = Modifier.size(iconSize),
         )
@@ -1551,7 +1562,10 @@ private fun VaultInfoDialog(entry: VaultEntry, onDismiss: () -> Unit) {
                 )
                 InfoRow("大小", Formats.formatSize(entry.sizeBytes))
                 InfoRow("加入时间", added)
-                InfoRow("状态", "已加密")
+                InfoRow(
+                    "状态",
+                    if (Graph.vault.isPlainStored(entry)) "已隐藏" else "已加密",
+                )
             }
         },
         confirmButton = { GlassDialogButton(onClick = onDismiss) { Text("关闭") } },

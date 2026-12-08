@@ -1,6 +1,7 @@
 package com.yaoahos.mypureplayer.data
 
 import android.content.Context
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,14 +12,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import com.yaoahos.mypureplayer.media.Thumbnails
 import java.io.File
+import java.security.SecureRandom
+import java.util.UUID
 
 /**
- * 保险箱：视频以 AES 加密形式存放在应用私有目录，媒体库和文件管理器都看不到。
- * 进入需要 4-20 位 PIN 或（已启用时）指纹。
- *
- * 播放时把文件解密到 `cacheDir/vault_play` 的临时文件，离开播放页即删除。
+ * 保险箱：按保存方式分两种落盘，进入都需要 4-20 位 PIN 或（已启用时）指纹。
+ * - 加密保存：AES 密文放应用私有目录 `files/vault`，播放时落到 `cacheDir/vault_play` 临时文件；
+ * - 隐藏保存：明文改名成 `<随机串>.vault`，放进**与源文件同卷**的
+ *   `Android/media/<包名>/.vault`，旁边一份同名 `.meta`（Base64 包 JSON）记原路径与片名。
+ *   与回收站 `.trash` + `.meta` 完全同一套：同卷 rename 瞬间完成，不复制、不占双倍空间，
+ *   索引丢了也能靠 `.meta` 把条目原样认领回来。
  */
 class VaultRepo(
     private val context: Context,
@@ -37,6 +43,133 @@ class VaultRepo(
 
     private val playCache: File
         get() = File(context.cacheDir, "vault_play")
+
+    /**
+     * 隐藏保存的根目录：**必须与源文件同卷**。
+     *
+     * 原来隐藏保存把明文复制到应用私有的 `Android/data/<包名>/files/vault`，
+     * 而公共媒体目录在另一个挂载点上，`rename` 只会返回 EXDEV，只能整份复制再删原文件 ——
+     * 一个几 GB 的视频要几十秒，还要先腾出同等大小的空闲空间。
+     *
+     * 这里照回收站 `.trash` 的做法放到源文件所在卷的 `Android/media/<包名>/.vault`：
+     * rename 命中即瞬间完成。点开头的目录默认不进文件管理器，` .nomedia` 再挡一次媒体库。
+     */
+    private fun hiddenRootFor(sourcePath: String): File? {
+        val volume = volumeRootOf(sourcePath) ?: return null
+        val dir = File(volume, "Android/media/${context.packageName}/$HIDDEN_DIR")
+        if (!dir.isDirectory && !dir.mkdirs()) return null
+        val noMedia = File(dir, NOMEDIA)
+        if (!noMedia.exists()) runCatching { noMedia.createNewFile() }
+        return dir
+    }
+
+    /** 从绝对路径取所在存储卷的根：`/storage/emulated/0`、`/storage/XXXX-XXXX` */
+    private fun volumeRootOf(path: String): File? {
+        val segs = path.trim().split('/').filter { it.isNotEmpty() }
+        if (segs.size < 3 || segs[0] != "storage") return null
+        val volume = if (segs[1] == "emulated") {
+            File("/storage/emulated/${segs[2]}")
+        } else {
+            File("/storage/${segs[1]}")
+        }
+        return volume.takeIf { it.isDirectory }
+    }
+
+    /** 扫得到的隐藏保存根目录；索引丢光时用来认领 `.vault` 里的孤儿 */
+    private fun hiddenRoots(): List<File> {
+        val out = linkedSetOf<File>()
+        fun add(volumePath: String?) {
+            if (!volumePath.isNullOrBlank()) {
+                out += File(volumePath, "Android/media/${context.packageName}/$HIDDEN_DIR")
+            }
+        }
+        // 不能靠列 /storage 找卷：Android 11+ 起应用只能看到自己那一个卷，
+        // 直接 `File("/storage").listFiles()` 在这里返回 null/空，认领永远扫不到东西。
+        // 从系统给的应用外部目录反推卷根：/storage/<卷>/Android/data/<包名>/files。
+        runCatching {
+            context.getExternalFilesDirs(null).filterNotNull().forEach { dir ->
+                add(dir.absolutePath.substringBefore("/Android/"))
+            }
+        }
+        // 主存储再兜一次（有的机型 getExternalFilesDirs 只给一条）
+        runCatching {
+            add(android.os.Environment.getExternalStorageDirectory().absolutePath)
+        }
+        // 其它卷作为补充：能列出就列，列不到也不影响上面的结果
+        runCatching {
+            File("/storage").listFiles()?.forEach { vol ->
+                if (vol.isDirectory && vol.name != "emulated") add(vol.absolutePath)
+            }
+        }
+        runCatching {
+            File("/storage/emulated").listFiles()?.forEach { vol ->
+                if (vol.isDirectory) add(vol.absolutePath)
+            }
+        }
+        return out.filter { it.isDirectory }
+    }
+
+    private val metaJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+    }
+
+    /** 12 位随机十六进制：数据文件名，不含片名也不含扩展名 */
+    private fun randomBase(): String {
+        val bytes = ByteArray(6)
+        secureRandom.nextBytes(bytes)
+        return buildString(12) {
+            bytes.forEach { append((it.toInt() and 0xff).toString(16).padStart(2, '0')) }
+        }
+    }
+
+    /** 在目录里取一个不与数据文件、meta 冲突的名字（后缀固定 `.vault`） */
+    private fun newHiddenDataFile(dir: File): File {
+        repeat(16) {
+            val candidate = File(dir, "${randomBase()}.$HIDDEN_SUFFIX")
+            if (!candidate.exists() && !metaOf(candidate).exists()) return candidate
+        }
+        return File(dir, "${UUID.randomUUID().toString().replace("-", "")}.$HIDDEN_SUFFIX")
+    }
+
+    /** 数据文件对应的 meta：同目录、同随机串、后缀换成 `.meta` */
+    private fun metaOf(data: File): File =
+        File(data.parentFile, "${data.nameWithoutExtension}.$META_SUFFIX")
+
+    /** 这个文件名是不是隐藏保存的数据文件（含旧版 `h_` 前缀） */
+    private fun isHiddenDataName(name: String): Boolean =
+        name.endsWith(".$HIDDEN_SUFFIX") || name.startsWith(LEGACY_HIDDEN_PREFIX)
+
+    /**
+     * 把条目信息写到 `.vault` 旁边；写失败不影响移入流程，索引里的条目仍在。
+     *
+     * 内容是 Base64 包着的 JSON：数据文件名已经随机化了，meta 里再明写
+     * `"fileName":"第一集.mp4"` 等于把刚藏起来的信息又摊开。这不是加密（能解 Base64
+     * 就能读），只是不让文件管理器里随手一点就看到片名 —— 与回收站的 meta 同一个口径。
+     */
+    private fun writeHiddenMeta(entry: VaultEntry, data: File) {
+        val file = metaOf(data)
+        runCatching {
+            file.parentFile?.mkdirs()
+            val raw = metaJson.encodeToString(VaultEntry.serializer(), entry)
+            file.writeText(Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+        }.onFailure {
+            android.util.Log.w("VaultRepo", "写 meta 失败：${file.absolutePath}", it)
+        }
+    }
+
+    /** 读数据文件旁的 meta；没有或损坏返回 null，调用方退回占位条目 */
+    private fun readHiddenMeta(data: File): VaultEntry? {
+        val file = metaOf(data)
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText().trim()
+            val raw = if (text.startsWith("{")) text
+            else String(Base64.decode(text, Base64.NO_WRAP), Charsets.UTF_8)
+            metaJson.decodeFromString(VaultEntry.serializer(), raw)
+        }.getOrNull()
+    }
 
     private val entryStore = JsonStore(
         File(context.filesDir, "vault.json"),
@@ -136,6 +269,38 @@ class VaultRepo(
     }
 
     /**
+     * 隐藏保存：原样复制一份明文到保险箱目录。
+     *
+     * 和加密一样多写一份、要留同等空闲空间，但没有任何密码学变换，所以快。
+     * 进度按整数百分比回调：逐 buffer 通知会把界面的 progress 状态刷爆。
+     */
+    private fun copyPlain(source: File, target: File, onProgress: (Float) -> Unit): Boolean {
+        val total = source.length()
+        var copied = 0L
+        var lastPct = -1
+        return runCatching {
+            source.inputStream().use { input ->
+                target.outputStream().use { out ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        copied += read
+                        val pct = if (total > 0L) (copied * 100L / total).toInt() else 100
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress((pct / 100f).coerceIn(0f, 1f))
+                        }
+                    }
+                    out.fd.sync()
+                }
+            }
+            target.length() == total
+        }.getOrDefault(false)
+    }
+
+    /**
      * 自动上锁：解锁后 5 分钟无操作就收回。
      *
      * 之前只有「离开保险箱页面立即上锁」一条规则，副作用是隐藏视频、从播放页
@@ -162,6 +327,65 @@ class VaultRepo(
 
     val hasPin: Boolean get() = _config.value.enabled
 
+    /** 当前保存方式；只决定**新加入**的视频怎么写，已有条目按自己的文件名判断 */
+    val storageMode: String get() = _config.value.mode
+    val isHiddenMode: Boolean get() = storageMode == MODE_HIDDEN
+
+    /**
+     * 这一条存的是隐藏保存的明文，还是密文。
+     *
+     * 不读配置里的 mode：切换只在空箱时允许，所以两种文件不会混在一个箱子里；
+     * 但配置万一丢了，按文件名判断仍能用正确方式播放和移出，不会把明文当密文解。
+     */
+    fun isPlainStored(entry: VaultEntry): Boolean = isHiddenDataName(entry.storedName)
+
+    /**
+     * 切换保存方式。保险箱必须为空 —— 已有视频的存放格式跟着切换走，
+     * 会让整箱文件用错误方式读取（密文被当明文播、明文被当密文解）。
+     *
+     * 除了索引为空，还扫一遍目录：索引写失败时文件可能已经在目录里，
+     * 这种"看起来空、实际有文件"的状态切过去同样会读不出来。
+     */
+    suspend fun setMode(mode: String): Result<Unit> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (mode != MODE_ENCRYPT && mode != MODE_HIDDEN) {
+                return@withLock Result.failure(IllegalStateException("未知的保存方式"))
+            }
+            // 以磁盘配置为准：从存储页直接进来时未必 load 过，内存可能还是默认值
+            val stored = configStore.read()
+            if (mode == stored.mode) {
+                _config.value = stored
+                return@withLock Result.success(Unit)
+            }
+            if (_entries.value.isNotEmpty() || entryStore.read().isNotEmpty()) {
+                return@withLock Result.failure(
+                    IllegalStateException("保险箱里还有视频，请先全部移出后再切换"),
+                )
+            }
+            val residue = runCatching {
+                root.listFiles()?.any { f ->
+                    f.isFile && !f.name.endsWith(".tmp") && !f.name.endsWith(".del")
+                }
+            }.getOrDefault(false) == true ||
+                hiddenRoots().any { dir ->
+                    runCatching {
+                        dir.listFiles()?.any { it.isFile && isHiddenDataName(it.name) }
+                    }.getOrDefault(false) == true
+                }
+            if (residue) {
+                return@withLock Result.failure(
+                    IllegalStateException("保险箱目录里还有残留文件，请先清理后再切换"),
+                )
+            }
+            val next = stored.copy(mode = mode)
+            if (!writeConfig(next)) {
+                return@withLock Result.failure(IllegalStateException("保存设置失败，请重试"))
+            }
+            _config.value = next
+            Result.success(Unit)
+        }
+    }
+
     suspend fun load() {
         val stored = configStore.read()
         // 不在冷启动时解密钥：v3 密钥需要 PIN 才能解，必须等用户验证。
@@ -180,8 +404,12 @@ class VaultRepo(
         val healed = ensureUniqueIds(sorted)
         // 把「密文在、索引里没有」的文件补回来（见 adoptOrphans）。放在 load 而不是
         // 只在进入保险箱时扫：隐藏失败的后果是文件对用户不可见，越早补回来越好。
-        val adopted = withContext(Dispatchers.IO) { adoptOrphans(healed) }
-        val all = (adopted + healed).sortedByDescending { it.addedAt }
+        // 顺便把旧版 `h_…mp4` 改成 `.vault` + `.meta`，再按新名字扫孤儿。
+        val (migrated, adopted) = withContext(Dispatchers.IO) {
+            val m = migrateLegacyHidden(healed)
+            m to (adoptOrphans(m) + adoptHiddenOrphans(m))
+        }
+        val all = (adopted + migrated).sortedByDescending { it.addedAt }
         _entries.value = all
         // 有认领或自愈结果就回写，失败由 writeEntries 兜住（下次启动还能再扫一遍）
         if (all != sorted) writeEntries(all)
@@ -228,6 +456,93 @@ class VaultRepo(
                 addedAt = millis,
                 storedName = f.name,
             )
+        }
+        return out
+    }
+
+    /**
+     * 把旧版隐藏条目 `h_<毫秒>_<序号>_<随机>.<原扩展名>` 迁移成 `<随机>.vault` + `.meta`。
+     *
+     * 旧格式把原扩展名留在文件名里，文件管理器里一眼就能看出是视频；新格式统一 `.vault`。
+     * 只做同目录改名（元数据操作，几 GB 也瞬间完成），不动内容：
+     * - 改名失败：保持旧名，条目照旧能播、能移出；
+     * - 改名成功但索引没写成：下次加载靠 `.meta` 原样认领，也不会丢。
+     */
+    private fun migrateLegacyHidden(known: List<VaultEntry>): List<VaultEntry> {
+        if (known.none { it.storedName.startsWith(LEGACY_HIDDEN_PREFIX) }) return known
+        return known.map { entry ->
+            if (!entry.storedName.startsWith(LEGACY_HIDDEN_PREFIX)) return@map entry
+            val data = fileOf(entry)
+            val dir = data.parentFile
+            if (dir == null || !data.isFile) return@map entry
+            val target = newHiddenDataFile(dir)
+            if (!runCatching { data.renameTo(target) }.getOrDefault(false)) return@map entry
+            val next = entry.copy(storedName = target.name)
+            writeHiddenMeta(next, target)
+            // 缩略图的 key 是 storedName，跟着改名一起搬，否则列表里又变成默认图标
+            runCatching { Thumbnails.moveVaultThumb(context, entry.storedName, target.name) }
+            next
+        }
+    }
+
+    /**
+     * 认领隐藏保存的孤儿：`.vault` 存的是明文，后缀 `.vault` 即可判断是隐藏条目。
+     *
+     * 改名是「先动文件、后写索引」，索引写失败时文件还在 `.vault` 里却看不到。
+     * 与回收站一致：优先读旁边的 `.meta`，原路径、片名、大小、时长都能原样拿回来；
+     * meta 缺失（旧版 `h_` 条目、或 meta 没写成功）才退到占位名 ——
+     * 给同卷 Movies 下的路径，[fileOf] 靠它定位同卷的 `.vault`，用户至少能播放、
+     * 移出、彻底删除，而不是留下一份看不见的占用。
+     */
+    private fun adoptHiddenOrphans(known: List<VaultEntry>): List<VaultEntry> {
+        val knownNames = known.mapTo(HashSet()) { it.storedName }
+        val knownIds = known.mapTo(HashSet()) { it.id }
+        val out = mutableListOf<VaultEntry>()
+        hiddenRoots().forEach { dir ->
+            val files = dir.listFiles().orEmpty()
+            files.forEach { f ->
+                if (!f.isFile) return@forEach
+                // .tmp / .del 是中断留下的半截文件，先清掉再判断名字
+                if (f.name.endsWith(".tmp") || f.name.endsWith(".del")) {
+                    runCatching { f.delete() }
+                    return@forEach
+                }
+                if (!isHiddenDataName(f.name) || f.name in knownNames) return@forEach
+                val meta = readHiddenMeta(f)
+                if (meta != null) {
+                    // meta 里的 id 可能和索引里现存条目撞（索引回滚过），换一个再收录
+                    val id = if (meta.id in knownIds) nextId() else meta.id
+                    out += meta.copy(id = id, storedName = f.name)
+                    return@forEach
+                }
+                val millis = HIDDEN_STAMP.find(f.name)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: f.lastModified().takeIf { it > 0 }
+                    ?: System.currentTimeMillis()
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US)
+                    .format(java.util.Date(millis))
+                val fileName = "已隐藏视频_$stamp"
+                // .vault → 包名 → media → Android → 卷根
+                val volume = dir.parentFile?.parentFile?.parentFile?.parentFile
+                val originalPath = if (volume != null) {
+                    File(volume, "Movies/$fileName").absolutePath
+                } else {
+                    ""
+                }
+                out += VaultEntry(
+                    id = nextId(),
+                    title = fileName,
+                    fileName = fileName,
+                    originalPath = originalPath,
+                    sizeBytes = f.length(),
+                    addedAt = millis,
+                    storedName = f.name,
+                )
+            }
+            // 数据文件已经不在了的 meta 一并清掉：移出时删 meta 失败、或用户手动动过文件
+            files.filter { it.isFile && it.name.endsWith(".$META_SUFFIX") }.forEach { m ->
+                val data = File(dir, "${m.nameWithoutExtension}.$HIDDEN_SUFFIX")
+                if (!data.exists()) runCatching { m.delete() }
+            }
         }
         return out
     }
@@ -517,8 +832,27 @@ class VaultRepo(
         const val MIN_PIN = 4
         const val MAX_PIN = 20
 
+        /** 保险箱保存方式，与 VaultConfig.mode 取值一致 */
+        const val MODE_ENCRYPT = "encrypt"
+        const val MODE_HIDDEN = "hidden"
+
         private const val KH2_PREFIX = "KH2:"
         private const val V4_PREFIX = "V4:"
+        /** 隐藏保存的数据文件后缀：文件名是随机串，与回收站 `.trash` 同一个做法 */
+        private const val HIDDEN_SUFFIX = "vault"
+
+        /** 隐藏条目的信息文件后缀：Base64 包 JSON，与回收站同名 */
+        private const val META_SUFFIX = "meta"
+
+        /** 旧版隐藏条目的文件名前缀（`h_<毫秒>_<序号>_<随机>.<原扩展名>`），仍要能识别 */
+        private const val LEGACY_HIDDEN_PREFIX = "h_"
+
+        /** 隐藏保存目录：与回收站 `.trash` 同级，位于源文件所在卷 */
+        private const val HIDDEN_DIR = ".vault"
+        private const val NOMEDIA = ".nomedia"
+
+        /** 旧版隐藏名里的移入时刻，认领孤儿时用来还原加入时间 */
+        private val HIDDEN_STAMP = Regex("^h_(\\d{13})_")
 
         /** 密文名里的加密时刻：`v_<13 位毫秒>_<序号>_<随机串>.bin` */
         private val ORPHAN_STAMP = Regex("^v_(\\d{13})_")
@@ -574,7 +908,8 @@ class VaultRepo(
         val result = withContext(Dispatchers.IO) {
             mutex.withLock {
                 val list = _entries.value
-                if (Crypto.currentKeyOrNull() == null) {
+                val needKey = list.any { !isPlainStored(it) }
+                if (!_unlocked.value || (needKey && Crypto.currentKeyOrNull() == null)) {
                     return@withLock DisableResult(
                         0,
                         list.size,
@@ -597,26 +932,46 @@ class VaultRepo(
                         restored,
                         failed,
                         "有 $failed 个视频没能移出（${firstError ?: "原因未知"}），" +
-                            "保险箱已保留，避免文件再也解不开",
+                            "保险箱已保留，避免文件再也取不出来",
                     )
                 }
                 // 内容已全部解密移出，此时清门禁才是安全的。
                 // 写不进去就保持原状：视频都已经在原处了，用户下次还能再关一次；
                 // 反过来只清内存不清盘，重启后门禁还在、密文却空了，更难解释。
-                if (!writeConfig(VaultConfig())) {
+                // 关闭保险箱只清门禁，保留用户选过的保存方式：
+                // 下次重新开启时不必再选一次，否则会误以为"切换没记住"。
+                val blank = VaultConfig(mode = storageMode)
+                if (!writeConfig(blank)) {
                     return@withLock DisableResult(
                         restored,
                         0,
                         "视频已全部移出，但关闭保险箱失败，请重试",
                     )
                 }
-                _config.value = VaultConfig()
+                _config.value = blank
                 autoLockJob?.cancel()
                 autoLockJob = null
                 Crypto.clearKey()
                 _unlocked.value = false
-                // 加密目录里只剩空壳时一并清掉，避免占用空间、也让下次是干净状态
+                // 存放目录里只剩空壳时一并清掉，避免占用空间、也让下次是干净状态
                 runCatching { if (root.listFiles()?.isEmpty() != false) root.deleteRecursively() }
+                hiddenRoots().forEach { dir ->
+                    runCatching {
+                        // 先把「数据文件已经不在」的 meta 清掉；只要还剩一条隐藏数据，
+                        // 整个目录就保持原样（移出失败时条目仍在，不能动它的 meta）
+                        dir.listFiles().orEmpty()
+                            .filter { it.isFile && it.name.endsWith(".$META_SUFFIX") }
+                            .forEach { m ->
+                                val data = File(dir, "${m.nameWithoutExtension}.$HIDDEN_SUFFIX")
+                                if (!data.exists()) m.delete()
+                            }
+                        val left = dir.listFiles().orEmpty()
+                        if (left.none { isHiddenDataName(it.name) }) {
+                            left.forEach { if (it.isFile) it.delete() }
+                            dir.delete()
+                        }
+                    }
+                }
                 // 逐条移出时已经把图搬回本地；这里兜底清一次，防止有孤儿条目留下明文封面
                 runCatching { Thumbnails.dropAllVaultThumbs(context) }
                 DisableResult(restored, 0, "已移出 $restored 个视频，保险箱已关闭")
@@ -628,16 +983,27 @@ class VaultRepo(
 
     // ------------------------------------------------------------ 内容
 
-    fun fileOf(entry: VaultEntry): File = File(root, entry.storedName)
+    /**
+     * 条目的实际存放位置。明文按原路径所在卷找 `.vault`；老索引里没有卷信息时
+     * 回落到应用私有目录，避免直接抛空指针（[adoptHiddenOrphans] 会补回卷信息）。
+     */
+    fun fileOf(entry: VaultEntry): File {
+        if (!isPlainStored(entry)) return File(root, entry.storedName)
+        val hidden = hiddenRootFor(entry.originalPath)?.let { File(it, entry.storedName) }
+        if (hidden?.exists() == true) return hidden
+        // 旧版隐藏保存放在应用私有目录：已经在那里的条目必须继续能播放、移出
+        val legacy = File(root, entry.storedName)
+        return if (legacy.exists() || hidden == null) legacy else hidden
+    }
 
     /**
-     * 这个条目是不是「可随机读」的 MV4 密文。
+     * 这个条目能不能直接交给播放器（不需要先落一份明文副本）。
      *
-     * MV4 能边读边解，播放不需要先落一份明文；MV3 是整体 CBC，只能先整体解密。
-     * 判断只看文件头的 magic，不做任何解密。
+     * 隐藏保存本来就是明文；MV4 密文能边读边解；MV3 整体 CBC 才需要先整体解密。
+     * 判断只看文件名后缀和文件头 magic，不做任何解密。
      */
     fun isRandomAccessible(entry: VaultEntry): Boolean =
-        Crypto.probe(fileOf(entry)) is Crypto.FileFormat.Mv4
+        isPlainStored(entry) || Crypto.probe(fileOf(entry)) is Crypto.FileFormat.Mv4
 
     fun totalSize(): Long = _entries.value.sumOf { it.sizeBytes }
 
@@ -649,18 +1015,23 @@ class VaultRepo(
     ): Result<Int> = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!hasPin) return@withLock Result.failure(IllegalStateException("请先设置保险箱密码"))
-            // 冷启动后数据密钥不在内存里（设计如此：必须由 PIN / 指纹解出来）。
-            // 之前这里直接往下走，Crypto.encrypt 拿不到 key 抛异常 → 每条都跳过，
-            // 最后返回 success(0)，界面显示"已将 0 个视频移入保险箱" ——
-            // 用户看到的就是"隐藏到保险箱失败"，但没有任何可行动的原因。
-            if (Crypto.currentKeyOrNull() == null) {
+            if (!_unlocked.value) {
                 return@withLock Result.failure(IllegalStateException("保险箱已锁定，请先解锁后再隐藏"))
             }
-            root.mkdirs()
+            // 冷启动后数据密钥不在内存里（设计如此：必须由 PIN / 指纹解出来）。
+            // 之前这里直接往下走，Crypto.encrypt 拿不到 key 抛异常 → 每条都跳过，
+            // 最后返回 success(0)，界面显示"已将 0 个视频移入保险箱"。
+            // 隐藏保存写的是明文，不需要密钥，但仍要过上面的解锁门禁。
+            val hiddenMode = isHiddenMode
+            if (!hiddenMode && Crypto.currentKeyOrNull() == null) {
+                return@withLock Result.failure(IllegalStateException("保险箱已锁定，请先解锁后再隐藏"))
+            }
+            if (!hiddenMode) root.mkdirs()
             // 加密要写出一份与明文等大的密文，峰值新增就是这些「明文大小」之和。
             // 不预检的话会加密到一半才失败：已完成的那些已经删了明文、也写了索引，
             // 剩下的留在原地，用户看到的是「隐藏了一部分，还有一部分没动」外加一条空间不足的报错。
-            val need = items.sumOf { it.sizeBytes }
+            // 隐藏保存走同卷 rename，原地改名不增加占用，不需要预检。
+            val need = if (hiddenMode) 0L else items.sumOf { it.sizeBytes }
             if (need > 0L) {
                 val free = freeBytes(root)
                 if (need > free) {
@@ -690,10 +1061,22 @@ class VaultRepo(
                     return@forEachIndexed
                 }
 
-                // 密文名带一段随机串：只用「毫秒 + 批次序号」时，两次添加若落在同一毫秒
-                // 就会重名，加密输出会覆盖已有密文，两条索引指向同一个文件。
-                val stored = "v_${System.currentTimeMillis()}_${index}_${randomHex()}.bin"
-                val target = File(root, stored)
+                // 文件名带一段随机串：只用「毫秒 + 批次序号」时，两次添加若落在同一毫秒
+                // 就会重名，后写的会覆盖前一个，两条索引指向同一个文件。
+                val stamp = System.currentTimeMillis()
+                // 隐藏保存放进与源文件同卷的 `.vault`：rename 是元数据操作，几 GB 也瞬间完成。
+                // 只有取不到卷信息（不是 /storage 下的普通文件）才退回应用私有目录的复制路径。
+                val hiddenRoot = if (hiddenMode) hiddenRootFor(path) else null
+                val targetDir = hiddenRoot ?: root
+                if (hiddenMode && hiddenRoot == null) targetDir.mkdirs()
+                // 隐藏保存照回收站：数据文件名是随机串、后缀 `.vault`，原片名只写进旁边的
+                // `.meta`。不再保留原扩展名 —— 后缀本身就是一条内容线索，播放靠内容嗅探。
+                val stored = if (hiddenMode) {
+                    newHiddenDataFile(targetDir).name
+                } else {
+                    "v_${stamp}_${index}_${randomHex()}.bin"
+                }
+                val target = File(targetDir, stored)
                 // 缩略图跟着条目一起进保险箱：此刻明文还在，缓存里也多半已经有图。
                 // 不做解密抽帧（既慢，也违背「内容只在播放时解密」），也不共用普通
                 // 缓存目录（那里的图按 LRU 淘汰，淘汰后密文再也补不回来）。
@@ -706,9 +1089,21 @@ class VaultRepo(
                 val cover = coverScope.async {
                     runCatching { Thumbnails.carryIntoVault(context, item, stored) }
                 }
-                val ok = Crypto.encrypt(source, target) { p -> onProgress(index, items.size, p) }
+                val renamed = hiddenRoot != null &&
+                    runCatching { source.renameTo(target) }.getOrDefault(false)
+                val ok = when {
+                    renamed -> {
+                        onProgress(index, items.size, 1f)
+                        true
+                    }
+                    hiddenMode -> copyPlain(source, target) { p -> onProgress(index, items.size, p) }
+                    else -> Crypto.encrypt(source, target) { p -> onProgress(index, items.size, p) }
+                }
                 if (!ok) {
-                    android.util.Log.e("VaultRepo", "encrypt failed for ${item.fileName}")
+                    android.util.Log.e(
+                        "VaultRepo",
+                        "${if (hiddenMode) "hide" else "encrypt"} failed for ${item.fileName}",
+                    )
                     // 解码是阻塞调用，取消拦不住已经在跑的那一次：等它自己收尾再删图，
                     // 否则会留下一张指向已删除密文的孤儿封面
                     cover.invokeOnCompletion {
@@ -716,13 +1111,14 @@ class VaultRepo(
                     }
                     cover.cancel()
                     runCatching { target.delete() }
-                    lastError = "加密失败：${item.fileName}（可能空间不足）"
+                    lastError = if (hiddenMode) "隐藏失败：${item.fileName}（原目录不可写或空间不足）"
+                    else "加密失败：${item.fileName}（可能空间不足）"
                     return@forEachIndexed
                 }
                 // 封面必须在删明文之前落盘，这里才汇合
                 runCatching { cover.await() }
-                // 加密成功后才删除明文
-                val deleted = source.delete()
+                // 加密/复制成功后才删除明文；rename 已经把它挪走了，源路径自然不存在
+                val deleted = renamed || source.delete()
                 if (!deleted) {
                     android.util.Log.e("VaultRepo", "delete plaintext failed: $path")
                     // 明文删不掉就放弃这条，避免出现「保险箱里一份、外面还看得见」
@@ -757,6 +1153,9 @@ class VaultRepo(
                     originalModified = originalMtime,
                     storedName = stored,
                 )
+                // 先落 meta 再写索引：索引写失败（写到一半被杀/空间满）时，
+                // 下次加载能靠 meta 把原路径、片名、时长原样认领回来，而不是一条占位记录
+                if (hiddenMode) writeHiddenMeta(entry, target)
                 added += entry
                 done++
                 // 每加密成功一个就把索引写一次盘。
@@ -831,9 +1230,10 @@ class VaultRepo(
         onProgress: (Float) -> Unit = {},
     ): String? {
         lastRestoreError = null
+        val plain = isPlainStored(entry)
         // 没解锁就没有数据密钥：这时候说"解密失败"会让人以为文件坏了，
-        // 实际只要输一次密码。分开报，用户才知道下一步该干什么。
-        if (Crypto.currentKeyOrNull() == null) {
+        // 实际只要输一次密码。隐藏保存虽然不依赖密钥，同样要过解锁门禁。
+        if (!_unlocked.value || (!plain && Crypto.currentKeyOrNull() == null)) {
             lastRestoreError = "保险箱已锁定，请先解锁再移出"
             return null
         }
@@ -868,16 +1268,36 @@ class VaultRepo(
         val target = if (original.exists()) FileOps.uniqueTarget(dir, entry.fileName)
         else File(dir, entry.fileName)
 
-        if (!Crypto.decrypt(source, target, onProgress)) {
-            lastRestoreError = "解密失败：密钥与这个文件不匹配，或文件已损坏"
+        // 隐藏保存的明文在原路径同卷的 `.vault` 里，移回原目录同样是同卷 rename。
+        // 原路径换了卷（换卡 / 历史条目）时 rename 会失败，才退回复制 —— 那种情况本来就跨卷。
+        val renamed = plain && runCatching { source.renameTo(target) }.getOrDefault(false)
+        val moved = when {
+            renamed -> {
+                onProgress(1f)
+                true
+            }
+            plain -> copyPlain(source, target, onProgress)
+            else -> Crypto.decrypt(source, target, onProgress)
+        }
+        if (!moved) {
+            lastRestoreError = if (plain) "移出失败：写入原目录失败，请检查空间与权限"
+            else "解密失败：密钥与这个文件不匹配，或文件已损坏"
             runCatching { if (target.length() == 0L) target.delete() }
             return null
         }
         // 密文删不掉（被占用/只读）时改名成 `.del`：条目已经索引里删掉了，
         // 若这个 `.bin` 留在原地，下次加载的 adoptOrphans 会把它当孤儿认领回来，
         // 用户看到的就是「移出的视频又变成一条打不开的占位记录」。`.del` 由加载时清扫。
-        if (!source.delete()) {
+        if (!renamed && !source.delete()) {
             runCatching { source.renameTo(File(source.parentFile, source.name + ".del")) }
+        }
+        // 隐藏保存的数据文件已经改名回原目录，旁边的 `.meta` 一并删掉：
+        // 留着它下次加载会被当成「数据已丢失的 meta」清掉，这里主动删更干净。
+        if (plain) {
+            val meta = metaOf(source)
+            if (!meta.delete()) {
+                runCatching { meta.renameTo(File(meta.parentFile, meta.name + ".del")) }
+            }
         }
         // 解密写出的是新文件，mtime 是刚才那一刻；把加密前记录的时间写回去。
         // 必须放在 FileOps.scan 之前：媒体库会按文件 mtime 记 DATE_MODIFIED。
@@ -931,7 +1351,10 @@ class VaultRepo(
             // 只按 id 过滤会把另一条不相干的记录一起从索引里抹掉。
             val keys = entries.mapTo(HashSet()) { it.id to it.storedName }
             entries.forEach {
-                runCatching { fileOf(it).delete() }
+                val file = fileOf(it)
+                runCatching { file.delete() }
+                // 隐藏保存的条目连 meta 一起抹掉，否则下次加载会认领出一个空壳
+                if (isPlainStored(it)) runCatching { metaOf(file).delete() }
                 // 图是明文，条目没了必须一起清；否则「彻底删除」之后本地还留着一张画面
                 runCatching { Thumbnails.dropVaultThumb(context, it.storedName) }
             }
@@ -951,11 +1374,21 @@ class VaultRepo(
     suspend fun preparePlayback(entry: VaultEntry, onProgress: (Float) -> Unit = {}): File? =
         withContext(Dispatchers.IO) {
             lastPlaybackError = null
+            val source = fileOf(entry)
+            // 隐藏保存存的就是可直接播放的明文，不经过解密与临时副本。
+            // 文件名是随机串 + `.vault`：播放器按文件头嗅探容器，不认扩展名；
+            // 原片名与真实扩展名只存在旁边的 `.meta` 与索引里。
+            if (isPlainStored(entry)) {
+                if (!source.exists()) {
+                    lastPlaybackError = "保险箱里的文件已丢失（${entry.fileName}）"
+                    return@withContext null
+                }
+                return@withContext source
+            }
             if (Crypto.currentKeyOrNull() == null) {
                 lastPlaybackError = "保险箱已锁定，请先解锁再播放"
                 return@withContext null
             }
-            val source = fileOf(entry)
             if (!source.exists()) {
                 lastPlaybackError = "保险箱里的文件已丢失（${entry.fileName}）"
                 return@withContext null
@@ -1007,5 +1440,7 @@ class VaultRepo(
         width = entry.width,
         height = entry.height,
         localPath = localFile.absolutePath,
+        // 隐藏保存是明文，必须按普通文件播；只有加密保存才走 vault:// 解密数据源
+        vaultEncrypted = !isPlainStored(entry),
     )
 }

@@ -66,6 +66,7 @@ import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
+import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -742,7 +743,7 @@ fun BackupScreen(navController: NavHostController) {
                         loadCloudFile(file)
                     },
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(ChoiceItemGap))
             }
         }
     }
@@ -775,7 +776,7 @@ fun BackupScreen(navController: NavHostController) {
                         if (hours != autoHours) chooseAutoHours(hours)
                     },
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(ChoiceItemGap))
             }
         }
     }

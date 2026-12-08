@@ -264,6 +264,14 @@ class TrashRepo(
                 if (entry.isFolder) return@filter false
                 val live = byPath[entry.originalPath] ?: return@filter false
                 if (!live.fileName.equals(entry.fileName, ignoreCase = true)) return@filter false
+                // 必须确认「原位置真的还有这个文件」：本地库来自 MediaStore，删完文件后
+                // 那一行可能还残留一会儿（等下次扫描才消失）。只按字段匹配的话，会把
+                // 回收站里唯一的副本从索引里抹掉 —— 页面显示空的、磁盘却还占着几个 GB，
+                // 存储占用也统计不到，用户完全看不出这堆空间花在哪。
+                val liveFile = live.localPath?.let { java.io.File(it) }
+                if (liveFile == null || !liveFile.isFile || liveFile.length() == 0L) {
+                    return@filter false
+                }
                 if (entry.sizeBytes > 0L && live.sizeBytes > 0L &&
                     kotlin.math.abs(entry.sizeBytes - live.sizeBytes) > 4_096L
                 ) {

@@ -3,8 +3,10 @@ package com.yaoahos.mypureplayer.data
 import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import com.yaoahos.mypureplayer.core.Formats
 import kotlinx.coroutines.CoroutineScope
@@ -14,9 +16,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
 
 /** 本地文件夹分组 */
 data class FolderGroup(
@@ -45,7 +51,30 @@ class LocalVideoRepo(private val context: Context) {
      *   避免明明内容没变却闪一下顶部转圈。只有用户主动下拉刷新才传 false 显示转圈。
      */
     suspend fun scan(silent: Boolean = false): Int = withContext(Dispatchers.IO) {
-        if (!silent) _scanning.value = true
+        if (!silent) {
+            _scanning.value = true
+            // 主动下拉：先让系统把刚落盘、尚未索引的文件收进媒体库，再查库。
+            // 下载器/第三方文件管理器写入的文件不一定会通知媒体库，只 query
+            // MediaStore 的话刷新一万次也看不到新视频（实测 Download 里 6.7GB
+            // 的 mp4 两天没进媒体库）。等回调落定再查，保证一次下拉就能看到。
+            ensureMediaIndexed(wait = true)
+        } else {
+            // 静默路径（回页/操作后）：不挡列表，异步补一次扫描，扫完自动再刷一次。
+            ensureMediaIndexed(wait = false)
+        }
+        try {
+            publishFromMediaStore()
+        } finally {
+            if (!silent) _scanning.value = false
+        }
+    }
+
+    /**
+     * 从媒体库取一次并发布给界面。媒体扫描完成后的补刷新也走这里：
+     * 不能再调 [scan]，否则会重新进入 [ensureMediaIndexed]，慢扫描超过节流窗口时
+     * 会一轮接一轮地反复扫公共目录。
+     */
+    private suspend fun publishFromMediaStore(): Int = withContext(Dispatchers.IO) {
         try {
             val found = queryMediaStore()
             // 切 tab / ON_RESUME 会重复扫描。内容没变时不替换列表对象，
@@ -62,8 +91,61 @@ class LocalVideoRepo(private val context: Context) {
         } catch (t: Throwable) {
             android.util.Log.e("LocalVideoRepo", "扫描失败", t)
             _videos.value.size
-        } finally {
-            if (!silent) _scanning.value = false
+        }
+    }
+
+    private var lastMediaScanAt = 0L
+
+    /**
+     * 让系统媒体库收一遍公共视频目录。
+     *
+     * 只查 MediaStore 是不够的：下载器、浏览器、第三方文件管理器写进 Download 的
+     * 文件不一定发 MEDIA_SCANNER_SCAN_FILE，媒体库里就一直没有这条记录。app 的
+     * 下拉刷新以前只是重新 query，于是「文件在、列表里永远没有」。
+     *
+     * 扫描主目录（Download/DCIM/Movies/Pictures）而不是遍历全盘：MediaScanner
+     * 自己会递归，且这些正好是视频会落盘的地方。节流防止切 tab / 操作后刷新
+     * 反复扫描公共目录。
+     */
+    private suspend fun ensureMediaIndexed(wait: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastMediaScanAt < MEDIA_SCAN_MIN_GAP_MS) return
+        lastMediaScanAt = now
+        val paths = listOf(
+            Environment.DIRECTORY_DOWNLOADS,
+            Environment.DIRECTORY_DCIM,
+            Environment.DIRECTORY_MOVIES,
+            Environment.DIRECTORY_PICTURES,
+        ).mapNotNull { type ->
+            runCatching { Environment.getExternalStoragePublicDirectory(type)?.absolutePath }
+                .getOrNull()
+                ?.takeIf { File(it).isDirectory }
+        }.distinct().toTypedArray()
+        if (paths.isEmpty()) return
+
+        // MediaScannerConnection.scanFile 内部 new Handler()，必须在有 Looper 的
+        // 线程调用；IO 协程没有 Looper，所以切到 Main 发起。挂起的是协程，不阻塞主线程。
+        val scanAndWait: suspend () -> Unit = {
+            withContext(Dispatchers.Main) {
+                withTimeoutOrNull(MEDIA_SCAN_WAIT_MS) {
+                    suspendCancellableCoroutine<Unit> { cont ->
+                        val left = AtomicInteger(paths.size)
+                        MediaScannerConnection.scanFile(context, paths, null) { _, _ ->
+                            if (left.decrementAndGet() == 0 && cont.isActive) cont.resume(Unit)
+                        }
+                    }
+                }
+            }
+        }
+        if (wait) {
+            scanAndWait()
+        } else {
+            verifyScope.launch {
+                scanAndWait()
+                // 扫描让新条目进了媒体库，此时再查一次才拿得到；silent 不闪转圈。
+                // 直接查库发布，不走 scan()，避免再触发一轮媒体扫描。
+                publishFromMediaStore()
+            }
         }
     }
 
@@ -335,3 +417,8 @@ class LocalVideoRepo(private val context: Context) {
             }
             .sortedBy { it.name.lowercase(Locale.getDefault()) }
 }
+
+/** 同一段时间内只让系统扫一次公共目录，避免每次切 tab 都递归扫 Download/DCIM */
+private const val MEDIA_SCAN_MIN_GAP_MS = 5_000L
+/** 主动下拉时最多等这么久让扫描回调落定；超时就按当前媒体库结果出列表 */
+private const val MEDIA_SCAN_WAIT_MS = 6_000L

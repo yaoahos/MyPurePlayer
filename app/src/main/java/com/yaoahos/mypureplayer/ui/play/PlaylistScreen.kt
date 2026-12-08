@@ -72,6 +72,7 @@ import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.FabInsets
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
+import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.Notice
@@ -469,9 +470,8 @@ fun AddVideoSheet(
     onNetwork: () -> Unit,
 ) {
     GlassChoiceDialog(title = "添加视频", onDismiss = onDismiss) {
-        Text("添加视频", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(12.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // 标题由弹窗统一画，这里不再重复一遍同名的 headlineSmall
+        Column(verticalArrangement = Arrangement.spacedBy(ChoiceItemGap)) {
             GlassChoiceRow(
                 icon = Icons.Rounded.Folder,
                 title = "从本机文件夹添加",

@@ -91,7 +91,7 @@ fun MoreScreen(navController: NavHostController) {
             MoreRow(
                 icon = Icons.Rounded.Shield,
                 title = "保险箱",
-                subtitle = "密码或指纹进入，加密隐藏视频",
+                subtitle = "密码或指纹进入，私密保存视频",
                 onClick = { navController.navigateOnce(Routes.VAULT) },
             )
             MoreRow(

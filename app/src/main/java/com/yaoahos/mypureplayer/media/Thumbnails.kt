@@ -432,6 +432,24 @@ object Thumbnails {
     val thumbVersion: kotlinx.coroutines.flow.StateFlow<Int> = _thumbVersion
 
     /**
+     * 按条目定向的缩略图版本号。
+     *
+     * [thumbVersion] 是全局广播：早先每一张图落盘都 +1，把这一屏所有还没图的卡片
+     * 一起叫醒重取；20 张图依次完成就是近 200 次 load，抽帧任务被反复重建、
+     * IO 线程池被占满，表现正是「一触发生图就卡顿，图反而更慢甚至出不来」。
+     * 现在单张图的完成/失败/重试只递增自己那一份，全局版本只留给清缓存、
+     * 暂停恢复这类真正影响所有卡片的操作。
+     */
+    private val itemVersions = ConcurrentHashMap<String, kotlinx.coroutines.flow.MutableStateFlow<Int>>()
+
+    fun itemVersion(item: VideoItem): kotlinx.coroutines.flow.StateFlow<Int> =
+        itemVersions.computeIfAbsent(keyOf(item)) { kotlinx.coroutines.flow.MutableStateFlow(0) }
+
+    private fun bumpItem(item: VideoItem) {
+        itemVersions.computeIfAbsent(keyOf(item)) { kotlinx.coroutines.flow.MutableStateFlow(0) }.value += 1
+    }
+
+    /**
      * 已知时长的版本号：网络视频的时长要等抽帧完成后才有，
      * 列表页订阅它来让「按时长排序」在时长补齐后自动重排，而不是一直按 0 排。
      */
@@ -769,7 +787,7 @@ object Thumbnails {
             }
             unsupported.remove(item.id)
             runCatching { noThumbMark(context, item).delete() }
-            _thumbVersion.value = _thumbVersion.value + 1
+            bumpItem(item)
             Log.i(TAG, "播放截帧：已存为封面 亮度=$luma")
         }.onFailure { Log.d(TAG, "播放截帧保存失败 ${it.javaClass.simpleName}") }
         if (bitmap !== memory.get(key)) runCatching { bitmap.recycle() }
@@ -948,26 +966,22 @@ object Thumbnails {
     }
 
     suspend fun load(context: Context, item: VideoItem, server: SmbServer? = null): Bitmap? {
-        if (item.source == MediaSource.STREAM) return null
-        val key = keyOf(item)
-        val remote = item.source == MediaSource.SMB
-        val maxWidth = if (remote) MAX_WIDTH_REMOTE else MAX_WIDTH_LOCAL
-        // 先看内存/磁盘缓存 —— 冷却不该挡已有图
-        memory.get(key)?.let { return it }
-        // 这条视频刚在冷却期内全部路径失败过：直接返回 null，不再占并发重试。
-        // 见 [thumbCooldownUntil] 的注释（`.m2ts` 每进一次目录重试 5 次、堵死队列）。
-        thumbCooldownUntil[item.id]?.let { until ->
-            if (System.currentTimeMillis() < until) return null
+        // 整个 load（含 keyOf 的 MD5、冷却检查、内存查表、磁盘解码）都放到 IO。
+        // 调用方 VideoThumb 的 LaunchedEffect 跑在主线程，一屏几十张卡同时组合时，
+        // 这些同步碎片不该留在主线程。注：单独下沉这一处未实测到进目录慢帧下降，
+        // 卡顿另有主因，此处只是去掉一处已知的主线程负担。
+        val appContext = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            if (item.source == MediaSource.STREAM) return@withContext null
+            val key = keyOf(item)
+            val remote = item.source == MediaSource.SMB
+            val maxWidth = if (remote) MAX_WIDTH_REMOTE else MAX_WIDTH_LOCAL
+            memory.get(key)?.let { return@withContext it }
+            thumbCooldownUntil[item.id]?.let { until ->
+                if (System.currentTimeMillis() < until) return@withContext null
+            }
+            loadSlow(appContext, item, server, key, remote, maxWidth)
         }
-
-        // 注意：这里**不能**因为 [localPaused] 直接返回 null。
-        // 暂停只针对「现生成」（取系统缩略图 / 抽帧），见 loadSlow 里的判断。
-        // 放在这里的旧实现连磁盘缓存一起挡住了，结果是每次进文件夹都要先空一屏图标。
-
-        // 内存未命中后的所有路径（读时长、缓存目录清理、JPEG 解码、落盘）都是
-        // 磁盘/CPU 工作，几十 ms 量级；调用方的 produceState 协程跑在主线程上，
-        // 不下沉的话列表每滚一张卡就卡一下主线程。
-        return withContext(Dispatchers.IO) { loadSlow(context, item, server, key, remote, maxWidth) }
     }
 
     /**
@@ -1004,7 +1018,7 @@ object Thumbnails {
         retryCounts.remove(key)
         runCatching { File(cacheDir(context), "$key.$CACHE_VERSION.jpg").delete() }
         runCatching { noThumbMark(context, item).delete() }
-        // 先叫醒卡片重新取值，再生成：生成完成后 thumbVersion 还会再触发一轮
+        // 先用 epoch 叫醒卡片丢弃旧图，再生成：生成完成后还会定向通知这一张
         _epoch.value += 1
 
         // 生成放到后台，点击立即返回。load() 内置 4s 卡片预算（为列表流畅），
@@ -1020,7 +1034,7 @@ object Thumbnails {
             // 「点一下 → 静默半分钟」。用户无法判断是在正常工作还是卡死了，
             // 于是反复点击（每次都换一档 variant，画面来回跳）。
             // 实测 4K / 40GB 文件的片段路径是 2~4 秒，6 秒足够覆盖绝大多数情况；
-            // 真超过 6 秒就让调用方先给结论，后台继续跑完再自增 thumbVersion 刷新卡片。
+            // 真超过 6 秒就让调用方先给结论，后台继续跑完再定向通知这张卡片刷新。
             val frame = if (task != null) {
                 runCatching { withTimeoutOrNull(6_000L) { task.await() } }.getOrNull()
                     ?: memory.get(key)
@@ -1028,7 +1042,7 @@ object Thumbnails {
                 memory.get(key)
             }
             if (frame != null && task != null && task.isCompleted) inflight.remove(key, task)
-            if (frame != null) _thumbVersion.value = _thumbVersion.value + 1
+            if (frame != null) bumpItem(item)
             frame != null
         }
     }
@@ -1068,7 +1082,9 @@ object Thumbnails {
                     runCatching { file.delete() }
                 } else {
                     memory.put(key, cached)
-                    primeArtwork(appContext, item, cached)
+                    // 磁盘命中不再 primeArtwork：图已在磁盘缓存里，再压缩一份 JPEG
+                    // 只服务通知栏，而 cachedArtwork() 会按需从 memory 现场压一次，有兜底。
+                    // 注：单独去掉这一处未实测到进目录慢帧下降，卡顿另有主因。
                     touchIfStale(file)
                     // 旧缓存可能只有图没有时长：立即返回画面，后台补时长，列表随后自动重排
                     if (!hydrateDuration(context, item) && item.durationMs <= 0L) {
@@ -1182,7 +1198,8 @@ object Thumbnails {
                 wakeCounts[key] = tries
                 workScope.launch {
                     kotlinx.coroutines.delay(600L * tries)
-                    _thumbVersion.value = _thumbVersion.value + 1
+                    // 只叫醒这一个条目，不要把整屏正在等号的卡片一起唤起重取
+                    bumpItem(item)
                 }
             } else {
                 Log.d(TAG, "服务器始终未就绪，停止叫醒 ${item.title} uri=${item.uri}")
@@ -1245,8 +1262,9 @@ object Thumbnails {
                     // 写盘只影响下次启动能否直接命中
                     persistAsync(file, frame, if (remote) JPEG_QUALITY_REMOTE else JPEG_QUALITY_LOCAL)
                     runCatching { noThumbMark(context.applicationContext, item).delete() }
-                    // 通知列表：之前只拿到占位图标的卡片可以来重取了
-                    _thumbVersion.value = _thumbVersion.value + 1
+                    // 只通知这一张卡片来重取；用全局版本会把整屏没图的卡片一起唤醒，
+                    // 每张又各自重建抽帧任务，越生成越慢（见 [itemVersions] 注释）
+                    bumpItem(item)
                 } else if (outcome != null) {
                     // 真的跑完却没画面：连续两次才判「取不出画面」
                     recordFailure(context.applicationContext, item)
@@ -4133,7 +4151,7 @@ object Thumbnails {
             // 本地多半是在等媒体库出图，扫描不是毫秒级的，间隔取长一点。
             kotlinx.coroutines.delay(if (local) 3_000L * n else 1_500L * n)
             if (unsupported.contains(item.id) || thumbMarkedDead(context, item)) return@launch
-            _thumbVersion.value = _thumbVersion.value + 1
+            bumpItem(item)
         }
     }
 
@@ -4291,6 +4309,31 @@ object Thumbnails {
                     bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_LOCAL, it)
                 }
             }
+        }
+    }
+
+    /**
+     * 保险箱内改名（旧版 `h_…mp4` 迁成 `<随机>.vault`）时把图搬到新 key。
+     *
+     * key 是 storedName 的哈希，不搬的话列表里那条视频会突然退回锁图标。
+     * 只是同目录改名，失败就下次重新取，不影响条目本身。
+     */
+    fun moveVaultThumb(context: Context, oldStoredName: String, newStoredName: String) {
+        if (oldStoredName == newStoredName) return
+        val app = context.applicationContext
+        val oldKey = vaultKey(oldStoredName)
+        val src = vaultThumbFile(app, oldStoredName)
+        if (!src.exists() || src.length() == 0L) return
+        val newKey = vaultKey(newStoredName)
+        val dst = vaultThumbFile(app, newStoredName)
+        runCatching {
+            dst.parentFile?.mkdirs()
+            if (!src.renameTo(dst)) {
+                src.copyTo(dst, overwrite = true)
+                src.delete()
+            }
+            memory.remove(oldKey)
+            decodeSampled(dst, MAX_WIDTH_LOCAL)?.let { memory.put(newKey, it) }
         }
     }
 

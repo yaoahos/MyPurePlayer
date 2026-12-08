@@ -110,6 +110,15 @@ fun VideoThumb(
     roundedTop: Boolean = false,
 ) {
     val context = LocalContext.current
+    // 保险箱临时条目的 id 是 "vault:<entryId>"，封面存在 vault_thumbs 里，
+    // 而通用 load 按其解密临时文件路径做 key，取不到那张封面 —— 这里单独走 vaultThumb
+    val vaultStoredName = remember(item.id) {
+        if (item.id.startsWith("vault:")) {
+            val entryId = item.id.removePrefix("vault:").toLongOrNull()
+            com.yaoahos.mypureplayer.data.Graph.vault.entries.value
+                .firstOrNull { it.id == entryId }?.storedName
+        } else null
+    }
     // 订阅服务器列表而非 remember 缓存：首帧组合时 servers 可能还没加载完，
     // 缓存一个 null 会导致该缩略图永远走不到抽帧分支。
     // 只有 SMB 条目需要它 —— 本地视频（列表里绝大多数）不该为此挂一套生命周期监听。
@@ -130,28 +139,36 @@ fun VideoThumb(
     // 占位图标，下一帧才闪成缩略图 —— 每次进文件夹、每次从播放页返回，整屏都要先闪
     // 一下图标，观感就是「每次都在重新加载缩略图」。这里把内存命中直接当作初值，
     // 卡片一出现就是图；未命中再由 LaunchedEffect 走磁盘与生成。
-    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, thumbEpoch) {
-        mutableStateOf(Thumbnails.memoryCached(item)?.let { BitmapHolder(it) })
+    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, thumbEpoch, vaultStoredName) {
+        mutableStateOf(
+            (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+                ?: Thumbnails.memoryCached(item))?.let { BitmapHolder(it) }
+        )
     }
-    LaunchedEffect(item.id, item.dateModified, item.sizeBytes, server?.id, thumbEpoch) {
-        if (bitmap == null) bitmap = Thumbnails.load(context, item, server)?.let { BitmapHolder(it) }
-        // 全局 thumbVersion（每次后台抽帧落盘 +1）不能放进 key：那会让「一张图完成」
-        // 重启当前屏幕上所有卡片的 produceState，几十张卡片集体重取。改成只有
-        // 还没拿到图的卡片才等待版本号变化后自行重试。
-        //
-        // 重试必须错开、但不能设次数上限：版本号是全局的，完成一张会把这一屏所有没图的
-        // 卡片同时叫醒，不打散就成了「每完成一张、其余全体重新排一遍抽帧队列」的雪崩；
-        // 而设了上限更糟 —— 一屏二十几张时，排在后半段的卡片前几轮都还没轮到，
-        // 次数用完就永久停在占位图标上（实测 24 张全部抽帧成功，界面却只更新了 10 张）。
+    LaunchedEffect(item.id, item.dateModified, item.sizeBytes, server?.id, thumbEpoch, vaultStoredName) {
+        if (bitmap == null) {
+            bitmap = (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+                ?: Thumbnails.load(context, item, server))?.let { BitmapHolder(it) }
+        }
+        // 等两类信号：①这一张图自己的完成 / 失败（定向版本，绝大多数情况）；
+        // ②全局事件（清缓存、暂停恢复），那才会影响所有卡片。
+        // 早先只有全局 thumbVersion：一张图完成就把整屏没图的卡片一起叫醒重取，
+        // 20 张图就是近 200 次 load、抽帧任务反复重建，越生成越卡且图越出不来。
+        // 现在定向通知把风暴削掉；仍保留错峰延迟，兜住全局事件同时到达的情况。
+        // 重试不能设次数上限：排在后面的卡片前几轮可能还没轮到抽帧。
+        val itemVersion = Thumbnails.itemVersion(item)
         var tries = 0
         while (bitmap == null) {
-            val seen = Thumbnails.thumbVersion.value
-            Thumbnails.thumbVersion.first { it != seen }
+            val seenGlobal = Thumbnails.thumbVersion.value
+            val seenItem = itemVersion.value
+            kotlinx.coroutines.flow.combine(Thumbnails.thumbVersion, itemVersion) { g, i -> g to i }
+                .first { (g, i) -> g != seenGlobal || i != seenItem }
             tries++
             // 越靠后等得越久，把重试均匀摊开，别和别人的新请求撞在一起
             kotlinx.coroutines.delay(80L * tries.coerceAtMost(8) + (0..400).random())
             if (bitmap != null) break
-            val bmp = Thumbnails.load(context, item, server)
+            val bmp = vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+                ?: Thumbnails.load(context, item, server)
             if (bmp != null) bitmap = BitmapHolder(bmp)
         }
     }
@@ -283,7 +300,12 @@ object PageMetrics {
     // 浮层宽度上限：手机上不生效（屏幕本就没这么宽），平板/横屏防止弹窗与底栏被拉满整屏。
     // 底部面板、排列排序弹窗、四格底栏玻璃条与 Dialog 统一到同一档宽度并居中，
     // 否则横屏下一个内容很少的排序弹窗也会横贯整屏，显得又宽又空。
-    val DialogMaxWidth = 520.dp
+    //
+    // 520 → 440（2026-12-08）：520 在 10 英寸平板上仍占 72% 屏宽，选项条被拉成
+    // 一条长带、内容区大片空白，用户反馈「平板中的弹窗太宽」。440dp 是常规
+    // 对话框的舒适宽度（Material 大屏建议 400~480），手机竖屏早已小于此值不受影响。
+    // 同时必须保证「先 widthIn(max) 再 fillMaxWidth(百分比)」—— 顺序反了这条上限会失效。
+    val DialogMaxWidth = 440.dp
     val SheetMaxWidth = 520.dp
 }
 
