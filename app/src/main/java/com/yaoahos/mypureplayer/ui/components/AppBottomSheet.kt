@@ -172,7 +172,7 @@ private fun SheetBody(
                 // 与全站弹窗统一为首页渐变材质；底部面板只露顶部圆角、贴屏不放投影。
                 .appDialogSurface(
                     shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-                    elevation = 0.dp,
+                    
                 )
                 .navigationBarsPadding(),
         ) {

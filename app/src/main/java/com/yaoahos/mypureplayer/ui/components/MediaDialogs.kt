@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,7 +53,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -175,7 +175,7 @@ fun MediaActionSheet(
                     ActionDivider()
                     // 不区分「文件 / 文件夹」：长按的是哪个就隐藏哪个，行为一致，菜单也不堆两行
                     if (onHide != null) {
-                        ActionRow(Icons.Rounded.Lock, "隐藏到保险箱") { onDismiss(); onHide() }
+                        ActionRow(Icons.Rounded.Lock, "隐藏") { onDismiss(); onHide() }
                     }
                     if (onDelete != null) {
                         ActionRow(Icons.Rounded.DeleteOutline, "删除", destructive = true) {
@@ -190,7 +190,7 @@ fun MediaActionSheet(
 
 /**
  * 文件夹长按操作面板。
- * 直接平铺：添加到播放列表 / 信息 / 隐藏到保险箱 / 删除，不再套一层「移出文件夹」子页。
+ * 直接平铺：添加到播放列表 / 信息 / 隐藏 / 删除，不再套一层「移出文件夹」子页。
  * 不支持的操作传 null 即自动隐藏（网络共享只读，没有隐藏 / 删除）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -256,7 +256,7 @@ fun FolderActionSheet(
             if (onHide != null || onDelete != null) {
                 ActionDivider()
                 if (onHide != null) {
-                    ActionRow(Icons.Rounded.Lock, "隐藏到保险箱") { onDismiss(); onHide() }
+                    ActionRow(Icons.Rounded.Lock, "隐藏") { onDismiss(); onHide() }
                 }
                 if (onDelete != null) {
                     // 与视频菜单同一个词：两者做的都是"移入回收站"，不是永久删除
@@ -413,7 +413,7 @@ fun SelectionActionBar(
             // 不再去挤按钮间距——用户要收的是玻璃条本身，不是把按钮挪近。
             .widthIn(max = PageMetrics.DialogMaxWidth)
             .fillMaxWidth()
-            .appGlassSurface(shape = RoundedCornerShape(28.dp), strong = true, elevation = 4.dp)
+            .appGlassSurface(shape = RoundedCornerShape(28.dp), strong = true)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Row(
@@ -556,6 +556,9 @@ fun RenameDialog(
                     onValueChange = { text = it },
                     label = "文件名",
                     suffix = suffixSlot,
+                    // 保持单行隐藏式外观，但打开时把光标直接落末尾、末尾滚进可视区：
+                    // 长名称靠拖动光标手柄横跨整段文字才够得到末尾，手指到屏幕边缘就拖不动。
+                    initialCursorAtEnd = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
@@ -594,11 +597,9 @@ private fun locationOf(item: VideoItem): String = when (item.source) {
 fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
     val context = LocalContext.current
     fun formatTime(ms: Long): String = if (ms > 0) {
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+        Formats.formatDateTime(ms)
     } else "—"
     val modified = formatTime(item.dateModified)
-    val added = formatTime(item.dateAdded)
-
     AlertDialog(
         shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -636,10 +637,16 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                     "分辨率",
                     if (dimension != null) "${dimension.first} × ${dimension.second}" else "未知",
                 )
-                // 本地视频同时给出两个时间：媒体库收录时间（用户理解的「创建时间」）
-                // 与文件修改时间。SMB 只有服务器侧的 lastWriteTime，没有创建时间，
-                // 这一行就只显示修改时间，不拿 0 去伪装。
-                if (item.dateAdded > 0) InfoRow("创建时间", added)
+                // **只显示「修改时间」一行**，本地与网络一致。
+                //
+                // 调研主流同类项目：NextPlayer 的信息面板根本不放任何时间字段；
+                // VLC / 文件管理器给的是 mtime（修改时间）。这是唯一跨平台语义确定的时间：
+                //   · 创建时间（DATE_TAKEN / 容器 creation_time）：只有手机自拍的视频才填，
+                //     从电脑拷进来的电影大多是空的，显示「—」没有意义；
+                //   · 加入时间（DATE_ADDED）：是「媒体库什么时候收录」，不是片子本身的时间，
+                //     从电脑拷进来就全等于拷贝那天，对判断片源新旧毫无帮助 —— 用户说的
+                //     「本地视频不要显示加入时间」正是这个原因。
+                // 删掉这两行后，信息面板也不再需要后台解析容器日期那一整套代码。
                 InfoRow("修改时间", modified)
                 InfoRow(
                     "来源",
@@ -708,9 +715,52 @@ fun DirPickerDialog(
     candidates: List<File>,
     onDismiss: () -> Unit,
     onPick: (File) -> Unit,
+    /** 源视频所在目录：原地复制/移动没有意义，该目录禁止选为目标。 */
+    blockedDir: File? = null,
 ) {
+    // 系统能稳定读写的目录最底层就是 /storage/emulated/0（Environment 的外部存储根）。
+    // 再往上走到 /storage/emulated 或 / 既列不出东西、也无权操作，返回到这就该停。
+    val root = remember { Environment.getExternalStorageDirectory() }
     var current by remember {
-        mutableStateOf(candidates.firstOrNull()?.parentFile ?: Environment.getExternalStorageDirectory())
+        mutableStateOf(
+            // 默认落在源目录的上一层：一进来就停在源目录、确认按钮是灰的，
+            // 用户不知道为什么；退一层后目录树与确认态都自然。
+            (
+                candidates.firstOrNull()?.parentFile
+                    ?.takeIf {
+                        it.absolutePath.startsWith(root.absolutePath) &&
+                            it.absolutePath != blockedDir?.absolutePath
+                    }
+                    ?: blockedDir?.parentFile
+                        ?.takeIf { it.absolutePath.startsWith(root.absolutePath) }
+                    ?: root
+                )
+        )
+    }
+    // 只比较规范化路径：/sdcard/DCIM 与 /storage/emulated/0/DCIM 是同一个目录。
+    val blockedPath = remember(blockedDir) {
+        runCatching { blockedDir?.canonicalPath }.getOrNull() ?: blockedDir?.absolutePath
+    }
+    fun isBlocked(dir: File): Boolean {
+        val path = runCatching { dir.canonicalPath }.getOrNull() ?: dir.absolutePath
+        return blockedPath != null && path == blockedPath
+    }
+    // 面包屑：从根到当前目录逐级可点，点任一级直接切过去，不必连按返回。
+    val crumbs = remember(current, root) {
+        val rootPath = root.absolutePath.trimEnd('/')
+        val absolute = current.absolutePath
+        if (!absolute.startsWith(rootPath)) {
+            listOf(current)
+        } else {
+            val chain = mutableListOf(root)
+            var path = root
+            absolute.removePrefix(rootPath).trim('/').split('/').filter { it.isNotBlank() }
+                .forEach { segment ->
+                    path = File(path, segment)
+                    chain.add(path)
+                }
+            chain.toList()
+        }
     }
     var dirs by remember { mutableStateOf<List<File>>(emptyList()) }
 
@@ -734,32 +784,62 @@ fun DirPickerDialog(
         title = { Text(title) },
         text = {
             Column {
-                Text(
-                    current.absolutePath,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    crumbs.forEachIndexed { index, file ->
+                        if (index > 0) {
+                            Text(
+                                " › ",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = if (index == 0) "内部存储" else file.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (file.absolutePath == current.absolutePath) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            modifier = Modifier
+                                .glassPressable(radius = 8.dp, role = Role.Button) { current = file }
+                                .padding(horizontal = 2.dp, vertical = 4.dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                    item {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .glassPressable(radius = 12.dp, role = Role.Button) {
-                                    current.parentFile?.let { current = it }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Rounded.ArrowUpward,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.size(10.dp))
-                            Text("上级目录", style = MaterialTheme.typography.bodyMedium)
+                    // 已经站在权限根目录时不再画「上级目录」：再点只会去无权访问的
+                    // /storage/emulated，列表空、按钮还没意义。
+                    if (current.absolutePath != root.absolutePath) {
+                        item {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .glassPressable(radius = 12.dp, role = Role.Button) {
+                                        current.parentFile?.let { parent ->
+                                            if (parent.absolutePath.startsWith(root.absolutePath)) {
+                                                current = parent
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ArrowUpward,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.size(10.dp))
+                                Text("上级目录", style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                     items(dirs, key = { it.absolutePath }) { dir ->
@@ -782,19 +862,28 @@ fun DirPickerDialog(
                         }
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "点击文件夹进入子目录，选好后点击「选择此目录」。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                // 目录树与「选择此目录」按钮本身就能看懂，不再写一行操作说明。
             }
         },
         confirmButton = {
+            // 停在源目录时提交等于原地复制/移动：无意义且会让文件「消失一下又回来」。
+            // 这里连文字一起置灰（GlassDialogButton 的禁用态只压暗填充和边框，文字仍走
+            // tone 的强调色；不显式覆盖就会看着像可点）。用户想进它的子目录仍可点列表下钻。
+            val blocked = isBlocked(current)
             GlassDialogButton(
                 onClick = { onPick(current) },
+                enabled = !blocked,
                 tone = GlassButtonTone.Accent,
-            ) { Text("选择此目录") }
+            ) {
+                Text(
+                    "选择此目录",
+                    color = if (blocked) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                    } else {
+                        androidx.compose.ui.graphics.Color.Unspecified
+                    },
+                )
+            }
         },
         dismissButton = { GlassDialogButton(onClick = onDismiss) { Text("取消") } },
     )
@@ -896,7 +985,6 @@ fun GlassChoiceRow(
                     Modifier
                         .appGlassSurface(
                             shape,
-                            elevation = 1.dp,
                             tinted = selected,
                             // 弹窗面板是一块比页面深的淡色玻璃，选项条必须反过来更亮才数得清
                             fillOverride = glass.dialogItem,

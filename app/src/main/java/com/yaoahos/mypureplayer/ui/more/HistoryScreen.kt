@@ -105,6 +105,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.yaoahos.mypureplayer.ui.openPlayer
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import com.yaoahos.mypureplayer.ui.components.VideoGridCard
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -133,8 +138,22 @@ fun HistoryScreen(navController: NavHostController) {
     var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
     var historySort by rememberSaveable { mutableStateOf(SortKey.DATE) }
     var historyAscending by rememberSaveable { mutableStateOf(false) }
+    // 网格 / 列表切换：历史页此前只有列表，用户要求补上。
+    // 初值从 settings 读（冷启动 rememberSaveable 会丢），与其它六个页面同一套做法。
+    val appSettings by Graph.settings.settings.collectAsStateWithLifecycle(
+        initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
+    )
+    var historyGrid by rememberSaveable { mutableStateOf(false) }
+    // 冷启动 rememberSaveable 是空的，设置到达后同步一次；之后由用户操作驱动。
+    LaunchedEffect(appSettings.historyGrid, appSettings.historySort, appSettings.historyAscending) {
+        historyGrid = appSettings.historyGrid
+        historySort = runCatching { SortKey.valueOf(appSettings.historySort) }.getOrDefault(SortKey.DATE)
+        historyAscending = appSettings.historyAscending
+    }
     // 打开面板时的排序快照，「取消」按它回滚（面板里的每次点选都会实时改列表）
-    var sortDraft by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
+    // 打开面板时的快照（排列 + 排序键 + 方向）；取消 / 遮罩 / 返回键按它回滚。
+    // 缺了这一步就会出现「没点确定也生效了」——预览改的是真状态，不回滚就等于保存。
+    var sortDraft by remember { mutableStateOf<Triple<Boolean, SortKey, Boolean>?>(null) }
     val selectedEntries = remember(history, selection.ids) {
         history.filter { selection.contains(it.id.toString()) }
     }
@@ -192,9 +211,9 @@ fun HistoryScreen(navController: NavHostController) {
             PageTopBar(
                 title = if (selection.active) "已选择 ${selection.count} 条" else "历史记录",
                 subtitle = when {
-                    selection.active -> "点击勾选或取消 · 右上角可全选"
+                    selection.active -> null
                     query.isNotBlank() -> "找到 ${shown.size} 条记录"
-                    else -> "点击继续上次观看的位置"
+                    else -> null
                 },
                 onBack = {
                     if (selection.active) {
@@ -217,21 +236,20 @@ fun HistoryScreen(navController: NavHostController) {
                                 contentDescription = if (allSelected) "取消全选" else "全选",
                             )
                         }
-                    } else {
+                    } else if (history.isNotEmpty()) {
+                        // 没有记录时搜索/排序/清空都没有对象，右上角只留返回键。
                         IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
-                        if (history.isNotEmpty()) {
-                            IconButton(onClick = {
-                                // 记下打开面板前的排序，点「取消」按它回滚（预览已经改过列表）
-                                sortDraft = historySort to historyAscending
-                                sortSheetOpen = true
-                            }) {
-                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
-                            }
-                            IconButton(onClick = { clearConfirm = true }) {
-                                Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空历史")
-                            }
+                        IconButton(onClick = {
+                            // 打开面板时记快照：点取消 / 点遮罩 / 返回键都要按它回滚
+                            sortDraft = Triple(historyGrid, historySort, historyAscending)
+                            sortSheetOpen = true
+                        }) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        }
+                        IconButton(onClick = { clearConfirm = true }) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空历史")
                         }
                     }
                 },
@@ -371,12 +389,45 @@ fun HistoryScreen(navController: NavHostController) {
                     EmptyState(
                         icon = if (query.isNotBlank()) Icons.Rounded.Search else Icons.Rounded.History,
                         title = if (query.isNotBlank()) "没有匹配的内容" else "还没有观看记录",
-                        message = if (query.isNotBlank()) {
-                            "换个关键词试试。"
-                        } else {
-                            "播放过的视频会出现在这里，下次可以从上次的位置继续。"
-                        },
                     )
+                }
+            } else if (historyGrid) {
+                // 网格：与本地 / 回收站 / 保险箱同一套列宽与间距，
+                // 卡片直接复用 VideoGridCard（历史条目转成 VideoItem 视图模型），
+                // 进度条传观看进度，与列表行显示的信息一致。
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = PageMetrics.HPad,
+                        end = PageMetrics.HPad,
+                        top = 4.dp,
+                        bottom = 24.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(shown, key = { it.id }) { entry ->
+                        val item = remember(entry) { entry.toStub() }
+                        VideoGridCard(
+                            item = item,
+                            onClick = {
+                                if (selection.active) {
+                                    selection.toggle(entry.id.toString())
+                                } else {
+                                    flashClick { resume(navController, scope, entry, settings.resumePlayback) }
+                                }
+                            },
+                            onLongClick = { selection.enter(entry.id.toString()) },
+                            progress = run {
+                                val total = entry.durationMs
+                                val pos = entry.positionMs
+                                if (total > 0L && pos > 0L) (pos.toFloat() / total).coerceIn(0f, 1f) else null
+                            },
+                            selected = selection.contains(entry.id.toString()),
+                            selecting = selection.active,
+                        )
+                    }
                 }
             } else {
                 LazyColumn(
@@ -434,23 +485,33 @@ fun HistoryScreen(navController: NavHostController) {
         // 面板本身与其它页共用，排序方式与升降序保持一致的四项。
         SortLayoutSheet(
             onDismiss = {
-                sortSheetOpen = false
-                sortDraft?.let { (key, asc) -> historySort = key; historyAscending = asc }
+                // 取消 / 点遮罩 / 返回键：按打开面板时的快照回滚。
+                // 之前这里只写了 sortSheetOpen = false —— 预览已经改了真状态，
+                // 不回滚就等于"没点确定也保存了"（用户报的就是这个）。
+                sortDraft?.let { (grid, key, asc) ->
+                    historyGrid = grid
+                    historySort = key
+                    historyAscending = asc
+                }
                 sortDraft = null
+                sortSheetOpen = false
             },
-            initialGrid = false,
+            initialGrid = historyGrid,
             initialSort = historySort,
             initialAscending = historyAscending,
             entries = listOf(SortKey.NAME, SortKey.DATE, SortKey.DURATION, SortKey.SIZE),
-            showLayout = false,
-            onApply = { _, key, asc ->
+            showLayout = true,
+            onApply = { grid, key, asc ->
+                historyGrid = grid
                 historySort = key
                 historyAscending = asc
                 sortDraft = null
                 sortSheetOpen = false
+                scope.launchUi { Graph.settings.setHistoryLayout(grid, key.name, asc) }
             },
             // 预览：每次点选立刻重排列表，与其它页一致（确定之后才写回设置）。
-            onPreview = { _, key, asc ->
+            onPreview = { grid, key, asc ->
+                historyGrid = grid
                 historySort = key
                 historyAscending = asc
             },
@@ -601,6 +662,7 @@ private fun HistoryEntry.toStub(): VideoItem = VideoItem(
     width = width,
     height = height,
     dateModified = dateModified,
+    dateTaken = dateTaken,
     localPath = localPath,
 )
 
@@ -626,6 +688,7 @@ private suspend fun HistoryEntry.fullItem(): VideoItem {
         height = base.height.takeIf { it > 0 } ?: fresh.height,
         folderName = base.folderName.ifBlank { fresh.folderName },
         dateModified = base.dateModified.takeIf { it > 0 } ?: fresh.dateModified,
+        dateTaken = base.dateTaken.takeIf { it > 0 } ?: fresh.dateTaken,
     )
 }
 

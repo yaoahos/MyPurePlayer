@@ -416,7 +416,19 @@ class MainActivity : FragmentActivity() {
                     localPath = if (scheme == "file") data.path else null,
                 )
             }
-            Playback.playChecked(listOf(item), 0)
+            // 外部应用发起的播放：**临时播放**，不写「正在播放」、也不留历史记录。
+            //
+            // 用户从文件管理器点一个视频「用本软件打开」，本意是"这一次看看"，
+            // 不是"把它加进我的媒体库"。留下记录会污染正在播放列表与历史（尤其
+            // 从别的应用反复预览几个片段后，历史里多出一串陌生文件）。
+            // ephemeral 在 Playback 里还有第二个作用：`persistQueue` 直接返回，
+            // 队列也不会落盘。
+            //
+            // 同时置标记让导航层先清内层页（见 AppNav 对 openPlayerSignal 的处理）：
+            // 否则「保险箱页 → 切到别的应用（上锁）→ 那边点视频播放」会把播放页
+            // 叠在仍在栈顶的保险箱页上，那页的锁定验证面板会和播放页抢屏幕。
+            Playback.markOpenFromExternal()
+            Playback.playChecked(listOf(item), 0, ephemeral = true)
         }
     }
 

@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.selection.toggleable
@@ -425,7 +426,7 @@ fun Modifier.glassPageBackground(): Modifier {
 @Composable
 fun Modifier.appDialogSurface(
     shape: Shape = RoundedCornerShape(26.dp),
-    elevation: Dp = 8.dp,
+    // elevation 已删除：同 appGlassSurface，投影改纯填充后参数失效（2026-12-09 清理）
 ): Modifier {
     val cs = MaterialTheme.colorScheme
     val dark = cs.isDarkScheme()
@@ -455,23 +456,24 @@ fun Modifier.appDialogSurface(
     val tile = androidx.compose.runtime.remember(top, bottom, topLight) {
         renderDialogBackdrop(top, bottom, topLight)
     }
+    // **不用 shadow / clip**（2026-12-09 改）。
+    //
+    // 原实现是 shadow → clip → drawBehind 三段：
+    //   · shadow 让每个弹窗节点分配一个离屏模糊层（本机实测约 7ms/层）；
+    //   · clip 再分配一个 graphicsLayer，整块内容离屏渲染。
+    // 两段都是「每次弹窗打开/重组都要新建图层」的成本 —— 面板一滑出来就掉帧。
+    // 更糟的是它自己造成的视觉问题：「投影的轮廓与模糊会被半透明的片体透出来，
+    // 在片体内侧形成一圈边界笔直的暗色带，上薄下厚」—— 用户两次报的
+    // 「顶栏区域能看到底部分界线」「玻璃条里多出来的一块直角矩形」就是它。
+    //
+    // 改成与卡片同一套正解：drawOutline(BitmapFillBrush)，纯 GPU 填充、
+    // 不建图层、不裁离屏，形状与渐变完全一致。层次交给下方那条 border 表达。
     return this
-        .shadow(
-            elevation = elevation,
-            shape = shape,
-            ambientColor = Color.Black.copy(alpha = 0.12f),
-            spotColor = Color.Black.copy(alpha = 0.18f),
-        )
-        .clip(shape)
-        .drawBehind {
-            drawImage(
-                image = tile,
-                dstSize = androidx.compose.ui.unit.IntSize(
-                    size.width.toInt().coerceAtLeast(1),
-                    size.height.toInt().coerceAtLeast(1),
-                ),
-                filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
-            )
+        .drawWithCache {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            val path = Path().apply { addOutline(outline) }
+            val brush = BitmapFillBrush(tile.asAndroidBitmap())
+            onDrawBehind { drawPath(path, brush) }
         }
         .border(
             width = 1.dp,
@@ -504,7 +506,7 @@ fun Modifier.alertDialogGlassSurface(
     // 注意：这里**不能**关掉窗口 dim。AlertDialog 没有自绘遮罩，全靠窗口 dim 压暗页面；
     // 关掉它页面会一动不动，弹窗像贴纸一样浮着。只有「窗口 dim + 自绘遮罩」叠两层的
     // 自绘 Dialog（GlassChoiceDialog / 更新框 / 保险箱解锁）才需要关窗口那一层。
-    return appDialogSurface(shape, elevation = 0.dp)
+    return appDialogSurface(shape)
 }
 
 /**
@@ -626,7 +628,11 @@ internal class BitmapFillBrush(private val bitmap: android.graphics.Bitmap) :
 fun Modifier.appGlassSurface(
     shape: Shape = RoundedCornerShape(20.dp),
     strong: Boolean = false,
-    elevation: Dp = 2.dp,
+    /**
+     * 已删除的 `elevation` 参数：这个 modifier 以前用 `Modifier.shadow` 画投影，
+     * 后来为了视觉与帧率都改成 drawPath 纯填充，投影就没有任何实现只剩参数声明。
+     * 留着它等于给 16 个调用点传一堆不生效的值 —— 2026-12-09 清理。
+     */
     tinted: Boolean = false,
     /**
      * 显式指定面色：动作按钮用更深一档的 [AppGlassColors.fab]；
@@ -1010,31 +1016,38 @@ fun GlassDialogButton(
         GlassButtonTone.Neutral -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
         GlassButtonTone.Danger -> MaterialTheme.colorScheme.error.copy(alpha = 0.48f)
     }
-    Button(
-        onClick = onClick,
-        enabled = enabled,
+    // **不用 M3 Button**（2026-12-09 改）：Button 自带圆形 ripple，按下去的扩散边界
+    // 是圆/矩形，与这里 14dp 的玻璃圆角不是一套形状 —— 用户看到的「选中效果与按钮
+    // 形状不一致」就是这个。全站其它玻璃按钮都走 glassPressable（自绘**同圆角**淡片、
+    // 不建离屏层），这里漏了，现在统一过去。
+    //
+    // 用 Row + glassPressable 复刻 Button 的尺寸与内容排版（minHeight 40dp、水平垂直居中、
+    // 内容色通过 LocalContentColor 下发，调用方的 Text 不用自己写颜色）。
+    androidx.compose.foundation.layout.Row(
         modifier = modifier
             .appGlassSurface(
                 shape = shape,
-                elevation = 1.dp,
                 fillOverride = if (enabled) buttonFill else glass.panelStrong,
             )
             .border(
                 width = 1.dp,
                 color = if (enabled) borderColor else borderColor.copy(alpha = 0.18f),
                 shape = shape,
-            ),
-        shape = shape,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = Color.Transparent,
-            disabledContainerColor = Color.Transparent,
-            contentColor = contentColor,
-            disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-        elevation = null,
-        content = content,
-    )
+            )
+            .defaultMinSize(minHeight = 40.dp)
+            .glassPressable(
+                enabled = enabled,
+                radius = 14.dp,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+    ) {
+        androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides contentColor) {
+            content()
+        }
+    }
 }
 
 /**

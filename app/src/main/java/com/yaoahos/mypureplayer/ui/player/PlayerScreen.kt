@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -686,28 +687,64 @@ fun PlayerScreen(navController: NavHostController) {
     val abRange by Playback.abRepeat.collectAsStateWithLifecycle()
     val subtitleShift by Playback.subtitleShiftMs.collectAsStateWithLifecycle()
 
+
     /**
-     * 起播就失败：不在播放页留一块黑屏 + 「重试」，直接退回上一页再弹窗。
+     * 顶栏标题 / 进度条显示用的条目与时长：**跟随画面就绪，不跟随 state 立刻换**。
      *
-     * 预检只能拦「文件没了 / 账号错了 / 配置不覆盖」这些不用解码就能知道的原因；
-     * 文件在、权限也有，但封装损坏、编码不支持、服务器读一半断流，只有真正起播才发现。
-     * 这时用户已经在播放页了，留在原地等于让他自己按下返回 —— 现在替他做掉。
+     * 切上一个/下一个时，`_state.item` 立刻换成新条目，而 SurfaceView 上还是上一集的
+     * 最后一帧（新的一条要解码出首帧才覆盖）。这几十到几百毫秒里，标题和进度条已经
+     * 是新片的、画面还是旧片 —— 用户感知就是「信息跳了、画面没跳」。
      *
-     * [everPlayed] 只认「真的出过画面」：播到一半断流的属于另一类问题（可以重试、
-     * 可以换清晰度），那种仍然留在播放页，不能把用户直接踢出去。
+     * 修法是让这两处**一起等**：`preparing` 期间保持旧条目的标题和进度，首帧到达
+     * （preparing 落回 false）再一次性切换。画面与文字因此始终描述同一条视频。
+     *
+     * 注意 progress 不能用旧值：那会让进度条停在上一集的位置不动。这里只在
+     * `preparing && 条目已变` 的窗口内冻结显示，其余时刻一律直接用实时值。
      */
-    var everPlayed by remember { mutableStateOf(false) }
-    LaunchedEffect(state.playing) {
-        if (state.playing) everPlayed = true
+    var shownItem by remember { mutableStateOf(state.item) }
+    var shownDuration by remember { mutableStateOf(state.durationMs) }
+    /**
+     * 换片窗口内冻结的进度位置。
+     *
+     * **不能等到 LaunchedEffect 里才取**：上一版就是那样写的，结果 `state.item` 一换成
+     * 新条目、`playbackPosition` 就被 Playback 清成 0，effect 取到的是 0 —— 用户看到的
+     * 正是「标题和加载动画还停在旧片，进度条却提前清零了」。
+     *
+     * 正解是**平时持续跟着走**：只要不在换片窗口，每一帧都把当前位置记下来；
+     * 一旦进入换片窗口（item 变了且 preparing），就停止更新，定格在切换前最后一帧。
+     * 这样标题、加载动画、进度条三者一起等首帧，切换瞬间再一起动。
+     */
+    var frozenPosition by remember { mutableStateOf(0L) }
+    val switching = state.preparing && state.item?.id != shownItem?.id
+    if (!switching) frozenPosition = playbackPosition.value
+    LaunchedEffect(state.item?.id, state.preparing) {
+        // 没有在换片窗口里（或本来就是同一条）就直接对齐
+        if (!state.preparing || shownItem?.id == state.item?.id) {
+            shownItem = state.item
+            shownDuration = state.durationMs
+        }
     }
+    // 播放失败的两种展示方式，按**错误发生的时间点**分流（用户 2026-12-09 明确要求）：
+    //
+    //  - 起播前就能确定的（文件不存在、没有读取权限）→ 退回上一页 + 弹窗。
+    //    这类"点之前就知道打不开"，让用户先进播放页黑一下再看到一行字、再自己退回，
+    //    体验像闪退。Playback 用 [PlayerUiState.errorPreflight] 标出这一档。
+    //  - 加载/播放过程中才暴露的（解码器、格式、断流、超时）→ 留在播放页错误态 + 重试。
+    //
+    // 之前一刀切成"全部留在播放页"，把第一条也塞进去了 —— 用户随即指出
+    // 「视频文件不存在为什么也在播放界面报错」。
     LaunchedEffect(state.error) {
         val err = state.error ?: return@LaunchedEffect
-        if (everPlayed) return@LaunchedEffect
+        if (!state.errorPreflight) return@LaunchedEffect
+        // 先退出再弹：提示挂在还在淡出的播放页上，看起来就是"播放页里弹框 + 一起消失"。
+        // 等 320ms 让 pop 转场走完，用户只看到「回到列表 + 一条稳稳的弹窗」。
+        if (navController.previousBackStackEntry != null) {
+            navController.popBackStack()
+            kotlinx.coroutines.delay(320L)
+        }
         Alerts.error(err, Alerts.Title.PLAYBACK)
-        // 只有确实存在上一页时才退：从通知 / 外部 Intent 直接打开的播放页，
-        // 退出去等于把整个应用关掉，那种情况留在原地由错误态接手
-        if (navController.previousBackStackEntry != null) navController.popBackStack()
     }
+    // currentEverPlayed / playedIds 保留：其它逻辑（如错误态是否显示重试）仍可能用到。
 
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -1966,7 +2003,9 @@ fun PlayerScreen(navController: NavHostController) {
                     // 与右上角按钮抢空间，这里只保留文件名本身。
                     Column(Modifier.weight(1f)) {
                         Text(
-                            state.item?.title ?: "未在播放",
+                            // 用 shownItem：换片窗口内保持上一条的标题，等首帧出来再换
+                            // （理由见 shownItem 的声明处）
+                            shownItem?.title ?: "未在播放",
                             color = Color.White,
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
@@ -2013,11 +2052,17 @@ fun PlayerScreen(navController: NavHostController) {
             // 时长三路兜底：内核已解析 → 列表项自带 → 抽帧时落盘的缓存。
             // 网络视频起播时内核还没解析出容器长度（SMB 首包要等），后面两路能先把
             // 总时长填上，用户就不会在"正在加载"的那几秒里一直看到 --:--。
-            val duration = state.durationMs.takeIf { it > 0L }
-                ?: state.item?.let { com.yaoahos.mypureplayer.media.Thumbnails.displayDuration(it) }
+            //
+            // durationMs 用 shownDuration（跟随画面就绪切换）：换集时若立刻换成新片的
+            // 长度，分母变了、分子还是旧片的位置，进度条会先跳一下再回来。
+            val duration = shownDuration.takeIf { it > 0L }
+                ?: shownItem?.let { com.yaoahos.mypureplayer.media.Thumbnails.displayDuration(it) }
                 ?: 0L
             val durationReady = duration > 0L
-            val currentPosition = playbackPosition.value
+            // 换片窗口内用冻结值（切换前最后一帧的位置），与标题、加载动画一起等首帧；
+            // switching 的定义见文件上方 shownItem 处。
+            val livePosition = playbackPosition.value
+            val currentPosition = if (switching) frozenPosition else livePosition
             val fraction = scrubbing ?: if (durationReady) (currentPosition.toFloat() / duration) else 0f
             val shownPosition = scrubbing?.let { (it * duration).toLong() } ?: currentPosition
 
@@ -2313,9 +2358,8 @@ fun PlayerScreen(navController: NavHostController) {
     PlayerPopupCard(visible = showBarMore, onDismiss = { showBarMore = false }, width = 252.dp) {
         GlassPanelHeader(
             title = "更多",
-            // 原来那句「未显示在控制条上的按钮都在这里」只解释了内容，没告诉人怎么用；
-            // 这里直接说动作 —— 面板里现在可以拖动排序
-            subtitle = "长按拖动可调整顺序",
+            // 面板里就是控制条放不下的按钮，操作方式一看便知，不再写副标题说明。
+            subtitle = null,
             onClose = { showBarMore = false },
             compact = true,
         )
@@ -2381,8 +2425,8 @@ fun PlayerScreen(navController: NavHostController) {
     PlayerPopupCard(visible = showBarEditor, onDismiss = { showBarEditor = false }, width = 300.dp) {
         GlassPanelHeader(
             title = "编辑控制栏",
-            // 精简过：原来两行说明把「在哪拖、点哪里换栏」各说一遍，还和每段的副标题重复
-            subtitle = "长按拖动排序，每行可切换栏位",
+            // 拖动/切换的操作说明一律不写：按钮长什么样就能看出怎么用。
+            subtitle = null,
             onClose = { showBarEditor = false },
             compact = true,
         )
@@ -2888,12 +2932,15 @@ private fun InfoSheetBody(
                 color = glass.onGlass,
             )
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            if (copied) "已复制到剪贴板" else "点击地址可复制",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (copied) glass.accent else glass.onGlassSecondary,
-        )
+        // 只留复制后的反馈；「点击地址可复制」这类操作说明一律不写，点一下就知道。
+        if (copied) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "已复制到剪贴板",
+                style = MaterialTheme.typography.labelSmall,
+                color = glass.accent,
+            )
+        }
     }
 }
 
@@ -3854,14 +3901,27 @@ private fun QueueSheet(
         // 标题样式与其余浮层完全一致（GlassPanelHeader），不再各写各的
         GlassPanelHeader(
             title = "播放列表",
-            subtitle = "共 ${queueItems.size} 个视频 · 点击切换",
+            subtitle = "共 ${queueItems.size} 个视频",
             onClose = onDismiss,
             inset = 8.dp,
         )
         Spacer(Modifier.height(8.dp))
         // 播放顺序已独立到控制条按钮，播放列表只负责列视频，两者互不嵌套。
+        //
+        // **打开时滚到正在播的那一条**：面板固定从第 0 项开始渲染，一集连着一集看时
+        // 当前条目可能在几十项之后，用户得手动翻半天才找得到（他说的「打开播放列表
+        // 不在正在播放的视频位置，还需要手动去翻」）。这里在首次组合时就定位过去，
+        // 并且不带动画 —— 面板刚滑进来，列表同时滚动看起来像两段动画打架。
+        val listState = rememberLazyListState()
+        LaunchedEffect(queueItems.size, currentIndex) {
+            if (currentIndex >= 0 && currentIndex < queueItems.size) {
+                // 往上留两条：选中项贴着面板顶边时看不出上下文
+                listState.scrollToItem((currentIndex - 2).coerceAtLeast(0))
+            }
+        }
         LazyColumn(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            state = listState,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(queueItems.size, key = { queueItems[it].id }) { index ->

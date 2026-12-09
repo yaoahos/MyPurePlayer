@@ -76,6 +76,7 @@ import com.yaoahos.mypureplayer.media.Thumbnails
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.material3.CircularProgressIndicator
 
 /**
  * 会立刻跳页/播放的卡片专用点击包装。
@@ -477,7 +478,7 @@ fun Modifier.selectionCardOutline(
     val base = appGlassSurface(
         shape = shape,
         tinted = marked,
-        elevation = if (marked) 1.dp else 3.dp,
+
     ).glassPressOverlay(pressed, shape, foreground = true)
     val outlined = base.border(
         width = if (marked) 2.dp else 1.dp,
@@ -521,7 +522,7 @@ fun Modifier.mediaCardOutline(
     val base = appGlassSurface(
         shape = shape,
         tinted = selected,
-        elevation = if (selected) 1.dp else 3.dp,
+
     ).glassPressOverlay(pressed, shape, foreground = true)
     if (!selected) return base
     return base.drawBehind {
@@ -1171,6 +1172,14 @@ fun MediaFolderGridCard(
     selecting: Boolean = false,
     /** 这个目录里装着最近播放过的那一条：标题跟着上色，逐级退出去也能顺着找到 */
     lastPlayed: Boolean = false,
+    /**
+     * 正在对这个目录做首次预检（`SmbClient.list` 还没回来）。
+     *
+     * 没有它的时候，点文件夹到真正跳进去之间可能好几秒（NAS 慢/DLNA 目录深），
+     * 而界面**一点反馈都没有** —— 就是用户说的「点击没反应」。
+     * 预检是网络 I/O，压不下去，但必须让用户看见在动。
+     */
+    pending: Boolean = false,
 
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1219,6 +1228,21 @@ fun MediaFolderGridCard(
                     .fillMaxHeight()
                     .padding(top = 8.dp, bottom = 2.dp),
             )
+            // 预检中：图标压半透明底 + 转圈。盖在图标上、不占额外布局，尺寸不跳动。
+            if (pending) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(26.dp),
+                        strokeWidth = 2.5.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(6.dp))
         }
         Column(
@@ -1281,6 +1305,8 @@ fun MediaFolderRow(
     showSubtitle: Boolean = false,
     /** 这个目录里装着最近播放过的那一条：标题跟着上色 */
     lastPlayed: Boolean = false,
+    /** 正在对这个目录做首次预检：图位压半透明底 + 转圈（与宫格卡片同一套反馈） */
+    pending: Boolean = false,
 
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1309,6 +1335,21 @@ fun MediaFolderRow(
             contentAlignment = Alignment.Center,
         ) {
             FolderArtwork(Modifier.width(84.dp))
+            // 预检中：盖在图标上的半透明底 + 转圈，尺寸不跳动
+            if (pending) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
         }
         // 列表行只保留单行标题：与左侧图标严格垂直居中齐平。
@@ -1386,7 +1427,8 @@ fun SearchField(
 fun EmptyState(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
-    message: String,
+    // 默认只留图标 + 标题：各页空白态不再塞操作说明；message 仅用于错误正文等诊断信息。
+    message: String = "",
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1415,13 +1457,15 @@ fun EmptyState(
         }
         Spacer(Modifier.height(18.dp))
         Text(title, style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        )
+        if (message.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+        }
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(20.dp))
             // 全站按钮 2026-11-25 已统一为玻璃；这里原来是 M3 的 FilledTonalButton

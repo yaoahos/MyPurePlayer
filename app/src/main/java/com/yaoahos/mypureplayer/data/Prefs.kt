@@ -138,6 +138,10 @@ data class AppSettings(
     val vaultGrid: Boolean = true,
     val vaultSort: String = "DATE",
     val vaultAscending: Boolean = false,
+    /** 历史记录的排列方式（持久化；排序方向固定"最近播放优先"，由 SortKey.DATE 表达） */
+    val historyGrid: Boolean = false,
+    val historySort: String = "DATE",
+    val historyAscending: Boolean = false,
     /** 播放列表详情页的排列方式（持久化；列表顺序本身另存于播放列表数据） */
     val playlistGrid: Boolean = false,
     /** 播放列表详情页的排序键；与其它列表页同一套 [SortKey] 名字 */
@@ -290,6 +294,9 @@ class SettingsRepo(private val context: Context) {
         val vaultGrid = booleanPreferencesKey("vault_grid")
         val vaultSort = stringPreferencesKey("vault_sort")
         val vaultAscending = booleanPreferencesKey("vault_ascending")
+        val historyGrid = booleanPreferencesKey("history_grid")
+        val historySort = stringPreferencesKey("history_sort")
+        val historyAscending = booleanPreferencesKey("history_ascending")
         val playlistGrid = booleanPreferencesKey("playlist_grid")
         val playlistSort = stringPreferencesKey("playlist_sort")
         val playlistAscending = booleanPreferencesKey("playlist_ascending")
@@ -364,6 +371,9 @@ class SettingsRepo(private val context: Context) {
             vaultGrid = prefs[Keys.vaultGrid] ?: true,
             vaultSort = prefs[Keys.vaultSort] ?: "DATE",
             vaultAscending = prefs[Keys.vaultAscending] ?: false,
+            historyGrid = prefs[Keys.historyGrid] ?: false,
+            historySort = prefs[Keys.historySort] ?: "DATE",
+            historyAscending = prefs[Keys.historyAscending] ?: false,
             playlistGrid = prefs[Keys.playlistGrid] ?: false,
         playlistSort = prefs[Keys.playlistSort] ?: "DATE",
         playlistAscending = prefs[Keys.playlistAscending] ?: true,
@@ -638,6 +648,14 @@ class SettingsRepo(private val context: Context) {
             it[Keys.vaultGrid] = grid
             it[Keys.vaultSort] = sort
             it[Keys.vaultAscending] = ascending
+        }
+    }
+
+    suspend fun setHistoryLayout(grid: Boolean, sort: String, ascending: Boolean) {
+        context.settingsDataStore.edit {
+            it[Keys.historyGrid] = grid
+            it[Keys.historySort] = sort
+            it[Keys.historyAscending] = ascending
         }
     }
 

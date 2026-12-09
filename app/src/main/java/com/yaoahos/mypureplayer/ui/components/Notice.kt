@@ -169,27 +169,18 @@ object Notice {
         // 只关掉「还在显示的那一条」，避免旧提示的超时把新提示顶掉
         _message.value?.takeIf { it.id == id }?.let { _message.value = null }
     }
-}
 
-/**
- * 就地结果：留在面板里直到下一次操作，不自动消失。
- *
- * 目前只用于 SMB 编辑面板：底部面板是独立窗口，会盖住顶部提示条，测试结果与
- * 表单校验必须留在输入框下方。其余页面的即时校验、连接测试、保存结果一律走
- * [Notice]，同类操作不因所在页面不同而换通道。
- */
-@Composable
-fun InlineResult(
-    text: String,
-    ok: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    Text(
-        text,
-        style = MaterialTheme.typography.bodySmall,
-        color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-        modifier = modifier,
-    )
+    /**
+     * 切换页面时撤掉当前提示：上一条消息说的是上一个页面里做的事，
+     * 留到新页面会让人以为新页面也出了同样的问题（用户 2026-12-09 要求）。
+     *
+     * 同时清掉去重记录，保证新页面紧接着发的同文案提示不会被 1.2 秒窗口吞掉。
+     */
+    fun clear() {
+        _message.value = null
+        lastShown.set(null)
+        lastShownAt.set(0L)
+    }
 }
 
 /**

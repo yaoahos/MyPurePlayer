@@ -1,6 +1,7 @@
 package com.yaoahos.mypureplayer.ui.more
 
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
+import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.activity.compose.BackHandler
@@ -79,6 +80,7 @@ import com.yaoahos.mypureplayer.ui.components.InfoRow
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.NoticeHost
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
@@ -137,7 +139,7 @@ fun StreamsScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedStreams.size} 项",
-                    subtitle = "点击勾选或取消 · 右上角可全选",
+                    subtitle = null,
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -179,19 +181,8 @@ fun StreamsScreen(navController: NavHostController) {
                             if (soloStream != null) { editorTarget = soloStream; editorOpen = true }
                             selection.exit()
                         },
-                        // 复制「整条地址条目」：名称加「-副本」，地址原样带走。
-                        // 用于同一地址配多份备注/多套参数（原来那个「复制链接」只把 URL 放剪贴板，
-                        // 与条目本身无关，已随本次调整去掉）。
-                        SelectionAction(Icons.Rounded.FileCopy, "创建副本", enabled = canAct) {
-                            val targets = selectedStreams.toList()
-                            scope.launch {
-                                targets.forEach { Graph.streams.add(name = "${it.name}-副本", url = it.url) }
-                                Notice.success(
-                                    if (targets.size == 1) "已创建副本" else "已创建 ${targets.size} 个副本",
-                                )
-                            }
-                            selection.exit()
-                        },
+                        // 「创建副本」已移除：同一地址配多份备注没有实际用途，
+                        // 批量加同名条目反而把源列表弄乱。
                         // 删除：确认框负责二次确认
                         SelectionAction(Icons.Rounded.DeleteOutline, "删除", enabled = canAct, danger = true) {
                             // 只弹确认框；确认删除后才退出选择态，取消时保留选中项
@@ -212,7 +203,6 @@ fun StreamsScreen(navController: NavHostController) {
                     EmptyState(
                         icon = Icons.Rounded.Podcasts,
                         title = "还没有串流地址",
-                        message = "点右下角「+」添加地址",
                     )
                 }
             } else {
@@ -263,23 +253,22 @@ fun StreamsScreen(navController: NavHostController) {
                 val target = editorTarget
                 scope.launch {
                     if (target != null) {
+                        // 改了地址：旧地址的快照已经没意义（id 不变，url 变了），
+                        // 先把它从「正在播放」里摘掉，再更新配置。
+                        Playback.dropStreamFromQueue(listOf(target.url))
                         Graph.streams.update(target.id, name, url)
                         editorOpen = false
                         editorTarget = null
                     } else {
+                        // 新建只保存，不自动播放。
+                        //
+                        // 以前这里是「保存并播放」：填好地址点确定，界面直接跳进播放页。
+                        // 但用户加一条串流往往是在整理自己的源列表（一次填好几条），
+                        // 加完就被拽去看片打断了手头的事；真要看时在列表里点它就行。
+                        // 编辑分支本来也只保存不播放，两者现在一致。
                         Graph.streams.add(name, url)
                         editorOpen = false
-                        Playback.playSingle(
-                            VideoItem(
-                                id = "stream:$url",
-                                title = name,
-                                fileName = name,
-                                uri = url,
-                                source = MediaSource.STREAM,
-                                folderName = "串流",
-                            ),
-                        )
-                        navController.openPlayer()
+                        Notice.success("已添加串流「$name」")
                     }
                 }
             },
@@ -295,7 +284,12 @@ fun StreamsScreen(navController: NavHostController) {
             confirmText = "删除",
             destructive = true,
             onConfirm = {
-                scope.launch { targets.forEach { Graph.streams.delete(it.id) } }
+                scope.launch {
+                    // 先把队列里指向这些地址的条目摘掉，再删配置：
+                    // 顺序反过来会让「正在播放」短暂留着一条已经没有归宿的串流。
+                    Playback.dropStreamFromQueue(targets.map { it.url })
+                    targets.forEach { Graph.streams.delete(it.id) }
+                }
                 pendingDelete = null
                 selection.exit()
             },
@@ -385,7 +379,7 @@ private fun StreamRow(
 @Composable
 private fun StreamInfoDialog(stream: StreamItem, onDismiss: () -> Unit) {
     val scheme = stream.url.substringBefore("://", "").ifBlank { "未知" }.uppercase(Locale.ROOT)
-    val added = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(stream.id))
+    val added = Formats.formatDateTime(stream.id)
     AlertDialog(
         shape = RoundedCornerShape(26.dp),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -408,8 +402,10 @@ private fun StreamInfoDialog(stream: StreamItem, onDismiss: () -> Unit) {
 /**
  * 新建 / 编辑串流。
  *
- * [initial] 为空即新建：保存后直接进播放页（这是新建入口一直以来的行为）。
- * 编辑时保存只改回列表，不自动播放 —— 用户点的是"改个地址"，不是"现在就看"。
+ * [initial] 为空即新建。
+ *
+ * 两种情形都**只保存**、不自动播放：新建是「往源列表里添一条」，编辑是「改个地址」，
+ * 都不是「现在就看」。要看时在列表里点那一条即可 —— 那才是明确的播放动作。
  */
 @Composable
 private fun StreamEditorDialog(
@@ -422,12 +418,18 @@ private fun StreamEditorDialog(
     var error by remember { mutableStateOf<String?>(null) }
     val editing = initial != null
 
+    // 必填校验与 SMB 面板同一套：打开时不标红、按钮可点；点保存才出顶部提示 + 标红地址框
+    var submitAttempted by remember { mutableStateOf(false) }
+    val urlMissing = submitAttempted && url.isBlank()
     // 校验与保存抽成一个动作：确认按钮与地址栏键盘 Done 共用，避免两处规则漂移
     val submit = {
         val clean = url.trim()
         val scheme = clean.substringBefore("://", "").lowercase()
         when {
-            clean.isBlank() -> error = "请填写串流地址"
+            clean.isBlank() -> {
+                submitAttempted = true
+                Notice.error("请填写：地址")
+            }
             scheme !in SUPPORTED_SCHEMES -> error = "地址格式错误"
             else -> onSave(name.trim().ifBlank { clean.substringAfterLast('/') }, clean)
         }
@@ -444,6 +446,9 @@ private fun StreamEditorDialog(
         text = {
             // 名称/地址两个输入框 + 错误行，横屏大字号下弹窗会放不下：让内容自己滚
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                // AlertDialog 是独立窗口，会盖住根部的 NoticeOverlay；
+                // 在面板内再挂一个共用同一条消息的宿主，提示仍是那张顶部圆角卡片。
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
                 GlassTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -453,7 +458,10 @@ private fun StreamEditorDialog(
                 Spacer(Modifier.height(10.dp))
                 GlassTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = {
+                        url = it
+                        if (it.isNotBlank()) error = null
+                    },
                     label = "地址",
                     placeholder = "http:// 或 rtsp://",
                     // 地址栏用 URI 键盘且键盘 Done 直接保存，不用手动收起键盘再点按钮
@@ -462,10 +470,10 @@ private fun StreamEditorDialog(
                         imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
-                    isError = error != null,
+                    isError = urlMissing || error != null,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                error?.let {
+                error?.takeIf { !urlMissing }?.let {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         it,
@@ -477,7 +485,8 @@ private fun StreamEditorDialog(
         },
         confirmButton = {
             GlassDialogButton(onClick = { submit() }, tone = GlassButtonTone.Accent) {
-                Text(if (editing) "保存" else "保存并播放")
+                // 新建与编辑都只保存，不自动播放（逻辑在 onSave 里），文案必须与行为一致。
+                Text("保存")
             }
         },
         dismissButton = {

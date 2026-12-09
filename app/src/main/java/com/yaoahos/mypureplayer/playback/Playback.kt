@@ -42,6 +42,7 @@ import com.yaoahos.mypureplayer.data.SettingsRepo
 import com.yaoahos.mypureplayer.data.SmbClient
 import com.yaoahos.mypureplayer.data.SmbErrors
 import com.yaoahos.mypureplayer.data.SmbServer
+import com.yaoahos.mypureplayer.data.StreamRepo
 import com.yaoahos.mypureplayer.data.SubtitleFile
 import com.yaoahos.mypureplayer.data.SubtitleTrack
 import com.yaoahos.mypureplayer.data.VideoItem
@@ -259,6 +260,13 @@ object Playback {
     private var playAdvanceStreak = 0
     /** 上一次轮询到的位置：用相邻两次的差分辨「自然播放」和「跳转」，-1 表示还没采过 */
     private var lastPolledPos = -1L
+    /**
+     * 换片窗口：`_state.item` 已换成新条目、但播放器还是上一条的媒体。
+     *
+     * 这段时间里 `player.currentPosition` 属于上一条，若被 [recordHistory] 读到，
+     * 就会把上一条的位置记到新条目名下。见 [recordHistory] 开头的说明。
+     */
+    private var switchingItem = false
     /** 本轮起播是否已经做过「首帧后几何自检」，防止重建 → 首帧 → 重建的循环 */
     private var firstFrameGeomChecked = false
     /** 本次起播的代号：首帧/READY 回调回来时核对，避免上一集的迟到回调误关本次转圈 */
@@ -356,6 +364,8 @@ object Playback {
     private var serverRepo: ServerRepo? = null
     private var historyRepo: HistoryRepo? = null
     private var localRepo: LocalVideoRepo? = null
+    /** 串流条目是否还在配置里；「删了串流还能点进播放页」的判据，见 [StreamRepo.isAlive] */
+    private var streamRepo: StreamRepo? = null
     private var progressRepo: PlaybackProgressRepo? = null
     private var queueRepo: QueueRepo? = null
 
@@ -553,6 +563,20 @@ object Playback {
     private var playRequestSeq = 0L
 
     private val _openPlayerSignal = MutableStateFlow(0)
+    /**
+     * 本次打开播放页是**外部应用发起**的（文件管理器点「用本软件打开」）。
+     *
+     * 这种播放不该叠在用户之前残留的内层页面上：典型场景是从保险箱页切到别的应用
+     * （onStop 会把保险箱上锁），再从那个文件管理器点视频播放 —— 回来时保险箱页
+     * 仍在返回栈顶，它的「锁定中」验证面板会和播放页抢同一块屏幕。
+     * 由 AppNav 读到这个标记后先把返回栈清到底栏（见 openPlayerSignal 的处理）。
+     */
+    var openFromExternal = false
+        private set
+
+    fun markOpenFromExternal() {
+        openFromExternal = true
+    }
     val openPlayerSignal: StateFlow<Int> = _openPlayerSignal.asStateFlow()
 
     fun requestOpenPlayer() {
@@ -565,6 +589,8 @@ object Playback {
      */
     fun consumeOpenPlayer() {
         if (_openPlayerSignal.value != 0) _openPlayerSignal.value = 0
+        // 一次性标记：每次消费后复位，避免下一次普通播放也去清返回栈
+        openFromExternal = false
     }
 
     /** 递增计数：播完且用户开了「播完退出播放界面」时，让导航层返回上一页 */
@@ -1513,12 +1539,14 @@ object Playback {
         progress: PlaybackProgressRepo,
         local: LocalVideoRepo,
         folderPrefs: com.yaoahos.mypureplayer.data.PlaybackPrefsRepo,
+        streams: StreamRepo,
     ) {
         if (::app.isInitialized) return
         app = context.applicationContext
         serverRepo = servers
         historyRepo = history
         localRepo = local
+        streamRepo = streams
         progressRepo = progress
         queueRepo = queueStore
         this.settingsRepo = settingsRepo
@@ -1557,11 +1585,24 @@ object Playback {
         scope.launch {
             val restored = queueStore.load()
             if (_queue.value.isEmpty()) {
-                // 上次退出前删掉的本地视频可能还留在队列里（旧版本删除不清队列、或用户在
-                // 系统相册里删了文件）：恢复时按「文件还在不在」过滤一次，别留给用户
-                // 一个播到就报错的播放列表。content:// 条目没有 localPath 的保持原样。
+                // 上次退出前删掉的内容可能还留在队列里（旧版本删除不清队列、或用户在
+                // 系统相册里删了文件、或删掉了串流）：恢复时按「这条记录还指向一个
+                // 存在的东西吗」过滤一次，别留给用户一个播到就报错的播放列表。
+                // content:// 条目没有 localPath 的保持原样（问不到就算在）。
+                //
+                // 串流必须一起过滤：队列里存的是**加入那一刻的快照**，删掉串流不会
+                // 回头清理队列，以前这里只查本地文件，于是「正在播放」里留着已删的串流，
+                // 恢复后点进去一直失败。判据与起播时的 [missingReasonForNavigation] 同源。
                 val alive = withContext(Dispatchers.IO) {
-                    restored.filterNot { it.localPath?.let { p -> !File(p).exists() } == true }
+                    restored.filterNot { item ->
+                        when (item.source) {
+                            MediaSource.LOCAL ->
+                                item.localPath?.let { p -> !File(p).exists() } == true
+                            MediaSource.STREAM ->
+                                !(streamRepo?.isAlive(item.id, item.uri) ?: true)
+                            MediaSource.SMB -> false
+                        }
+                    }
                 }
                 _queue.value = alive
                 if (alive.size != restored.size) queueStore.save(alive)
@@ -2580,13 +2621,16 @@ object Playback {
         // 预热放在协程之前：这一句只是起个 IO 任务，不阻塞点击反馈，
         // 却能在导航转场那几百毫秒里把 SMB 建连/打开文件先做完
         warmUpSmbHandle(target)
+        // **在协程启动前捕获外部标记**：AppNav 一收到导航信号就会消费掉它，
+        // 异步预检里再读就晚了。捕获到局部变量才靠得住。
+        val externalThisTime = openFromExternal
         scope.launch {
             // 远程条目每次都要过一次预检（可达 + 文件还在不在）：局域网里命中已有连接
             // 是毫秒级，冷连接 200~600ms。只有超过 250ms 才出现「正在连接」——
             // 秒连的场景不该闪一下提示条。
             val connecting = showConnectingNotice(target)
             try {
-                val missing = missingReasonForNavigation(target)
+                val missing = missingReasonForNavigation(target, externalThisTime)
                 if (requestSeq != playRequestSeq) {
                     Log.i("MPPplay", "起播请求已被后一次取代，放弃 · ${target.fileName}")
                     return@launch
@@ -2775,7 +2819,26 @@ object Playback {
      * 探测有 2.5 秒上限：服务器没响应 / Wi-Fi 正在漫游时按「判断不了」放行，
      * 真正的打不开仍由播放页的错误态接管，不让正常视频卡在点击上。
      */
-    private suspend fun missingReasonForNavigation(item: VideoItem): String? = when (item.source) {
+    private suspend fun missingReasonForNavigation(
+        item: VideoItem,
+        /** 外部应用「用本软件打开」的这一次：**必须在协程启动前捕获**。
+         *  openFromExternal 是个一次性标记，AppNav 的 LaunchedEffect 一收到 openPlayerSignal
+         *  就 consumeOpenPlayer() 把它复位 —— 而这里的预检是 scope.launch 里异步跑的，
+         *  等执行到时标记早已变 false，豁免形同不存在（用户报的"仍提示已删除"）。 */
+        fromExternal: Boolean = false,
+    ): String? {
+        // **外部应用「用本软件打开」的条目跳过存活检查**。
+        //
+        // 这个文件是别的应用临时通过 content:// 授权给的，本来就不在我们的媒体库里 ——
+        // `localRepo.isAlive()` 在 `_videos` 里找不到它，虽然有个 `?: item` 兜底，但临时
+        // URI 权限在跨进程/冷启动时 `openFileDescriptor` 会被拒，于是明明能播的片被判成
+        // 「已删除」。用户报的正是这个。
+        //
+        // 这类文件的可读性由系统授予的 URI 权限保证；真的失效了，Media3 会在起播时
+        // 报出来（那是播放过程中发生的错误，可以留在播放页）。标记在 consumeOpenPlayer()
+        // 里复位，不会影响下一次普通播放。
+        if (fromExternal && item.source == MediaSource.LOCAL) return null
+        return when (item.source) {
         // 文案与「在文件夹中显示」「加入列表」逐字一致：同一个事实不该有两句话。
         // 以前这里是「文件已不存在」、历史页是「原文件已不存在」，用户会怀疑
         // 两者说的不是同一件事。
@@ -2818,7 +2881,17 @@ object Playback {
             }
         }
 
-        MediaSource.STREAM -> null
+        // 串流没有文件可查，但**配置本身可以查**：条目被删或地址被改之后，
+        // 历史与「正在播放」里的旧快照仍指着一个已经不存在的串流。
+        // 以前这里是 null（无条件放行），表现就是用户说的「删了串流还能进播放页，
+        // 进去才失败」—— 与本地的「已删除」不是同一套待遇。
+        //
+        // 文案对齐本地：同一个事实（这条记录没了）只说一句话。
+        MediaSource.STREAM -> {
+            val alive = streamRepo?.isAlive(item.id, item.uri) ?: true
+            if (alive) null else "${item.fileName} 已删除"
+        }
+    }
     }
 
     private fun localItemExists(item: VideoItem): Boolean =
@@ -3008,6 +3081,21 @@ object Playback {
         dropQueueWhere { it.id in ids || (it.localPath != null && it.localPath in paths) }
     }
 
+    /**
+     * 串流被删除或改了地址后，把队列里指向它的条目摘掉。
+     *
+     * 队列存的是加入那一刻的快照，删除串流不会回头改它。不摘的话「正在播放」
+     * 里会一直留着这条已删的串流：点进去要么进播放页再失败，要么连到改掉的旧地址。
+     *
+     * 匹配用**旧地址**而不是 id：串流有两种 id 写法（`stream:<id>` 与 `stream:<url>`），
+     * 而 url 在两种写法里都保存着；改了地址的条目更是只能靠旧 url 认出来。
+     */
+    fun dropStreamFromQueue(urls: Collection<String>) {
+        if (urls.isEmpty()) return
+        val target = urls.toSet()
+        dropQueueWhere { it.source == MediaSource.STREAM && it.uri in target }
+    }
+
     private fun dropQueueWhere(predicate: (VideoItem) -> Boolean) {
         val current = _queue.value
         if (current.isEmpty() || current.none(predicate)) return
@@ -3088,17 +3176,48 @@ object Playback {
         if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) {
             val picked = nextShuffleIndex()
             // 一轮已经播完 / 队列只剩当前这一集：停在最后一帧，而不是释放媒体退回黑屏
-            if (picked != null) requestStart(picked, 0L) else finishQueue()
+            if (picked != null) {
+                // 随机模式下切到的这一集同样尊重它自己的进度：用户在手动换集，
+                // 不是自动播完往下走，没理由把看过的那一集倒回片头。
+                val item = activeItems.getOrNull(picked)
+                if (item != null) requestStart(picked, resumePositionOf(item)) else finishQueue()
+            } else {
+                finishQueue()
+            }
             return
         }
         val index = _state.value.queueIndex
-        if (index >= 0 && index < activeItems.lastIndex) requestStart(index + 1)
-        else finishQueue()
+        val target = activeItems.getOrNull(index + 1)
+        if (index >= 0 && target != null) {
+            // 与 [previous] 同一条规则：**手动换集一律接着上次看的位置**。
+            //
+            // 这里以前传的是默认起点 0（"顺序换集=从头播"）。可用户点「下一个」
+            // 多数是在两集之间来回翻（核对剧情、补看漏掉的片段），从片头重来
+            // 既不合预期，还会把那一集的历史覆盖成「刚看了 0 秒」，下次点开还是片头。
+            // 真正需要从头的两种情况另有入口：历史页的「从头播放」（显式传 0L）
+            // 与播完自动连播（onPlaybackEnded 里有独立的顺序逻辑）。
+            requestStart(index + 1, resumePositionOf(target))
+        } else {
+            finishQueue()
+        }
     }
 
     fun previous() {
         val index = _state.value.queueIndex
-        if (index > 0) requestStart(index - 1) else seekTo(0)
+        if (index <= 0) {
+            // 已经是第一集：没有"上一集"可切，回到这一集的开头（原行为）。
+            seekTo(0)
+            return
+        }
+        // 回到上一集要**接着上次看的位置**，不是从头。
+        //
+        // 原来这里与 next() 一样走 requestStart(index - 1)，用的是默认起点 0：
+        // 用户按「上一个」回去核对一句台词，结果那一集从片头重新开始了 ——
+        // 而且它还会把这条历史覆盖成「刚看了 0 秒」，下次再点开也是从片头。
+        // 只有「顺播下一集」才该从头（那是接着往下看新的内容），往回翻是复看，必须续播。
+        val items = activeItems
+        val target = items.getOrNull(index - 1) ?: return
+        requestStart(index - 1, resumePositionOf(target))
     }
 
     private fun persistQueue() {
@@ -3125,6 +3244,16 @@ object Playback {
     private fun requestStart(index: Int, startPositionMs: Long = 0L) {
         val items = activeItems
         if (index !in items.indices) return
+        // **换片之前先把上一条的进度落盘**。
+        //
+        // startAt 里也有一句 recordHistory，但它跑在「已经决定要换片」之后：
+        // 只要中途有任何一次状态改写（例如上一集被 seek 到 0、播放器被 clear），
+        // 那句记录拿到的可能就是 0。用户点「上一个」时看到「当前视频进度也归零」
+        // 就是这么来的 —— 记录动作没变，只是记录时读到的位置已经被换片流程动过。
+        // 这里在入口处同步记一次，位置还是播放器里真实的那一集，不受后续步骤影响。
+        if (_state.value.item?.id != items[index].id) {
+            recordHistory(force = true)
+        }
         // 真正换片：上一轮"静默重开"的窗口不能带进来，否则新视频起播时该转圈也不转
         endSilentRestart()
         val target = items[index]
@@ -3271,11 +3400,18 @@ object Playback {
                     },
                 )
             }
+            // 媒体构造失败就换不了片：播放器里仍是上一条，窗口不能留着
+            // （留着的话之后所有历史都不写了）。这里它还没被置位，写一次是幂等的。
+            switchingItem = false
             return
         }
 
         // soft = 只为换字幕重开：不显示缓冲圈、不清空播放状态，避免画面“刷新”一下。
         val prev = _state.value
+        // 换片窗口从这里开始：下一句把 `_state.item` 换成新条目，而播放器里还是上一条的媒体。
+        // 这段时间里 `player.currentPosition` 属于上一条，被 recordHistory 读到就会记错条目。
+        // 到 setMediaItem 之后立刻撤销（见下方那句）。
+        switchingItem = !sameItem
         _state.value = PlayerUiState(
             item = item,
             queueIndex = index,
@@ -3346,9 +3482,16 @@ object Playback {
             // 静音是全局偏好，重建状态必须带上，否则起播一次图标就退回"有声"
             muted = settings.muted,
         )
-        // 进度条先落到续播点，别等 READY 里 seekTo 时才从 0 跳过去 ——
-        // 用户看到的就是「提示出现了，位置往上弹一下」。
-        if (!soft || !sameItem) setPosition(startMs)
+        // 进度条与画面必须同时进入「新的一集」。
+        //
+        // 以前这里是 `setPosition(startMs)`：换片那一刻数字先跳到续播点，而 Surface 上
+        // 还是上一条的最后一帧，要等解码出首帧才换 —— 用户看到的就是「进度条已经切了、
+        // 加载画面还停在当前视频」。改为换片先从 0 起，等 READY 里的 seekTo（见
+        // [pendingSeekMs]）落到续播点；跳跃发生在画面到位之后，不再一半新一半旧。
+        //
+        // 重开同一视频（换字幕、调延迟）不适用：那时画面就是这一帧，进度条也不该跳，
+        // 直接落在给定起点。下面那句 `videoFrameLive = false` 已负责藏起字幕层。
+        setPosition(if (!soft && !sameItem) 0L else startMs)
         // 已经交给这一轮 state 了：下一次重建 MediaItem 要重新判断，不能沿用上一集的字幕名
         preAttachedSubtitleName = null
         _subtitleTracks.value = emptyList()
@@ -3400,8 +3543,31 @@ object Playback {
         // 读 moov 还是抽帧抢带宽（logcat 过滤 tag=Playback，关键字 首帧）
         startElapsedRealtime = SystemClock.elapsedRealtime()
 
+        // **换片先把上一集的画面藏起来**。
+        //
+        // **切集时不要动 Surface 的可见性**（上一轮曾在这里设 INVISIBLE，已撤回）。
+        //
+        // 撤回原因（用户实测反馈「切换上一个下一个没有画面」「加载动画不如以前流畅」）：
+        // SurfaceView 被复用时不一定会再走 `onRenderedFirstFrame`（本文件 255 行那段
+        // 注释就记着这个事实：退出播放页再进来、复用已有 Surface 时这次回调可能不再来）。
+        // 一旦回调没来，这里设的 INVISIBLE 就没人撤销 —— 结果是**有声无画**。
+        // 而且每次切换都多一次可见性变更，等于凭空给转场加了一次重绘。
+        //
+        // 「圈转在上一集画面上」应当用状态解，不该动硬件图层：见 PlayerScreen 里
+        // 那个按 `state.item` 判定的遮罩（Surface 上盖不住，但可以只在换片窗口内
+        // 把它整个藏起来 —— 那和这里的区别是：遮罩由 Compose 状态驱动，随 item 变化
+        // 即时生效，不依赖首帧回调）。
+
         // 设置媒体并定位到起点
-        if (startMs > 0L) p.setMediaItem(mediaItem, startMs) else p.setMediaItem(mediaItem)
+        //
+        // setMediaItem 之后播放器里的位置已经属于新条目，立刻撤销换片窗口。
+        // 窗口从上面那次 PlayerUiState 重建时就已经置位（见那里的说明）。
+        // 用 finally 撤销：setMediaItem 抛异常时若把窗口留在 true，之后的历史就再也不写了。
+        try {
+            if (startMs > 0L) p.setMediaItem(mediaItem, startMs) else p.setMediaItem(mediaItem)
+        } finally {
+            switchingItem = false
+        }
         p.playWhenReady = autoPlay
         p.playbackParameters = androidx.media3.common.PlaybackParameters(
             _state.value.playbackRate.coerceIn(0.25f, 4f)
@@ -4870,8 +5036,6 @@ object Playback {
      * 外挂文本字幕由我们自己排版（样式可调），内嵌字幕则统一交给 libass
      * （见 [isGraphicSubtitle] 的说明），SubtitleView 的字号/颜色/描边根本不参与。
      */
-    private fun isExternalSubtitle(format: Format): Boolean =
-        format.id?.toIntOrNull()?.let { it >= EXTERNAL_SUBTITLE_ID_BASE } == true
 
     /**
      * 是不是**真·图形字幕**（逐帧图片，没有文字层）。
@@ -5211,6 +5375,15 @@ object Playback {
             videoFrameLive = true
             syncSubtitleLayer()
             firstFrameAt = SystemClock.elapsedRealtime()
+            // 画面到位这一刻，进度条才落到真实位置。
+            //
+            // 换片时 [startAt] 把进度条先置成 0，避免「数字已经跳了、画面还是上一集」；
+            // 播放器自己其实已经在续播点上（setMediaItem(mediaItem, startMs)），位置靠
+            // 200ms 轮询回灌 —— 最快也要一帧之后，用户会看到「0:00 停一下再跳到 12:34」。
+            // 在这里补一次，跳变与画面同帧发生，读起来就是「新的一集从上次的位置开始」。
+            runCatching { player?.currentPosition }.getOrNull()
+                ?.takeIf { it > 0L && it != _positionMs.value }
+                ?.let { setPosition(it) }
             // 首帧出来后再自检一次几何：冷启动时 Surface 可能是在宿主还没拿到最终尺寸
             // 的那一帧建出来的，画面会渲染成「左上角一小块」。此时比对 surfaceFrame
             // 就能发现，对得上则什么都不做，不会平白闪一下。
@@ -5411,8 +5584,29 @@ object Playback {
             } else {
                 playbackErrorMessage(error)
             }
+            // **起播就失败（这一条从没出过画面）：从队列里摘掉**。
+            //
+            // 用户报的是「播放报错却还是会占据『正在播放』」。以前只把 error 写进 state，
+            // 队列里那条还在 —— 退回列表后「正在播放」详情仍显示这条打不开的片，
+            // 历史里却没有（因为没真的播过），两边对不上。
+            //
+            // 只摘「没出过画面」的：播到一半断流的属于另一类（可以重试、接着看），
+            // 那种 firstFrameShown=true，必须留在队列里。
+            if (item != null && !firstFrameShown) {
+                dropQueueWhere { it.id == item.id }
+            }
+            // 分类：这几类在**起播前就能确定**（文件没了 / 没权限），按用户要求
+            // 必须由列表页弹窗告知，不能让用户先进播放页再看一行黑底白字。
+            // 其余（解码器、格式、断流、超时）是加载/播放过程中才暴露的，留在播放页。
+            val preflight = error.errorCode in PREFLIGHT_ERROR_CODES
             _state.update {
-                it.copy(playing = false, buffering = false, preparing = false, error = message)
+                it.copy(
+                    playing = false,
+                    buffering = false,
+                    preparing = false,
+                    error = message,
+                    errorPreflight = preflight,
+                )
             }
         }
 
@@ -5506,6 +5700,17 @@ object Playback {
             )
         }
     }
+
+    /**
+     * 起播前就能确定的 IO 类错误：文件不存在、没有读取权限。
+     *
+     * 这几种不需要解码就会失败，属于「点之前就知道打不开」，按用户要求走列表页弹窗；
+     * 放在播放页反而像闪退（黑屏 → 一行字 → 自己退回）。
+     */
+    private val PREFLIGHT_ERROR_CODES = setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+    )
 
     /** Media3 解码出真实画面尺寸后上报给界面，用于按视频比例自动决定横竖屏 */
     private fun refreshVideoSize() {
@@ -5632,9 +5837,21 @@ object Playback {
     private fun recordHistory(force: Boolean) {
         val s = _state.value
         val item = s.item ?: return
+        // **换片窗口内不记录**：`_state.item` 换成新条目之后、播放器真正 setMediaItem
+        // 之前有几十毫秒，此刻 `player.currentPosition` 还是**上一条**的位置。
+        // 这段时间若有轮询（30 秒一次，撞上概率不低）走进来，就会把上一条的位置
+        // 写到新条目的名下 —— 用户看到的是「点上一个之后，回上一集却又从半路开始」
+        // （因为那一集被写进了上一集的进度）。宁可漏记一次，也不能错记。
+        if (switchingItem) return
         // 无痕播放：只停止新增记录，已有历史一条都不动。
         // 闸门放在最前面，暂停 / 切后台 / 退出播放页 / 换片所有入口都从这里过，不会漏。
         if (settings.incognito) return
+        // **临时播放不写历史**（回收站、保险箱、外部应用「用本软件打开」都是这一档）。
+        //
+        // 这里以前只挡了队列落盘（persistQueue 里的 ephemeralQueue 早退），
+        // 历史这条路根本没检查 ephemeralQueue —— 于是外部播放虽然不占「正在播放」，
+        // 播过的片却照样进了历史纪录。用户说的「外部播放不要留历史记录」就是它。
+        if (ephemeralQueue) return
         // 用户刚清掉这一条的进度：队列里的残留轮询不能再把它写回来。
         if (item.id in clearedProgressIds) return
         // 已经被从队列里摘掉的条目不要再回写历史。

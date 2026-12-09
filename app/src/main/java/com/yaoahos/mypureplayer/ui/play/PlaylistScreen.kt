@@ -76,6 +76,7 @@ import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.NoticeHost
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
@@ -115,8 +116,10 @@ fun PlaylistScreen(navController: NavHostController) {
     var pendingDelete by remember { mutableStateOf<List<Playlist>?>(null) }
     var renameTarget by remember { mutableStateOf<Playlist?>(null) }
     var renameText by rememberSaveable { mutableStateOf("") }
+    var renameMissing by remember { mutableStateOf(false) }
     var createOpen by remember { mutableStateOf(false) }
     var newName by rememberSaveable { mutableStateOf("") }
+    var createMissing by remember { mutableStateOf(false) }
 
     HideShellBottomBar(selection.active)
     BackHandler(enabled = selection.active) { selection.exit() }
@@ -126,7 +129,7 @@ fun PlaylistScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedLists.size} 项",
-                    subtitle = "点击勾选或取消 · 右上角可全选",
+                    subtitle = null,
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -280,7 +283,6 @@ fun PlaylistScreen(navController: NavHostController) {
                         EmptyState(
                             icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
                             title = "还没有播放列表",
-                            message = "尚未创建列表，点击右下角「+」新建；长按列表可重命名、删除或置顶。",
                             // LazyColumn 的 item 高度不受限，空态只占内容高度即可，不要把整页撑开
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -334,19 +336,28 @@ fun PlaylistScreen(navController: NavHostController) {
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名列表") },
             text = {
-                GlassTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    label = "名称",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column {
+                    // AlertDialog 独立窗口会盖住根部 Notice；面板内共用同一条消息的宿主
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    GlassTextField(
+                        value = renameText,
+                        onValueChange = {
+                            renameText = it
+                            if (it.isNotBlank()) renameMissing = false
+                        },
+                        label = "名称",
+                        isError = renameMissing && renameText.isBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 GlassDialogButton(
                     onClick = {
                         val name = renameText.trim()
                         if (name.isEmpty()) {
-                            Notice.error("请输入名称")
+                            renameMissing = true
+                            Notice.error("请填写：名称")
                             return@GlassDialogButton
                         }
                         renameTarget = null
@@ -355,7 +366,6 @@ fun PlaylistScreen(navController: NavHostController) {
                             Notice.success("已重命名")
                         }
                     },
-                    enabled = renameText.isNotBlank(),
                 tone = GlassButtonTone.Accent,
                 ) { Text("保存") }
             },
@@ -373,20 +383,28 @@ fun PlaylistScreen(navController: NavHostController) {
             onDismissRequest = { createOpen = false },
             title = { Text("创建播放列表") },
             text = {
-                GlassTextField(
-                    value = newName,
-                    onValueChange = { newName = it },
-                    label = "名称",
-                    placeholder = "例如：周末观影",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    GlassTextField(
+                        value = newName,
+                        onValueChange = {
+                            newName = it
+                            if (it.isNotBlank()) createMissing = false
+                        },
+                        label = "名称",
+                        placeholder = "例如：周末观影",
+                        isError = createMissing && newName.isBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 GlassDialogButton(
                     onClick = {
                         val name = newName.trim()
                         if (name.isEmpty()) {
-                            Notice.error("请输入名称")
+                            createMissing = true
+                            Notice.error("请填写：名称")
                             return@GlassDialogButton
                         }
                         createOpen = false
@@ -396,7 +414,6 @@ fun PlaylistScreen(navController: NavHostController) {
                             navController.navigateOnce(Routes.playlistDetail(pl.id))
                         }
                     },
-                    enabled = newName.isNotBlank(),
                 tone = GlassButtonTone.Accent,
                 ) { Text("创建") }
             },

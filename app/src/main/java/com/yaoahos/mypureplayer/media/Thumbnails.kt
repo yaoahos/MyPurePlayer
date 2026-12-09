@@ -341,6 +341,9 @@ object Thumbnails {
     /** 取帧策略档位数：0 为自动，1..5 为固定时间点 */
     private const val VARIANT_COUNT = 6
 
+    /** resumeRemoteThumbs 的广播节流窗口：连续进出目录时避免累积请求风暴 */
+    private const val REMOTE_RESUME_THROTTLE_MS = 500L
+
     /**
      * 缩略图重置计数。
      *
@@ -378,6 +381,10 @@ object Thumbnails {
         // 但不会再排下一张。
         prefetchJob?.cancel()
         prefetchJob = null
+        // 连正在排队的抽帧也一起取消（理由见 cancelPendingThumbs）。
+        // 播放期间本来就不需要列表封面：返回列表时 resumeRemoteThumbs 会重新唤醒卡片，
+        // 已落盘的那些不受影响（磁盘命中照样出图）。
+        cancelPendingThumbs()
     }
 
     /**
@@ -391,8 +398,37 @@ object Thumbnails {
     fun resumeRemoteThumbs() {
         // 即使 remotePaused 已是 false 也要自增版本号：下拉刷新/进入页面时
         // 卡片可能正停在「等 thumbVersion 再取」的状态，早退会让它永远不出图。
+        //
+        // **但要节流**（2026-12-09）：全局版本自增会唤醒全屏所有没图的卡片重新 load，
+        // 20 张卡就是近 200 次 load + 抽帧任务重建。连续进出多个文件夹时，每次进入
+        // 都触发一次风暴，上一轮任务还没跑完又叠一轮 —— 用户感知就是「连进几个目录
+        // 之后越来越卡，再点重置缩略图半天没反应」（任务队列被堵死）。
+        // 500ms 内只放行一次，连续翻页不会累积。
         remotePaused = false
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastRemoteResumeAt < REMOTE_RESUME_THROTTLE_MS) return
+        lastRemoteResumeAt = now
         _thumbVersion.value = _thumbVersion.value + 1
+    }
+
+    /** 连续进出目录时，避免每一页都触发一次全屏重取风暴 */
+    private var lastRemoteResumeAt = 0L
+
+    /**
+     * 离开某个浏览页时调用：**取消这一批还在排队的抽帧**，但不广播、不重复唤醒。
+     *
+     * 之前离开页面调的是 [resumeRemoteThumbs]，既让旧目录的任务继续跑、又触发一次
+     * 全屏重取 —— 连续进出几个电视文件夹后，inflight 里堆着几轮旧任务，把
+     * remoteSemaphore 占满，用户再点「重置缩略图」只能排到队尾，
+     * 表现就是「连进几个目录越来越卡，重置缩略图半天没反应」。
+     *
+     * 只取消尚未完成的：已经落盘的图不受影响，下次进入照常磁盘命中直接出图。
+     */
+    fun cancelPendingThumbs() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        inflight.values.forEach { runCatching { it.cancel() } }
+        inflight.clear()
     }
 
     /**
@@ -772,7 +808,7 @@ object Thumbnails {
             } else {
                 trimmed
             }
-            val cropped = centerCrop16x9(scaled)
+            val cropped = cropCover16x9(scaled)
             // 缩放中间产物在裁切链里没人持有，显式回收（原图所有权已经转给 trimmed）
             if (trimmed !== scaled && trimmed !== cropped) runCatching { trimmed.recycle() }
             luma = averageLuma(cropped)
@@ -1014,6 +1050,9 @@ object Thumbnails {
         inflight.remove(key)
         unsupported.remove(item.id)
         deepFallbackUsed.remove(item.id)
+        // 取帧失败的 10 分钟冷却也要清：不清的话重置后 load() 入口直接命中冷却
+        // 返回 null，用户点「重置缩略图」看着毫无反应（上一轮的真凶）。
+        thumbCooldownUntil.remove(item.id)
         failCounts.remove(key)
         retryCounts.remove(key)
         runCatching { File(cacheDir(context), "$key.$CACHE_VERSION.jpg").delete() }
@@ -1073,9 +1112,16 @@ object Thumbnails {
         val file = File(cacheDir(context), "$key.$CACHE_VERSION.jpg")
         if (file.exists()) {
             decodeSemaphore.withPermit { decodeSampled(file, maxWidth) }?.let { cached ->
-                // 升级前可能把「白屏首帧 / 黑场」当成封面存了下来，这种缓存必须丢掉重生成，
-                // 否则卡片永远是空白、用户以为没取到图。只对本地视频做：网络重新抽帧要读 NAS，代价太大。
-                if (!remote && isNearlyBlank(cached)) {
+                // 升级前可能把「黑底广告卡 / 白屏首帧」当成封面存了下来，这种缓存必须
+                // 丢掉重生成，否则卡片永远是黑的、用户以为没取到图。
+                //
+                // **网络也纳入**（2026-12-09 用户要求「尽量减少手动重置」）：
+                // 原来只对本地做，理由是"网络重抽要读 NAS、代价太大"。但代价其实只落在
+                // **真的被判为无效的那几张**上 —— 正常封面命中判定直接返回，不会重抽；
+                // 而片头广告卡这类黑图在 NAS 片源里非常常见，不自动清掉就得让用户
+                // 一张张手动「重置缩略图」。
+                // 黑图判定本身也没有额外开销：位图已经解码在手上，只是多扫 16×9 个像素。
+                if (isNearlyBlank(cached)) {
                     Log.d(TAG, "缓存封面是空白帧，丢弃重生成 ${item.title}")
                     memory.remove(key)
                     runCatching { cached.recycle() }
@@ -1113,16 +1159,37 @@ object Thumbnails {
         // 这里不占 localSemaphore：实测系统缩略图单次只要几毫秒，它不是「进文件夹卡一下」的原因，
         // 限流反而会让一屏卡片排队更久、出图更慢。
         if (!remote) {
+            // **重置过的本地视频跳过系统缩略图**：MediaStore 那张是固定帧，
+            // 不跳过就永远换不了画面。variant 0..5 循环，转回 0 时就回到系统图
+            // （用户要的"多次重置又回到系统图"）。
+            //
+            // **不按文件大小开特例**：黑首帧由下面的 isNearlyBlank 统一识别 ——
+            // 不管是 2GB 下载片还是一小段录屏，只要系统给的是近纯色帧就丢弃、
+            // 自动落到 localFrameFor 自己抽帧。按体积判断既会漏掉小黑屏片，
+            // 也会让有正常片头的大文件白抽一次，得不偿失。
+            val variantRaw = variants[key] ?: 0
+            // 档位直接作为抽帧偏移：0 = 自动时间点，1..5 每次 +30 秒，6 次一轮回。
+            val variantNow = variantRaw
             // 先按条目里的 content:// 取；历史记录 / 播放列表里的旧条目可能还带着
             // 早已失效的 MediaStore 行号，这时按本地路径回查一次媒体库 —— 文件没动，
             // 行号变了而已，这条兜底能让旧记录也恢复封面。
-            val sysThumb = mediaStoreThumbnail(context, item, maxWidth)
-                ?: item.localPath
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { systemThumbnailByPath(context, it, maxWidth) }
-            // 系统图存在且不是「整张纯色」才算数。录屏的第一帧常常是白屏/黑场，
-            // 媒体库照它生成出来的就是一张白卡片，和「没有封面」看起来一样。
-            if (sysThumb != null && !isNearlyBlank(sysThumb)) {
+            // **判空必须在 16:9 裁剪之前做**：竖屏录屏（1440×3200）裁完只剩中间那条，
+            // 而录屏内容集中在顶部，中间是一大片纯白 —— 裁完再判就会被当成空白帧丢掉，
+            // 自抽帧同样被裁成纯白，两条路一起失败，卡片只剩图标（2026-12-09 实测）。
+            val rawSys = if (variantRaw > 0) null else (
+                mediaStoreThumbnail(context, item, maxWidth)
+                    ?: item.localPath
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { systemThumbnailByPath(context, it, maxWidth) }
+                )
+            val sysBlank = rawSys != null && isNearlyBlank(rawSys)
+            val sysThumb = if (sysBlank) {
+                runCatching { rawSys?.recycle() }
+                null
+            } else {
+                rawSys?.let { cropCover16x9(it) }
+            }
+            if (sysThumb != null) {
                 memory.put(key, sysThumb)
                 primeArtwork(context, item, sysThumb)
                 // 落盘放到后台：640px JPEG 压缩单张要 8~15ms，压在返回路径上等于
@@ -1130,10 +1197,8 @@ object Thumbnails {
                 persistAsync(file, sysThumb, JPEG_QUALITY_LOCAL)
                 return sysThumb
             }
-            val sysBlank = sysThumb != null
-            if (sysThumb != null) {
+            if (sysBlank) {
                 Log.i(TAG, "系统封面是空白帧，改为自行抽帧")
-                runCatching { sysThumb.recycle() }
             }
 
             // 系统图缺失（刚录完 / 刚拷进来的文件还没被媒体库出图，或者所在卷不在库里）
@@ -1146,7 +1211,9 @@ object Thumbnails {
             var frameError: String? = null
             var frameDiag = ""
             val framed = runCatching {
-                localSemaphore.withPermit { localFrameFor(context, item, maxWidth) { frameDiag = it } }
+                localSemaphore.withPermit {
+                    localFrameFor(context, item, maxWidth, variantNow) { frameDiag = it }
+                }
             }.onFailure { frameError = "${it.javaClass.simpleName}: ${it.message}" }.getOrNull()
             if (framed != null) {
                 memory.put(key, framed)
@@ -1251,7 +1318,17 @@ object Thumbnails {
             // invokeOnCompletion 无论正常完成、异常还是取消都会执行，且只移除自己这一份。
             val deferred = workScope.async {
                 val outcome = extractOutcome(context.applicationContext, item, server)
-                val frame = outcome?.frame
+                val raw = outcome?.frame
+                // **黑帧不落盘**（2026-12-09）：片头广告卡/审查水印卡在 NAS 片源里很常见，
+                // 抽到它们时 extract 会正常返回一张近全黑的图。以前直接 persistAsync，
+                // 于是这张黑图被固化，之后每次进目录都命中它 —— 用户只能一张张手动重置。
+                // 现在判为无效就当"这一轮没拿到画面"，不写盘、不缓存，让它在后续进目录时
+                // 重新抽（extract 的多候选时间点通常会换到正片）。
+                val frame = raw?.takeIf { !isNearlyBlank(it) }
+                if (raw != null && frame == null) {
+                    Log.i(TAG, "抽到黑帧，丢弃重试 ${item.title}")
+                    runCatching { raw.recycle() }
+                }
                 if (frame != null) {
                     failCounts.remove(key)
                     retryCounts.remove(key)
@@ -1545,6 +1622,9 @@ object Thumbnails {
                                     "MPPthumb",
                                     "解码器定位失败 ${System.currentTimeMillis() - tDs}ms",
                                 )
+                                // 失败要记账：否则 clipDecodeFailStreak 永远 0、冷却永远不触发，
+                                // 连续取不到帧的片源（蓝光 DoVi 的 .m2ts）会反复白跑 2 秒。
+                                noteClipDecodeFailure()
                                 Log.d(TAG, "Cues 命中但取帧失败，回退探针 ${item.title}")
                             }
 
@@ -1758,7 +1838,8 @@ object Thumbnails {
             Log.w(TAG, "时长不可信，拒绝记录 ${item.title} ${ms}ms / ${item.sizeBytes}B")
             return
         }
-        if (knownDurations.put(item.id, ms) == ms) return
+        // 与抽帧路径同一规则：只在首次拿到时长时广播
+        if (knownDurations.put(item.id, ms) != null) return
         _durationVersion.value += 1
         runCatching {
             val dur = File(cacheDir(context), "${keyOf(item)}.dur")
@@ -1905,10 +1986,10 @@ object Thumbnails {
         // 片段（[ProbeFile]）不行：它的 Duration 被我们改写成了片段自身的长度（几秒），
         // 照它写会把卡片上正确的 41:33 覆盖成 00:05。全片时长由 [backfillDuration]
         // 走完整数据源补。
-        if (trustDuration && durationMs > 0L && plausibleDuration(item, durationMs) &&
-            knownDurations.put(item.id, durationMs) != durationMs
-        ) {
-            _durationVersion.value += 1
+        // 只在首次拿到时长时广播，毫秒抖动不重排（避免列表在缩略图陆续出来时一顿一顿跳）
+        if (trustDuration && durationMs > 0L && plausibleDuration(item, durationMs)) {
+            val hadDuration = knownDurations.put(item.id, durationMs) != null
+            if (!hadDuration) _durationVersion.value += 1
             // 时长同时落盘：杀进程/重装后列表不必等抽帧完成就能显示时长、按时长排序
             runCatching {
                 val dur = File(cacheDir(context), "${keyOf(item)}.dur")
@@ -3383,7 +3464,7 @@ object Thumbnails {
         } else {
             raw
         }
-        return centerCrop16x9(bitmap)
+        return cropCover16x9(bitmap)
     }
 
     /**
@@ -3402,17 +3483,26 @@ object Thumbnails {
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0) return -1
-        val stepX = (w / 32).coerceAtLeast(1)
-        val stepY = (h / 32).coerceAtLeast(1)
+        // 只采中心区域，跳过四周 10%（借 NextPlayer 的 isSolidColor 做法）：
+        // 2.35:1 电影装在 16:9 容器里的上下信箱黑边会把方差和亮点占比拉低，
+        // 一个正常镜头可能被误判成黑场然后被丢弃。
+        val insetX = w / 10
+        val insetY = h / 10
+        val startX = insetX
+        val endX = (w - insetX).coerceAtLeast(startX + 1)
+        val startY = insetY
+        val endY = (h - insetY).coerceAtLeast(startY + 1)
+        val stepX = ((endX - startX) / 32).coerceAtLeast(1)
+        val stepY = ((endY - startY) / 32).coerceAtLeast(1)
         var bright = 0
         var white = 0
         var total = 0
         var sum = 0L
         var sumSq = 0L
-        var y = 0
-        while (y < h) {
-            var x = 0
-            while (x < w) {
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
                 val p = bitmap.getPixel(x, y)
                 val luma = (
                     ((p shr 16) and 0xFF) * 299 +
@@ -3506,7 +3596,10 @@ object Thumbnails {
         val resolver = context.contentResolver
         val bitmap = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                resolver.loadThumbnail(uri, android.util.Size(maxWidth, maxWidth * 9 / 16), null)
+                // 按竖屏上限取图：传 16:9 尺寸时 provider 会先裁掉竖屏画面的上下，
+                // 录屏的内容在顶部，裁完只剩一片纯白（2026-12-09 实测）。
+                // 取回完整画面后由 cropCover16x9 按内容挑一段。
+                resolver.loadThumbnail(uri, android.util.Size(maxWidth, maxWidth * 2), null)
             } else {
                 @Suppress("DEPRECATION")
                 MediaStore.Video.Thumbnails.getThumbnail(
@@ -3529,7 +3622,8 @@ object Thumbnails {
         } else {
             bitmap
         }
-        return centerCrop16x9(scaled)
+        // 保留完整画面供 isNearlyBlank 判定；裁剪交给调用方在判空之后做
+        return scaled
     }
 
     /** 按真实路径查媒体库行号，再取那一行的系统缩略图 */
@@ -3552,16 +3646,34 @@ object Thumbnails {
     }
 
     /**
-     * 判断一张封面是不是「近纯色」：缩到 16×9 后看亮度极差。
+     * 判断一张封面是否「无效」：缩到 16×9 后同时看**亮度极差**与**平均亮度**。
      *
-     * 只用来识别录屏白屏首帧、黑场片头这类无效封面 —— 正常画面哪怕大面积纯色，
-     * 也总有字幕、边角、渐变把极差拉开。阈值取得很保守（12 级灰阶），
-     * 宁可放过几张真的空白，也不要误判把正常封面换掉。
+     * 为什么不能只看极差：一部暗调影片（夜戏、黑底字幕卡）全画面亮度都在 10~30 之间，
+     * 极差可能只有 10 出头 —— 只判 `max-min<12` 会把它**当成正常封面存下来**，
+     * 用户看到的是一张几乎全黑的卡片，还清不掉（磁盘命中直接返回）。
+     * 这正是「Download 里几部片缩略图一直是黑的」：那些图不是没生成，是被判合格后固化了。
+     *
+     * 两个判据取并集：
+     *  - 极差 < 12：近纯色（白屏首帧、黑场片头、纯色卡）；
+     *  - **平均亮度 < 20**：整体极暗，不管极差多大。
+     *
+     * 为什么平均亮度这一档不能带极差条件（2026-12-09 实测）：
+     *   STARS-311 平均亮度 **1**、极差却有 **105** —— 画面是"黑底 + 黑底上一个亮点
+     *   （字幕/高光）"，极差被那一个亮点拉得很高，但满屏是全黑。上一版加了
+     *   `极差 < 40` 的与条件，正好被这个 105 挡掉，黑图照样被判合格存盘。
+     *
+     *   反例也验证过：DASS-819 视觉上像黑卡，实测平均亮度 **60**、78.5% 的像素
+     *   ≥40，其实是正常的暗场景画面 —— 平均亮度这一档不会误杀它。
+     *
+     * 阈值取 20：实测两台正常片源分别是 40 与 60，两张黑图是 0 与 1，
+     * 中间留足余量；暗调夜景片极少整屏平均低于 20（那已经接近肉眼全黑）。
      */
     private fun isNearlyBlank(bitmap: Bitmap): Boolean {
         val small = runCatching { Bitmap.createScaledBitmap(bitmap, 16, 9, false) }.getOrNull() ?: return false
         var min = 255
         var max = 0
+        var sum = 0L
+        var count = 0
         runCatching {
             for (y in 0 until small.height) {
                 for (x in 0 until small.width) {
@@ -3569,11 +3681,16 @@ object Thumbnails {
                     val l = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
                     if (l < min) min = l
                     if (l > max) max = l
+                    sum += l
+                    count++
                 }
             }
         }
         if (small !== bitmap) runCatching { small.recycle() }
-        return max - min < 12
+        if (count <= 0) return false
+        val range = max - min
+        val mean = (sum / count).toInt()
+        return range < 12 || mean < 20
     }
 
     /** 已经记过的失败特征，避免同一张卡来回滚动时重复写盘 */
@@ -3681,7 +3798,8 @@ object Thumbnails {
         } else {
             frame
         }
-        return centerCrop16x9(scaled)
+        // 不在这里裁：判空要基于完整画面（竖屏录屏裁成 16:9 后只剩中间纯白）
+        return scaled
     }
 
     /**
@@ -3698,11 +3816,17 @@ object Thumbnails {
         context: Context,
         item: VideoItem,
         maxWidth: Int,
+        /** 与网络侧同一档位规则：每点一次「重置缩略图」往后推 30 秒。 */
+        variant: Int = 0,
         diag: (String) -> Unit = {},
     ): Bitmap? {
         val duration = item.durationMs.takeIf { it > 0L }
             ?: cachedDuration(context, item).takeIf { it > 0L }
             ?: 0L
+        // 重置后把候选点整体后移，确保每次换到不同画面；上限片长一半，防止越界
+        val offset = if (variant > 0 && duration > 0L) {
+            minOf(30_000L * variant, duration / 2)
+        } else 0L
         val candidates = LinkedHashSet<Long>()
         if (duration > 0L) {
             candidates += (duration / 10).coerceIn(300L, minOf(10_000L, duration))
@@ -3712,11 +3836,13 @@ object Thumbnails {
             candidates += 1_000L
             candidates += 5_000L
         }
-        for (ms in candidates) {
+        for (baseMs in candidates) {
+            val ms = (baseMs + offset).coerceAtMost(duration)
             val frame = localFrameAt(context, item, ms * 1_000L, maxWidth, diag) ?: continue
             if (!isNearlyBlank(frame)) {
                 Log.i(TAG, "本地抽帧生成封面 位置=${ms}ms")
-                return frame
+                // 判空之后才裁成卡片比例，理由同上（竖屏画面的内容可能只在顶部）
+                return cropCover16x9(frame)
             }
             runCatching { frame.recycle() }
         }
@@ -3761,14 +3887,16 @@ object Thumbnails {
                 bitmap
             }
         }.getOrNull() ?: return@withContext
+        // systemThumbnailByPath 现在返回完整画面，落盘前仍按卡片比例裁一次
+        val cardCover = cropCover16x9(cover)
         runCatching {
             dst.parentFile?.mkdirs()
             FileOutputStream(dst).use { out ->
-                cover.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_LOCAL, out)
+                cardCover.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_LOCAL, out)
             }
             Log.d(TAG, "搬运前预取系统封面 $localPath")
         }
-        memory.put(key, cover)
+        memory.put(key, cardCover)
     }
 
     /** NAS 上常见的「视频名.jpg / .png / .webp」封面，命中后直接缓存，不再抽帧 */    private suspend fun loadRemoteSidecar(
@@ -3833,7 +3961,7 @@ object Thumbnails {
                     true,
                 )
             }.getOrDefault(bitmap)
-            val cropped = centerCrop16x9(scaled)
+            val cropped = cropCover16x9(scaled)
             memory.put(key, cropped)
             Log.d(TAG, "sidecar 命中 ${url.substringAfterLast('/')} ${bytes.size}B $fileName")
             runCatching {
@@ -3901,6 +4029,61 @@ object Thumbnails {
         val rectH = (bottom.toInt() - y).coerceIn(1, h - y)
         if (rectW >= w - 2 && rectH >= h - 2) return src
         val out = runCatching { Bitmap.createBitmap(src, x, y, rectW, rectH) }.getOrNull() ?: return src
+        if (out !== src) runCatching { src.recycle() }
+        return out
+    }
+
+    /**
+     * 竖屏画面裁 16:9 封面：不取正中，而是取「细节最多」的一段。
+     *
+     * 录屏的内容往往集中在顶部（状态栏、文件夹图标），正中是纯白；固定居中裁切会
+     * 得到一张看起来像没图的白卡。做法是在 32px 宽的小图上逐行算亮度方差，用滑动
+     * 窗口找出 16:9 高度内方差总和最大的起点，再按比例映射回原图。
+     * 普通竖屏视频（主要拍摄对象在中间）仍会选中中间那一段。
+     */
+    private fun cropCover16x9(src: Bitmap): Bitmap {
+        val targetRatio = 16f / 9f
+        if (src.width.toFloat() / src.height >= targetRatio) return centerCrop16x9(src)
+        val probeW = 32
+        val probeH = (src.height.toLong() * probeW / src.width).toInt().coerceIn(16, 256)
+        val probe = runCatching { Bitmap.createScaledBitmap(src, probeW, probeH, false) }.getOrNull()
+            ?: return centerCrop16x9(src)
+        val px = IntArray(probeW * probeH)
+        val ok = runCatching { probe.getPixels(px, 0, probeW, 0, 0, probeW, probeH) }.isSuccess
+        runCatching { probe.recycle() }
+        if (!ok) return centerCrop16x9(src)
+        // 每行的亮度方差：纯色行 0，有文字/图标的行明显高
+        val scores = FloatArray(probeH)
+        for (y in 0 until probeH) {
+            var sum = 0L
+            var sumSq = 0L
+            for (x in 0 until probeW) {
+                val c = px[y * probeW + x]
+                val l = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000L
+                sum += l
+                sumSq += l * l
+            }
+            val mean = sum.toFloat() / probeW
+            scores[y] = (sumSq.toFloat() / probeW - mean * mean).coerceAtLeast(0f)
+        }
+        val window = (probeW / targetRatio).toInt().coerceIn(1, probeH)
+        var bestStart = 0
+        var bestScore = -1f
+        var running = 0f
+        for (y in 0 until probeH) {
+            running += scores[y]
+            if (y >= window) running -= scores[y - window]
+            if (y >= window - 1 && running > bestScore) {
+                bestScore = running
+                bestStart = y - window + 1
+            }
+        }
+        // 全是纯色时没有"内容最多"，退回正中裁切
+        if (bestScore <= 0.01f) return centerCrop16x9(src)
+        val cropH = (src.width / targetRatio).toInt().coerceIn(1, src.height)
+        val top = (bestStart.toFloat() / probeH * src.height).toInt().coerceIn(0, src.height - cropH)
+        val out = runCatching { Bitmap.createBitmap(src, 0, top, src.width, cropH) }.getOrNull()
+            ?: return centerCrop16x9(src)
         if (out !== src) runCatching { src.recycle() }
         return out
     }
@@ -4205,6 +4388,9 @@ object Thumbnails {
         knownDurations.clear()
         knownSizes.clear()
         unsupported.clear()
+        // 与「重置缩略图」同理：清缓存后必须清掉取帧失败冷却，否则 10 分钟内
+        // load() 入口直接返回 null，卡片又在等定向通知，永久不出图。
+        thumbCooldownUntil.clear()
         failCounts.clear()
         retryCounts.clear()
         wakeCounts.clear()
@@ -4241,6 +4427,17 @@ object Thumbnails {
                 name.startsWith(".nothumb-epoch-")
             if (!keep) runCatching { f.delete() }
         }
+        // **必须广播 thumbVersion**：卡片的等待循环监听的是 thumbVersion + itemVersion，
+        // 不是 epoch。原来只变 epoch 让卡片丢弃旧图，但那些「正在等图」的卡片
+        // 不会重新 load —— 清完缓存后播放列表 / 历史记录永久不出图，就是这个原因。
+        // epoch 只负责让手里有图的卡片丢弃旧图，两者职责不同，缺一不可。
+        _thumbVersion.value += 1
+        // 等待循环同时监听 itemVersion：清缓存必须让每张的定向版本也跳一次，
+        // 否则「已经卡在 first{} 上等通知」的卡片收不到全局广播（全局版本虽然也变，
+        // 但 combine 只在两者之一变化时放行 —— 全局变了其实就够，这里再补一道保险，
+        // 同时把表清掉，避免旧条目一直占着内存）。
+        itemVersions.values.forEach { it.value += 1 }
+        itemVersions.clear()
         _durationVersion.value += 1
         // 卡片拿到图之后就不再重新取值，必须让 epoch 变化，屏幕上这批卡片才会
         // 重新读一次缓存。没有这一句，清除缓存后当前页仍挂着旧图，直到退出再进来

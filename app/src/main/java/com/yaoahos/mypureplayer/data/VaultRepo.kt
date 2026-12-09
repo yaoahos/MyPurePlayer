@@ -920,11 +920,24 @@ class VaultRepo(
                 var failed = 0
                 var firstError: String? = null
                 list.forEachIndexed { index, entry ->
-                    if (restoreInternal(entry, restoredOut) { p -> onProgress(index, list.size, p) } != null) {
+                    if (restoreInternal(
+                            entry = entry,
+                            restoredOut = restoredOut,
+                            onProgress = { p -> onProgress(index, list.size, p) },
+                            deferScan = true,
+                        ) != null
+                    ) {
                         restored++
                     } else {
                         failed++
                         if (firstError == null) firstError = lastRestoreError
+                    }
+                }
+                // 统一扫一次：restoredOut 里就是这次真的落回原处的路径。
+                // 逐条 deferScan 攒下来，在这里一次交给 MediaScanner。
+                if (restoredOut.isNotEmpty()) {
+                    runCatching {
+                        FileOps.scan(context, *restoredOut.map { it.second }.toTypedArray())
                     }
                 }
                 if (failed > 0) {
@@ -1007,10 +1020,9 @@ class VaultRepo(
 
     fun totalSize(): Long = _entries.value.sumOf { it.sizeBytes }
 
-    /** 把一批视频加密移入保险箱；[group] 用于标记整文件夹隐藏 */
+    /** 把一批视频加密移入保险箱 */
     suspend fun add(
         items: List<VideoItem>,
-        group: String = "",
         onProgress: (Int, Int, Float) -> Unit = { _, _, _ -> },
     ): Result<Int> = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -1048,6 +1060,9 @@ class VaultRepo(
             // 整目录隐藏时，记下这些视频所在的目录：全部搬完之后如果它们已经空了，
             // 把空目录收掉（只删空目录，不做递归删除，绝不碰里面的非视频文件）。
             val touchedDirs = linkedSetOf<File>()
+            // 待扫描的原路径：整批移入结束后一次性交给 MediaScanner。
+            // 逐个扫描是「移入多个文件夹时卡住」的主因（见下面循环里的说明）。
+            val scannedForVault = mutableListOf<String>()
 
             items.forEachIndexed { index, item ->
                 val path = item.localPath
@@ -1130,7 +1145,10 @@ class VaultRepo(
                     lastError = "无法删除原文件：${item.fileName}（请检查「所有文件访问权限」）"
                     return@forEachIndexed
                 }
-                FileOps.scan(context, path)
+                // 不在这里逐个扫描：MediaScanner 每调用一次都要排队进系统媒体库，
+                // 一次移入几十个文件就是几十次往返，用户看到的是「移入时卡住不动」。
+                // 全部搬完在循环外统一扫一次（见文件末尾的 scannedForVault）。
+                scannedForVault += path
                 source.parentFile?.let { touchedDirs += it }
 
                 val entry = VaultEntry(
@@ -1138,11 +1156,10 @@ class VaultRepo(
                     title = item.title,
                     fileName = item.fileName,
                     originalPath = path,
-                    // 只有整目录隐藏（group 非空）才记文件夹名与分组键。
-                    // 单个视频的 item.folderName 是它所在的原目录 —— 拿它当分组依据
-                    // 会让保险箱里凭空多出一个文件夹，看起来像"加错了东西"。
-                    originalFolderName = if (group.isNotBlank()) group else "",
-                    groupKey = if (group.isNotBlank()) path.substringBeforeLast('/', "") else "",
+                    // 保险箱一律按视频平铺；只保留原文件夹名供详情查看，
+                    // groupKey 留空（旧条目里非空的分组键会被忽略，兼容老数据）。
+                    originalFolderName = item.folderName.orEmpty(),
+                    groupKey = "",
                     sizeBytes = item.sizeBytes,
                     durationMs = item.durationMs,
                     width = item.width,
@@ -1151,6 +1168,9 @@ class VaultRepo(
                     // 加密会写出全新的密文文件，mtime 必然是「现在」；上面已经记下源文件的，
                     // 移出时再写回，保证「加密→还原」不改文件日期。
                     originalModified = originalMtime,
+                    // 内容本身的创建时间一起存下来：文件被改名加密后，媒体库已经查不到它，
+                    // 不记的话保险箱详情里就永远只剩「加入时间」。
+                    originalTaken = item.dateTaken,
                     storedName = stored,
                 )
                 // 先落 meta 再写索引：索引写失败（写到一半被杀/空间满）时，
@@ -1177,6 +1197,11 @@ class VaultRepo(
                         if (left != null && left.isEmpty()) d.delete()
                     }
                 }
+                // 整批只扫一次：原路径已经全部处理完，MediaScanner 会一次排空队列。
+                // 用 scanFile 的批量接口而不是逐条调（它内部就是一次 IPC）。
+                if (scannedForVault.isNotEmpty()) {
+                    runCatching { FileOps.scan(context, *scannedForVault.toTypedArray()) }
+                }
                 Result.success(done)
             }
         }
@@ -1186,6 +1211,12 @@ class VaultRepo(
     suspend fun restore(
         entry: VaultEntry,
         onProgress: (Float) -> Unit = {},
+        /**
+         * 是否推迟媒体库扫描（批量移出时传 true）。
+         * 逐条扫会卡：每条一次 MediaScanner IPC，还要和缩略图解码抢 IO；
+         * 调用方在循环后统一扫一次即可。
+         */
+        deferScan: Boolean = false,
     ): Result<String> {
         val restoredOut = mutableListOf<Pair<VaultEntry, String>>()
         // 与回收站同一条原则：对外只返回 Result，不抛异常。
@@ -1194,7 +1225,7 @@ class VaultRepo(
         val result = try {
             withContext(Dispatchers.IO) {
                 mutex.withLock {
-                    val path = restoreInternal(entry, restoredOut, onProgress)
+                    val path = restoreInternal(entry, restoredOut, onProgress, deferScan = deferScan)
                     if (path != null) Result.success(path)
                     else Result.failure(
                         IllegalStateException("移出失败：${lastRestoreError ?: "请检查存储空间与权限"}"),
@@ -1228,6 +1259,12 @@ class VaultRepo(
         entry: VaultEntry,
         restoredOut: MutableList<Pair<VaultEntry, String>>,
         onProgress: (Float) -> Unit = {},
+        /**
+         * 是否推迟媒体库扫描。批量移出时逐条扫会卡：MediaScanner 每次都要排队一次
+         * IPC，几十条就是几十次，中间还会和缩略图解码抢 IO。批量调用方传 true，
+         * 循环结束后统一扫一次。
+         */
+        deferScan: Boolean = false,
     ): String? {
         lastRestoreError = null
         val plain = isPlainStored(entry)
@@ -1310,7 +1347,7 @@ class VaultRepo(
 
         val next = _entries.value.filterNot { it.id == entry.id && it.storedName == entry.storedName }
         writeEntries(next)
-        FileOps.scan(context, target.absolutePath)
+        if (!deferScan) FileOps.scan(context, target.absolutePath)
         restoredOut += entry to target.absolutePath
         return target.absolutePath
     }
@@ -1435,6 +1472,10 @@ class VaultRepo(
         sizeBytes = entry.sizeBytes,
         // 优先用加密前的文件时间；旧条目没有记录时才退回加入保险箱的时间
         dateModified = entry.originalModified.takeIf { it > 0L } ?: entry.addedAt,
+        // 内容本身的创建时间。移出后详情页显示的是「创建时间」，缺了这一项就会退回
+        // 上面那个 mtime（移出时被重写成原值，看着没问题），但**加入时间**那行会
+        // 变成「刚移出的时间」——用户说的「移出保险箱还是显示加入时间」就是这么来的。
+        dateTaken = entry.originalTaken.takeIf { it > 0L } ?: 0L,
         folderName = entry.originalFolderName,
         folderKey = "vault",
         width = entry.width,

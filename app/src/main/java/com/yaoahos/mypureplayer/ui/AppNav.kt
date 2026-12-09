@@ -47,6 +47,7 @@ import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.AppOverlayHost
 import com.yaoahos.mypureplayer.ui.components.AppOverlayHostView
 import com.yaoahos.mypureplayer.ui.components.LocalAppOverlayHost
+import com.yaoahos.mypureplayer.ui.components.Notice
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
@@ -77,6 +78,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import kotlin.math.abs
 import com.yaoahos.mypureplayer.ui.local.LocalScreen
+import com.yaoahos.mypureplayer.ui.local.LocalFolderPickerScreen
 import com.yaoahos.mypureplayer.ui.local.LocalPickerScreen
 import com.yaoahos.mypureplayer.ui.more.AboutScreen
 import com.yaoahos.mypureplayer.ui.more.BackupScreen
@@ -220,6 +222,8 @@ object Routes {
     // 返回 pop 回首页（带常驻底栏）。本地目录只有一层，没有继续下钻。
     const val LOCAL_FOLDER_PATTERN = "localFolder/{folder}?focus={focus}"
     const val PICKER_PATTERN = "picker/{folder}?targetPlaylist={targetPlaylist}"
+    // 添加视频到播放列表时的本机文件夹选择页：整页列表，和网络视频先选共享位置同形态。
+    const val LOCAL_FOLDER_PICKER_PATTERN = "localFolderPicker?targetPlaylist={targetPlaylist}"
 
     // addMode=true：从播放列表进入，点视频只加入目标不跳转，用于批量添加
     fun smb(
@@ -237,6 +241,9 @@ object Routes {
 
     fun picker(folderKey: String, targetPlaylist: String = ""): String =
         "picker/${encode(folderKey)}?targetPlaylist=${encode(targetPlaylist)}"
+
+    fun localFolderPicker(targetPlaylist: String = ""): String =
+        "localFolderPicker?targetPlaylist=${encode(targetPlaylist)}"
 
     fun playlistDetail(playlistId: String): String = "playlist/${encode(playlistId)}"
 
@@ -687,6 +694,11 @@ fun AppRoot() {
     val route = backStackEntry?.destination?.route
     val context = LocalContext.current
 
+    // 切页即关提示：顶部圆角卡片讲的是上一页刚发生的事，留到新页会变成误导。
+    // 按 route 触发（底栏互切也是换 route），清掉消息与去重记录；新页随后发的
+    // 同文案提示仍会立刻出现。
+    androidx.compose.runtime.LaunchedEffect(route) { Notice.clear() }
+
     // 保险箱门禁：VAULT 从返回栈消失即上锁。放在常驻的 AppRoot 而非 VaultScreen 内部——
     // 页面里曾用 DisposableEffect 监听 NavBackStackEntry 的 ON_DESTROY，但组合 dispose 时
     // 的 removeObserver 会先于 ON_DESTROY 事件执行，返回时 observer 已被摘掉、永远收不到
@@ -847,8 +859,22 @@ fun AppRoot() {
         // 返回还得按两次。改成直接问 navController 现在在哪。
         val nowRoute = navController.currentBackStackEntry?.destination?.route
         val shouldNavigate = nowRoute != Routes.PLAYER
+        // 外部应用发起的播放：先把内层页面清掉，只留底栏壳层。
+        //
+        // 场景：用户在保险箱页 → 切到别的应用（onStop 即上锁）→ 那边点视频
+        // 「用本软件打开」。不清栈的话播放页会叠在仍在栈顶的保险箱页上，
+        // 那一页的「锁定中」验证面板与播放页抢同一块屏幕 —— 用户看到的就是
+        // 「播放页里冒出一个保险箱验证弹窗」。
+        val fromExternal = com.yaoahos.mypureplayer.playback.Playback.openFromExternal
         // 无论是否真的跳转，都先消费掉：信号是“一次性事件”，不是可重放的状态
         com.yaoahos.mypureplayer.playback.Playback.consumeOpenPlayer()
+        if (fromExternal && nowRoute != Routes.PLAYER) {
+            // 只清内层页，底栏标签页本身保留（popUpTo 到起始目的地、不 inclusive）
+            navController.popBackStack(
+                navController.graph.findStartDestination().id,
+                inclusive = false,
+            )
+        }
         if (shouldNavigate) {
             // 跳转前先把方向定好。
             //
@@ -1039,6 +1065,16 @@ private fun AppNavHost() {
             PageRoot {
                 LocalScreen(navController, initialFolderKey = folder, focus = focus)
             }
+        }
+
+        composable(
+            route = Routes.LOCAL_FOLDER_PICKER_PATTERN,
+            arguments = listOf(
+                navArgument("targetPlaylist") { type = NavType.StringType; defaultValue = "" },
+            ),
+        ) { entry ->
+            val targetPlaylist = Routes.decode(entry.arguments?.getString("targetPlaylist").orEmpty())
+            PageRoot { LocalFolderPickerScreen(navController, targetPlaylist) }
         }
 
         composable(

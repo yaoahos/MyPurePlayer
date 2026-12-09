@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.components
 
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -23,9 +24,13 @@ import kotlinx.coroutines.flow.asStateFlow
  * 挂在 Activity 根部（与 NoticeOverlay 同级），所以页面跳转 / 退回都不会把它带走 ——
  * 起播失败时可以先退回列表再弹，用户看到的是列表 + 弹窗，而不是黑屏 + 重试。
  *
- * 全站三种提示的分工（同一类操作必须走同一条）：
- *  - [InlineResult]：仅 SMB 编辑面板内的即时校验与连接测试（面板盖住顶部提示条）；
- *  - [Notice]：动作已完成、用户可继续操作的轻量结果，顶部一闪而过；
+ * 全站提示的分工（同一类操作必须走同一条）：
+ *  - **字段校验**：点操作时才提示 —— 复用 [Notice] 的顶部圆角卡片列出缺哪些必填项，
+ *    并把对应的输入框标红（[GlassTextField] 的 `isError`）；打开表单时框是正常色、
+ *    按钮可点。这是用户 2026-12-09 定的口径：不预先吓人、也不把按钮置灰挡住点击。
+ *    格式错误仍留原地红框，不另起一行文字挤进滚动区。
+ *  - [Notice]：动作已完成、用户可继续操作的轻量结果，顶部一闪而过
+ *    （SMB 面板里的「测试连接」结果也走这条，它与网络位置预检同类）；
  *  - [Alerts]：操作被阻断、当前页无法继续的失败，居中弹窗；确认破坏性操作用 ConfirmDialog。
  */
 object Alerts {
@@ -43,6 +48,7 @@ object Alerts {
         const val NETWORK = "网络连接不可用"
         const val LOCATION = "网络位置无法访问"
         const val OPERATION = "操作无法完成"
+        const val REQUIRED = "请填写必填项"
     }
 
     data class Message(

@@ -234,12 +234,24 @@ class StreamRepo(context: Context) {
     private val _streams = MutableStateFlow<List<StreamItem>>(emptyList())
     val streams: StateFlow<List<StreamItem>> = _streams.asStateFlow()
 
+    /**
+     * 是否已经从磁盘载入过。
+     *
+     * [isAlive] 必须区分「真的没有串流」与「还没来得及读盘」：两者在数值上都是空列表，
+     * 但前者意味着这条记录该判失效（会连带清理历史），后者只是"还不知道"。
+     * 冷启动后、Graph 初始化完成前就点历史，正是后一种情形 —— 不做这个标记，
+     * 用户的历史会被整批判成「串流已删除」。
+     */
+    @Volatile
+    private var loaded = false
+
     suspend fun load() {
         _streams.value = store.read()
+        loaded = true
     }
 
     suspend fun add(name: String, url: String): StreamItem = rw.withLock {
-        // id 用毫秒时间戳：批量创建副本时同一毫秒内会连加几条，直接取 now 会撞号，
+        // id 用毫秒时间戳：连续添加时同一毫秒内可能连加几条，直接取 now 会撞号，
         // 列表 key 重复会让 Compose 崩。这里保证严格大于现有最大值。
         val nextId = maxOf(
             System.currentTimeMillis(),
@@ -249,6 +261,7 @@ class StreamRepo(context: Context) {
         val stamped = _streams.value + item
         store.write(stamped)
         _streams.value = stamped
+        loaded = true
         item
     }
 
@@ -266,6 +279,7 @@ class StreamRepo(context: Context) {
         val stamped = _streams.value.toMutableList().also { it[index] = updated }
         store.write(stamped)
         _streams.value = stamped
+        loaded = true
         updated
     }
 
@@ -274,17 +288,89 @@ class StreamRepo(context: Context) {
         val stamped = items.toList()
         store.write(stamped)
         _streams.value = stamped
+        loaded = true
     }
 
     suspend fun delete(id: Long) = rw.withLock {
         val stamped = _streams.value.filterNot { it.id == id }
         store.write(stamped)
         _streams.value = stamped
+        loaded = true
+    }
+
+    /**
+     * 这条串流记录现在还指向一个存在的地址吗。
+     *
+     * 串流条目在历史与「正在播放」里是**快照**：删掉或改掉串流之后，旧快照仍留在队列里。
+     * 本地与网络条目都有统一的失效判断（见 `FileLocation.unavailableReason`、
+     * `Playback.missingReasonForNavigation`），串流这边以前是直接放行，于是
+     * 「删了串流还能点进播放页，进去才失败」。
+     *
+     * 两种 id 都要认：列表与历史里存的是 `stream:<数据库 id>`，而「新建后立即播放」
+     * 那条存的是 `stream:<url>`（见 StreamsScreen 的新建分支）。只按其中一种查，
+     * 另一种就会永远查不到、被判成已删除。
+     *
+     * **按 id 命中还不够**：编辑串流可以只改地址，id 保持不变（见 [update]）。
+     * 这时旧快照带着旧 url，点开只会连到写错的地址。所以命中 id 之后还要比对 url，
+     * 地址被改过就按「已删除」处理 —— 用户改地址的本意就是「原来那条别用了」。
+     *
+     * 查的是**内存里的列表**，调用前必须已 load 过（Graph 初始化时就载入，
+     * 之后每次增删改都会更新）。这里不做挂起、不读磁盘：它要在点击的同帧给出结论。
+     */
+    fun isAlive(itemId: String, uri: String): Boolean {
+        // 还没读盘就一律当「还在」：此时空列表只代表"不知道"，不代表"没有"。
+        // 误判成失效会连带清掉历史与队列，代价远大于多放一条死记录。
+        if (!loaded) return true
+        return remembersStream(_streams.value, itemId, uri)
+    }
+
+    companion object {
+        /**
+         * 「这条串流快照是否仍对应当前配置里的一条串流」。
+         *
+         * 抽成纯函数是为了能单测：这里是三处判定（起播、加入列表、历史清理）的共同结论，
+         * 一旦判反，后果是误删用户历史或把死记录当活记录，两者都比不判更难解释。
+         *
+         * 两种 id 写法都要认：
+         *  - `stream:<数据库 id>`：列表与历史里存的（见 `StreamsScreen.toVideoItem`）
+         *  - `stream:<原始 url>`：新建后立即播放那条（见新建分支），此时还没有 id 可用
+         *
+         * 命中 id 之外还要比对 url：编辑串流可以只改地址、id 不变（见 [update]），
+         * 旧快照带着旧地址，点开只会连到写错的地方 —— 用户改地址的本意就是「原来那条别用了」。
+         */
+        fun remembersStream(streams: List<StreamItem>, itemId: String, uri: String): Boolean {
+            if (streams.isEmpty()) return false
+            if (itemId.startsWith(STREAM_ID_PREFIX)) {
+                val raw = itemId.removePrefix(STREAM_ID_PREFIX)
+                // 曾经按数据库 id 存：id 还在、且地址没被改写，才算这条记录仍有意义
+                raw.toLongOrNull()?.let { id ->
+                    val current = streams.firstOrNull { it.id == id }
+                    return current != null && current.url == uri
+                }
+                // 曾经按原始地址存：这个地址仍在配置里即视为有效
+                return streams.any { it.url == raw }
+            }
+            // 没有前缀的调用方（配置恢复后的旧条目）按 uri 兜底
+            return streams.any { it.url == uri }
+        }
     }
 }
 
+/** 串流条目在 VideoItem 里的 id 前缀，见 `StreamsScreen.toVideoItem` */
+const val STREAM_ID_PREFIX = "stream:"
+
 /** 观看历史（最多保留 300 条，同一条目滚动更新） */
-class HistoryRepo(private val context: Context) {
+class HistoryRepo(
+    private val context: Context,
+    /**
+     * 串流条目是否还存在于配置里：`(videoId, uri) -> Boolean`。
+     *
+     * 由 `Graph` 在构造后注入（`StreamRepo` 与本类同级，直接引用会形成两个仓库互相持有一份，
+     * 也把「历史」绑死在「串流」上）。判据只有一处（[StreamRepo.isAlive]），
+     * 起播、加入列表、历史清理三处共用同一个结论。
+     */
+    private val streamsAlive: (String, String) -> Boolean = { _, _ -> true },
+) {
 
     private val store = JsonStore(
         File(context.filesDir, "history.json"),
@@ -466,6 +552,7 @@ class HistoryRepo(private val context: Context) {
                 height = item.height,
                 folderName = item.folderName,
                 dateModified = item.dateModified,
+                dateTaken = item.dateTaken,
                 localPath = item.localPath,
             )
             val next = (_history.value.filterNot { it.videoId == item.id && it.source == item.source } + entry)
@@ -525,8 +612,12 @@ class HistoryRepo(private val context: Context) {
      * 文件管理器或别的应用里把文件删掉 —— 那些路径不经过本应用，历史里就会留下
      * 一点就报错的死条目。打开历史页时做一次兜底，比等用户碰壁再解释好。
      *
-     * 只处理 [MediaSource.LOCAL]：SMB / 串流的存在性要联网才知道，
+     * 只处理 [MediaSource.LOCAL] 与 [MediaSource.STREAM]：SMB 的存在性要联网才知道，
      * 每次开页都去连一遍服务器不现实，也容易误删（服务器只是暂时离线）。
+     *
+     * 串流**可以**在这里查：它的配置就在本机内存里（`streams.json`），判断零成本、
+     * 不会误删。以前只当「联网才知道」，于是删掉串流后历史里一直留着一条点了就报错的
+     * 记录 —— 明明是本机能回答的问题，却被归到了「问不到」那一类。
      */
     suspend fun pruneMissing(): Int = withContext(Dispatchers.IO) {
         rw.withLock {
@@ -544,6 +635,10 @@ class HistoryRepo(private val context: Context) {
 
     /** 查不到 / 读失败一律当作「还在」：宁可留一条死记录，也不能把用户的历史删掉 */
     private fun isGone(entry: HistoryEntry): Boolean {
+        // 串流的判据与起播、加入列表同源（见 StreamRepo.isAlive），三处口径一致
+        if (entry.source == MediaSource.STREAM) {
+            return !streamsAlive(entry.videoId, entry.uri)
+        }
         if (entry.source != MediaSource.LOCAL) return false
         val uri = entry.uri
         return when {

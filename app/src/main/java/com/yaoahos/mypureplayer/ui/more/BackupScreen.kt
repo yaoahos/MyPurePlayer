@@ -1,6 +1,7 @@
 package com.yaoahos.mypureplayer.ui.more
 
 import com.yaoahos.mypureplayer.data.IssueText
+import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.compose.foundation.background
@@ -155,6 +156,20 @@ fun BackupScreen(navController: NavHostController) {
             if (busyOp == op) shownBusyOp = op
         }
     }
+    // 必填校验只在点操作时做：点之前输入框是正常色、按钮都能点；
+    // 点之后缺哪项弹卡片提示并把对应框标红，填上就恢复。
+    var validated by remember { mutableStateOf(false) }
+    val davUserMissing = davUser.isBlank()
+    val davPasswordMissing = davPassword.isBlank()
+    val davPortInvalid = davPort.toIntOrNull()?.let { it !in 1..65535 } ?: true
+    val backupPasswordMissing = backupPassword.length < BackupCrypto.MIN_PASSWORD
+    val deviceNameMissing = deviceName.isBlank()
+    val userError = validated && davUserMissing
+    val davPasswordError = validated && davPasswordMissing
+    val portError = validated && davPortInvalid
+    val backupPasswordError = validated && backupPasswordMissing
+    val deviceNameError = validated && deviceNameMissing
+
     // 已落盘的连接配置：测试成功时据此判断还需不需要提醒「请点击保存」。
     var savedConfig by remember { mutableStateOf(seed) }
     // 解密并解析成功、等待用户确认的备份
@@ -230,15 +245,35 @@ fun BackupScreen(navController: NavHostController) {
             davPassword == saved.password
     }
 
-    fun hasBase(): Boolean {
-        if (base().isNotBlank()) return true
-        Notice.warn("请先填写地址")
-        return false
+    /**
+     * 必填校验只在点按钮时做：缺项弹卡片提示，并把对应输入框标红。
+     *
+     * 地址故意不设为必填 —— 留空时用 [ConfigBackup.DEFAULT_DAV_URL]（坚果云），
+     * 输入框的 placeholder 也写明了这一点；必填的是真正决定能否连上/加密的字段。
+     */
+    fun validate(needDav: Boolean, needCloud: Boolean): Boolean {
+        validated = true
+        val missing = mutableListOf<String>()
+        if (needDav) {
+            if (davUserMissing) missing += "WebDAV 账号"
+            if (davPasswordMissing) missing += "WebDAV 密码"
+            if (davPortInvalid) missing += "端口（1~65535）"
+        }
+        if (needCloud) {
+            if (backupPasswordMissing) missing += "备份密码（至少 ${BackupCrypto.MIN_PASSWORD} 位）"
+            if (deviceNameMissing) missing += "设备名称"
+        }
+        if (missing.isNotEmpty()) {
+            // 复用全站顶部圆角提示卡（不是居中弹窗，也不是另画一张卡）
+            Notice.error("请填写：${missing.joinToString("、")}")
+            return false
+        }
+        return true
     }
 
     /** 显式保存：只登记定时任务，绝不上传，避免刚填完地址就把空配置推上云端。 */
-    fun saveConnection() {
-        if (!hasBase()) return
+    fun saveConnection(needDav: Boolean, needCloud: Boolean) {
+        if (!validate(needDav, needCloud)) return
         scope.launch {
             busyOp = "保存"
             val r = runCatching {
@@ -253,13 +288,6 @@ fun BackupScreen(navController: NavHostController) {
                 Notice.success("已保存")
             }.onFailure { Notice.error(IssueText.reason(it, "保存失败")) }
         }
-    }
-
-    /** 云端备份（手动与自动）都靠这份口令，没设就不该往下走 */
-    fun hasCloudPassword(): Boolean {
-        if (backupPassword.length >= BackupCrypto.MIN_PASSWORD) return true
-        Notice.warn("请先设置备份密码（至少 ${BackupCrypto.MIN_PASSWORD} 位）")
-        return false
     }
 
     fun reportResult(r: ConfigBackup.RestoreResult) {
@@ -320,7 +348,7 @@ fun BackupScreen(navController: NavHostController) {
 
     /** 云端文件选好后下载、用已保存的备份密码解密，再交给确认框。 */
     fun loadCloudFile(file: CloudBackup.RemoteFile) {
-        if (!hasCloudPassword()) return
+        if (!validate(needDav = true, needCloud = true)) return
         scope.launch {
             busyOp = "读取备份"
             val result = runCatching {
@@ -335,7 +363,7 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun loadCloudList() {
-        if (!hasBase() || !hasCloudPassword()) return
+        if (!validate(needDav = true, needCloud = true)) return
         scope.launch {
             busyOp = "恢复"
             val result = runCatching {
@@ -350,7 +378,7 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun uploadCloud() {
-        if (!hasBase() || !hasCloudPassword()) return
+        if (!validate(needDav = true, needCloud = true)) return
         scope.launch {
             busyOp = "上传"
             val result = runCatching {
@@ -374,10 +402,7 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun chooseAutoHours(hours: Int) {
-        if (hours > 0 && backupPassword.length < BackupCrypto.MIN_PASSWORD) {
-            Notice.warn("请先设置备份密码，否则后台无法加密备份")
-            return
-        }
+        if (hours > 0 && !validate(needDav = true, needCloud = true)) return
         autoHours = hours
         scope.launch {
             busyOp = "自动备份"
@@ -446,7 +471,7 @@ fun BackupScreen(navController: NavHostController) {
             BackupGroup("本机文件") {
                 BackupActionRow(
                     title = "备份到本机",
-                    subtitle = "位置自选，文件名自动生成；点击后输入备份密码",
+                    subtitle = "位置自选，文件名自动生成",
                     enabled = !busy,
                     onClick = {
                         pendingLocalPassword = null
@@ -486,6 +511,7 @@ fun BackupScreen(navController: NavHostController) {
                             portEdited = true
                         },
                         label = "端口",
+                        isError = portError,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.width(108.dp),
                     )
@@ -501,12 +527,14 @@ fun BackupScreen(navController: NavHostController) {
                     value = davUser,
                     onValueChange = { davUser = it },
                     label = "账号",
+                    isError = userError,
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
                 )
                 GlassTextField(
                     value = davPassword,
                     onValueChange = { davPassword = it },
                     label = "密码",
+                    isError = davPasswordError,
                     visualTransformation = if (showDavPassword) {
                         VisualTransformation.None
                     } else {
@@ -536,7 +564,7 @@ fun BackupScreen(navController: NavHostController) {
                         text = "测试",
                         loading = shownBusyOp == "测试",
                         onClick = {
-                            if (busy || !hasBase()) return@GlassButton
+                            if (busy || !validate(needDav = true, needCloud = false)) return@GlassButton
                             scope.launch {
                                 busyOp = "测试"
                                 // 测试只验证当前输入框里的值；失败不应覆盖已保存的连接
@@ -557,7 +585,7 @@ fun BackupScreen(navController: NavHostController) {
                     GlassButton(
                         text = "保存",
                         loading = shownBusyOp == "保存",
-                        onClick = { if (!busy) saveConnection() },
+                        onClick = { if (!busy) saveConnection(needDav = true, needCloud = false) },
                     )
                 }
             }
@@ -582,6 +610,7 @@ fun BackupScreen(navController: NavHostController) {
                     onValueChange = { backupPassword = it },
                     label = "备份密码",
                     placeholder = "至少 ${BackupCrypto.MIN_PASSWORD} 位",
+                    isError = backupPasswordError,
                     visualTransformation = if (showBackupPassword) {
                         VisualTransformation.None
                     } else {
@@ -600,6 +629,7 @@ fun BackupScreen(navController: NavHostController) {
                     onValueChange = { deviceName = it },
                     label = "设备名称",
                     placeholder = DeviceProfile.hardwareName(),
+                    isError = deviceNameError,
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
                 )
                 if (deviceId.isNotBlank()) {
@@ -635,7 +665,7 @@ fun BackupScreen(navController: NavHostController) {
                     GlassButton(
                         text = "保存",
                         loading = shownBusyOp == "保存",
-                        onClick = { if (!busy) saveConnection() },
+                        onClick = { if (!busy) saveConnection(needDav = false, needCloud = true) },
                     )
                     GlassButton(
                         text = "上传",
@@ -730,10 +760,7 @@ fun BackupScreen(navController: NavHostController) {
                             append(" · ")
                         }
                         if (file.modified > 0) {
-                            append(
-                                SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-                                    .format(Date(file.modified)),
-                            )
+                            append(Formats.formatDateTime(file.modified))
                             append(" · ")
                         }
                         append(formatSize(file.sizeBytes))
@@ -808,12 +835,16 @@ fun BackupScreen(navController: NavHostController) {
     }
 }
 
-private fun formatSize(bytes: Long): String = when {
-    bytes <= 0 -> "大小未知"
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> String.format(Locale.getDefault(), "%.1f KB", bytes / 1024f)
-    else -> String.format(Locale.getDefault(), "%.1f MB", bytes / (1024f * 1024f))
-}
+/**
+ * 备份文件的体积：**复用 [Formats.formatSize]**，不再各写一份。
+ *
+ * 以前这里有一套只到 MB 的独立实现，与 Formats 的（带 KB/MB/GB/TB 五档）并存：
+ * 同一个概念两种结果（1.5GB 的备份在这里显示「1536.0 MB」），且都 new 格式化对象。
+ * Formats 对 0 返回空串（本意是"没有可显示的值"），备份页需要一句明确的「大小未知」，
+ * 所以只在空串时补一句。
+ */
+private fun formatSize(bytes: Long): String =
+    Formats.formatSize(bytes).ifEmpty { "大小未知" }
 
 @Composable
 private fun AutoBackupRow(
@@ -834,7 +865,7 @@ private fun AutoBackupRow(
         append(interval)
         if (lastSyncAt > 0) {
             append(" · 上次 ")
-            append(SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(lastSyncAt)))
+            append(Formats.formatShortDateTime(lastSyncAt))
         }
         if (lastResult.isNotBlank()) append(" · ").append(lastResult)
     }
@@ -1009,7 +1040,7 @@ private fun SkeletonCard(titleWidth: Float, lines: Int, height: Dp) {
         Modifier
             .fillMaxWidth()
             .height(height)
-            .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius), elevation = 0.dp)
+            .appGlassSurface(RoundedCornerShape(PageMetrics.CardRadius))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

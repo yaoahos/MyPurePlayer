@@ -130,12 +130,39 @@ object Formats {
             diff < hour -> "${diff / minute} 分钟前"
             diff < day -> "${diff / hour} 小时前"
             diff < 30 * day -> "${diff / day} 天前"
-            else -> {
-                val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-                fmt.format(java.util.Date(timestamp))
-            }
+            else -> formatDate(timestamp)
         }
     }
+
+    /**
+     * 全项目唯一的日期/时间格式化入口。
+     *
+     * 之前 `SimpleDateFormat("yyyy-MM-dd HH:mm")` 在 10 多个文件里各写各的，
+     * 每处都在调用点 `new` 一个（列表里逐行调用就是逐行建对象、逐行解析时区），
+     * 而且格式不统一（有的 `MM-dd`、有的带秒）。这里统一成三个用途明确的档位，
+     * 内部复用同一个 ThreadLocal 实例。
+     */
+    private val dateTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
+        override fun initialValue() = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    }
+    private val dateFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
+        override fun initialValue() = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+    }
+    private val shortDateTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
+        override fun initialValue() = java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    }
+
+    /** `yyyy-MM-dd HH:mm`（详情、串流、备份时间这些要完整但不含秒的地方） */
+    fun formatDateTime(ms: Long): String =
+        dateTimeFormat.get()!!.format(java.util.Date(ms))
+
+    /** `yyyy-MM-dd`（只关心哪一天） */
+    fun formatDate(ms: Long): String =
+        dateFormat.get()!!.format(java.util.Date(ms))
+
+    /** `MM-dd HH:mm`（空间紧张的列表副标题） */
+    fun formatShortDateTime(ms: Long): String =
+        shortDateTimeFormat.get()!!.format(java.util.Date(ms))
 
     /**
      * 视频文件的 MIME 类型（全项目唯一映射表：本地分享与本地流服务器共用）。

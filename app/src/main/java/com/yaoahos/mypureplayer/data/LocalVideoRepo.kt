@@ -171,6 +171,9 @@ class LocalVideoRepo(private val context: Context) {
             // 低版本拼进 projection 会让整条查询因未知列失败，所以按版本加。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.Video.Media.ORIENTATION)
+                // 系统相册显示的那个时间就是这个：媒体库从容器元数据里索引出的拍摄/创建时间。
+                // 只有 API 29+ 才有这一列（毫秒），低版本拼进来会让整条查询失败。
+                add(MediaStore.Video.Media.DATE_TAKEN)
             }
             add(MediaStore.Video.Media.DATA)
         }.toTypedArray()
@@ -199,6 +202,12 @@ class LocalVideoRepo(private val context: Context) {
             val hIdx = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
             val orientationIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 c.getColumnIndex(MediaStore.Video.Media.ORIENTATION)
+            } else {
+                -1
+            }
+            // DATE_TAKEN 只有 API 29+ 存在，且单位是**毫秒**（DATE_ADDED/MODIFIED 是秒）
+            val takenIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                c.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
             } else {
                 -1
             }
@@ -255,8 +264,17 @@ class LocalVideoRepo(private val context: Context) {
                         durationMs = if (durIdx >= 0) c.getLong(durIdx) else 0L,
                         sizeBytes = size,
                         dateModified = if (dateIdx >= 0) c.getLong(dateIdx) * 1000L else 0L,
-                        // DATE_ADDED 也是秒级时间戳；作为「创建时间」展示
+                        // DATE_ADDED 是秒级时间戳，这里只是「媒体库什么时候收录的」
                         dateAdded = if (addedIdx >= 0) c.getLong(addedIdx) * 1000L else 0L,
+                        // DATE_TAKEN 按文档是毫秒，但个别 ROM 会写成秒级 —— 那样直接展示
+                        // 会跑到 1970 年。小于 1e11（约 1973 年）的毫秒值不可能是真实拍摄时间，
+                        // 按秒补齐。宁可用一条兜底规则，也不要给用户看一个荒唐的日期。
+                        dateTaken = if (takenIdx >= 0 && !c.isNull(takenIdx)) {
+                            val raw = c.getLong(takenIdx)
+                            if (raw in 1L until 100_000_000_000L) raw * 1000L else raw
+                        } else {
+                            0L
+                        },
                         folderName = folderName,
                         folderKey = folderKey,
                         width = width,

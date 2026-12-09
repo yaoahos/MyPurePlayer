@@ -126,7 +126,7 @@ import com.yaoahos.mypureplayer.ui.openPlayer
  * - 点视频 = 用本列表作为队列起播；
  * - 长按 = 选择态，可播放 / 详情 / 移除（不删文件）；
  * - 顶栏提供搜索 / 清空 / 排序，重命名与删除已移到主页长按菜单；
- * - 右下角 + = 添加视频（本机文件夹 / 网络共享，均只取直属视频）。
+ * - 右下角 + = 添加视频（本机/网络均先在整页选择来源，再进目录选视频，只取直属视频）。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -206,10 +206,15 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
             Thumbnails.resumeRemoteThumbs()
         }
     }
+    // 离开页面时取消这一批还在排队的抽帧（与 SMB 目录页同一处理）。
+    // 不取消的话，连进几个播放列表后旧任务会堆满 remoteSemaphore，
+    // 新页面的封面和「重置缩略图」都排在队尾，表现就是越用越卡、点了没反应。
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { Thumbnails.cancelPendingThumbs() }
+    }
     var previewSort by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
     var previewGrid by remember { mutableStateOf<Boolean?>(null) }
     var addSheetOpen by remember { mutableStateOf(false) }
-    var localFoldersOpen by remember { mutableStateOf(false) }
     var serverPickerOpen by remember { mutableStateOf(false) }
 
     val members = remember(allMembers, query) {
@@ -246,7 +251,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         topBar = {
             PageTopBar(
                 title = title,
-                subtitle = if (selection.active) "点击勾选或取消" else "共 ${allMembers.size} 个视频",
+                subtitle = if (selection.active) null else "共 ${allMembers.size} 个视频",
                 onBack = {
                     when {
                         searchOpen -> { searchOpen = false; query = "" }
@@ -257,6 +262,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                 backIcon = if (searchOpen || selection.active) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack,
                 backLabel = if (searchOpen) "关闭搜索" else if (selection.active) "退出选择" else "返回",
                 actions = {
+                    // 空列表（含「正在播放」队列为空）时搜索/清空/排序都没有对象，右上角只留返回键。
+                    // 判断用 allMembers 而不是 members：搜索没命中时按钮必须还在，否则关不掉搜索。
                     if (!searchOpen && !selection.active && !gone && allMembers.isNotEmpty()) {
                         IconButton(onClick = { searchOpen = true }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
@@ -364,25 +371,15 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                     gone -> EmptyState(
                         icon = Icons.Rounded.Info,
                         title = "播放列表不存在",
-                        message = "这个列表可能已被删除。",
                     )
-                    // 空列表不给按钮：右下角已经有 + 了，同一个动作摆两处反而分散注意。
-                    // 说明文字直接指向那个加号即可（早先这里还自己拼过一行 Button，
-                    // 会被 EmptyState 内部的 fillMaxSize 挤到屏幕最底，已一并删掉）。
-                    // 「正在播放」只由真实播放行为填充，所以它连文案都不同。
+                    // 空列表只留图标 + 标题：右下角已有 +，不再写操作指引。
                     allMembers.isEmpty() -> EmptyState(
                         icon = Icons.Rounded.PlayArrow,
                         title = "列表还是空的",
-                        message = if (isNowPlaying) {
-                            "打开任意视频会自动把同目录的视频加入这里，不能手动添加。"
-                        } else {
-                            "点击右下角「+」添加视频或整个文件夹。"
-                        },
                     )
                     members.isEmpty() -> EmptyState(
                         icon = Icons.Rounded.Search,
                         title = "没有匹配的视频",
-                        message = "换个关键词试试。",
                     )
                     else -> {
                         val useGrid = previewGrid ?: gridMode
@@ -776,38 +773,15 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
             videos = videos,
             servers = servers,
             onDismiss = { addSheetOpen = false },
-            onLocal = { addSheetOpen = false; localFoldersOpen = true },
+            // 本机与网络一样：先进整页来源选择，再进目录选视频。不是弹窗。
+            onLocal = {
+                addSheetOpen = false
+                navController.navigateOnce(
+                    Routes.localFolderPicker(targetPlaylist = if (isNowPlaying) "" else playlistId)
+                )
+            },
             onNetwork = { addSheetOpen = false; serverPickerOpen = true },
         )
-    }
-
-    if (localFoldersOpen) {
-        val groups = remember(videos) { Graph.local.folders() }
-        GlassChoiceDialog(title = "选择文件夹", onDismiss = { localFoldersOpen = false }) {
-            // 标题由 GlassChoiceDialog 统一画（titleMedium）。这里原来又写了一个
-            // headlineSmall 的同名标题，同一句话上下各一遍、字号还不一样。
-            LazyColumn(
-                Modifier.heightIn(max = 320.dp),
-                verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
-            ) {
-                items(groups, key = { it.key }) { group ->
-                    GlassChoiceRow(
-                        icon = Icons.Rounded.Folder,
-                        title = group.name,
-                        subtitle = "${group.videos.size} 个视频",
-                    ) {
-                        localFoldersOpen = false
-                        navController.navigateOnce(
-                            Routes.picker(group.key, targetPlaylist = if (isNowPlaying) "" else playlistId)
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                GlassDialogButton(onClick = { localFoldersOpen = false }) { Text("取消") }
-            }
-        }
     }
 
     if (serverPickerOpen) {

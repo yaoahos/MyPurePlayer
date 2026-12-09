@@ -23,12 +23,24 @@ data class VideoItem(
     /** 文件修改时间（本地取 MediaStore.DATE_MODIFIED，SMB 取服务器 lastWriteTime） */
     val dateModified: Long = 0L,
     /**
-     * 媒体库收录时间（MediaStore.DATE_ADDED），信息面板里作为「创建时间」展示。
+     * 媒体库收录时间（MediaStore.DATE_ADDED）。
      *
-     * 只有本地扫描会填；SMB 没有可对应的字段，保持 0 由界面显示「—」。
-     * 旧数据 / 播放列表快照没有这个字段，反序列化时按 0 处理。
+     * 注意它**不是**「创建时间」：值等于文件第一次被媒体库扫到的时刻。从电脑拷进来的电影，
+     * 这个时间是拷贝那一刻，而不是片子的拍摄/发行时间 —— 以前信息面板把它标成
+     * 「创建时间」，用户拿它跟系统相册对照就会觉得对不上（相册显示的是 [dateTaken]）。
+     *
+     * 只有本地扫描会填；SMB 没有可对应的字段，保持 0。
      */
     val dateAdded: Long = 0L,
+    /**
+     * 内容本身的拍摄/创建时间（MediaStore.DATE_TAKEN，API 29+，**毫秒**）。
+     *
+     * 这就是系统相册显示的那个时间：媒体库从容器元数据（MediaMetadataRetriever
+     * 的 METADATA_KEY_DATE）里索引出来的，跨设备、跨拷贝都保持不变。
+     * 低于 API 29 或文件没有该元数据时为 0 —— 此时界面退回用 [dateModified] 展示，
+     * 绝不拿「收录时间」冒充。
+     */
+    val dateTaken: Long = 0L,
     /** 展示用所在文件夹名 */
     val folderName: String = "",
     /** 分组键：本地为 bucketId，SMB 为目录地址 */
@@ -141,6 +153,14 @@ data class HistoryEntry(
     val folderName: String = "",
     val dateModified: Long = 0L,
     /**
+     * 内容本身的拍摄/创建时间（[VideoItem.dateTaken] 的快照）。
+     *
+     * 历史页的详情弹窗要显示「创建时间」，而从历史打开时未必还能从媒体库取到实时值
+     * （文件被移走、或换了设备恢复备份）。和其余详情字段一样，这条记录自带一份。
+     * 旧数据没有这个字段，反序列化按 0 处理，界面会退回显示修改时间。
+     */
+    val dateTaken: Long = 0L,
+    /**
      * 本地文件的真实路径。
      *
      * [videoId] / [uri] 用的是 MediaStore 的 content:// 行号，重新扫描、移动文件或
@@ -250,6 +270,16 @@ data class PlayerUiState(
      * 只能把播放能力关掉并提示，列表/缩略图等不依赖 native 的功能照常可用。
      */
     val engineMissing: Boolean = false,
+    /**
+     * 当前 [error] 属于「起播前就能确定」的失败（文件不存在、没有权限、配置被删）——
+     * 这类要在列表页弹窗，不该让用户先进播放页再看一行黑底白字。
+     *
+     * 与之相对的是加载/播放过程中才发现的问题（解码失败、断流、格式不支持），
+     * 那些留在播放页的错误态 + 重试按钮上。
+     * 用户原话：「视频文件不存在为什么也在播放界面报错……加载之前就知道问题了
+     * 肯定是弹窗报错」。
+     */
+    val errorPreflight: Boolean = false,
 )
 
 /** 字幕轨道 */
@@ -331,11 +361,10 @@ data class VaultEntry(
     val originalPath: String,
     val originalFolderName: String = "",
     /**
-     * 只有「整个文件夹」被加入保险箱时才非空：值是原文件夹的绝对路径，用作保险箱内的分组键。
+     * 旧版分组键：当年整夹隐藏时用它记原目录绝对路径。
      *
-     * 单独加入的视频必须留空 —— 否则保险箱会按它的**原目录**自动长出一个文件夹，
-     * 用户看到的就是「明明只加了一个视频，里面却多出一个上层文件夹」。
-     * 默认值让旧数据（没有这个字段）自然落到根目录，不会凭空分组。
+     * 保险箱现按视频平铺，新条目一律留空，旧条目即使带着这个值也不再用于分组；
+     * 字段保留只为反序列化旧数据不丢字段，默认值让新条目自然落在根目录。
      */
     val groupKey: String = "",
     val sizeBytes: Long = 0L,
@@ -350,6 +379,15 @@ data class VaultEntry(
      * 这中间不记录的话 mtime 必然变成还原那一刻。旧数据按 0 处理。
      */
     val originalModified: Long = 0L,
+    /**
+     * 入箱前源文件的内容创建/拍摄时间（[VideoItem.dateTaken]）。
+     *
+     * 与 [originalModified] 分开两个字段：mtime 是「文件最后一次被写」的时间（拷贝、
+     * 加密、还原都会改它），而这一个是片子本身的时间、就是系统相册显示的那一个。
+     * 保险箱里的文件被改名加密后，媒体库已经查不到它了 —— 不在入箱时记下来，
+     * 详情页就永远只剩「加入时间」。旧数据按 0 处理，界面不显示这一行。
+     */
+    val originalTaken: Long = 0L,
     /** 加密后的存储文件名 */
     val storedName: String,
 )

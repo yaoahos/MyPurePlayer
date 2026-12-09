@@ -219,11 +219,6 @@ object NetworkState {
         return sameSubnet(local, link.prefixLength, target)
     }
 
-    private fun isIpv4DefaultRoute(route: RouteInfo): Boolean {
-        val prefix = route.destination as? IpPrefix ?: return false
-        return prefix.address is Inet4Address && prefix.prefixLength == 0
-    }
-
     /**
      * 这条路由能否把包送到目标网段。
      *

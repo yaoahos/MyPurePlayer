@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
@@ -362,7 +363,7 @@ fun LocalScreen(
     val orderedAll = remember(baseVideos, sortKey, ascending, durationTick) {
         val comparator: Comparator<VideoItem> = when (sortKey) {
             SortKey.NAME -> compareBy(NaturalOrder) { it.title }
-            SortKey.DATE -> compareBy { it.dateModified }
+            SortKey.DATE -> compareBy { it.dateTaken.takeIf { t -> t > 0L } ?: it.dateModified }
             SortKey.DURATION -> compareBy { mediaDuration(it) }
             SortKey.SIZE -> compareBy { it.sizeBytes }
         }
@@ -483,6 +484,7 @@ fun LocalScreen(
         text: String,
         showProgress: Boolean,
         block: suspend ((Float, String?) -> Unit) -> String,
+        onDone: ((Boolean) -> Unit)? = null,
     ) {
         scope.launch {
             // 遮罩延迟 [BUSY_SHOW_DELAY_MS] 出现，与下拉刷新同一门槛。
@@ -518,15 +520,20 @@ fun LocalScreen(
                 onSuccess = { scanThenNotice(it) },
                 onFailure = { scanThenNotice(IssueText.reason(it, "操作失败"), error = true) },
             )
+            onDone?.invoke(result.isSuccess)
         }
     }
 
-    fun runBusyProgress(text: String, block: suspend ((Float, String?) -> Unit) -> String) {
-        runBusyInternal(text, showProgress = true, block)
+    fun runBusyProgress(
+        text: String,
+        block: suspend ((Float, String?) -> Unit) -> String,
+        onDone: ((Boolean) -> Unit)? = null,
+    ) {
+        runBusyInternal(text, showProgress = true, block, onDone)
     }
 
     fun runBusy(text: String, block: suspend () -> String) {
-        runBusyInternal(text, showProgress = false) { block() }
+        runBusyInternal(text, showProgress = false, block = { block() })
     }
 
     // 目录层级改由 NavHost 目的地承载后，这一层不再是「页内位移」，而是整页转场：
@@ -538,7 +545,7 @@ fun LocalScreen(
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 $selectedCount 项",
-                    subtitle = "点击勾选或取消 · 右上角可全选",
+                    subtitle = null,
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -568,14 +575,18 @@ fun LocalScreen(
                     },
                     onBack = if (currentFolderKey != null) ({ navController.popBackStack() }) else null,
                     actions = {
-                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "搜索")
-                        }
-                        IconButton(onClick = {
-                            sortDraft = MediaSortDraft(gridMode, sortName, ascending, browseMode)
-                            sortSheetOpen = true
-                        }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        // 没有视频时搜索/排序都没有对象，右上角只留返回键。
+                        // 用全量 videos 而不是 visible*：搜索没命中时按钮必须还在，否则关不掉搜索。
+                        if (videos.isNotEmpty()) {
+                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "搜索")
+                            }
+                            IconButton(onClick = {
+                                sortDraft = MediaSortDraft(gridMode, sortName, ascending, browseMode)
+                                sortSheetOpen = true
+                            }) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                            }
                         }
                     },
                 )
@@ -606,13 +617,18 @@ fun LocalScreen(
                         SelectionAction(Icons.Rounded.Info, "详情", enabled = canAct && selectedCount == 1) {
                             if (soloVideo != null) infoItem = soloVideo else if (soloGroup != null) infoFolder = soloGroup
                         },
-                        SelectionAction(Icons.Rounded.Lock, "隐藏", enabled = canAct && selectedCount == 1) {
-                            val item = soloVideo
-                            val group = soloGroup
+                        // 隐藏支持多选：无论选的是视频还是文件夹，都拆成一条条视频
+                        // 平铺进保险箱，不再维持目录结构（整夹加入/还原要反复读写，太慢）。
+                        SelectionAction(
+                            Icons.Rounded.Lock,
+                            "隐藏",
+                            enabled = canAct && sheetVideos.isNotEmpty(),
+                        ) {
                             guarded {
                                 val request = when {
-                                    item != null -> VaultHide(listOf(item))
-                                    group != null -> VaultHide(group.videos, group.name)
+                                    selectedCount == 1 && soloVideo != null ->
+                                        VaultHide(listOf(soloVideo))
+                                    sheetVideos.isNotEmpty() -> VaultHide(sheetVideos)
                                     else -> null
                                 }
                                 if (request != null) {
@@ -646,6 +662,39 @@ fun LocalScreen(
                         },
                         SelectionAction(Icons.AutoMirrored.Rounded.DriveFileMove, "移动到…", enabled = canAct && soloVideo != null) {
                             soloVideo?.let { guarded { dirOp = it to false } }
+                        },
+                        // 「重置缩略图」本地也有，排在「删除」上方：破坏性操作放最后。
+                        //
+                        // 以前只有网络页挂了这个入口：本地电影一旦抽成了黑图（片头黑场、
+                        // 片长 10% 处正好是转场），就只能等用户清整个缩略图缓存，
+                        // 而那个动作会连带清掉所有好图。单条重抽既精准又不牵动别人。
+                        //
+                        // 交互与网络页逐条一致（三段式反馈）：先提示正在生成、6 秒内
+                        // 拿到结果给结论、拿不到就说还在后台跑 —— 不同页面同一操作不该有两套说法。
+                        SelectionAction(
+                            // 与网络页同一个图标：同一个动作在不同页面不该长得不一样
+                            Icons.Rounded.Refresh,
+                            "重置缩略图",
+                            enabled = canAct && soloVideo != null,
+                        ) {
+                            val target = soloVideo
+                            selection.exit()
+                            if (target != null) {
+                                scope.launch {
+                                    Notice.info("正在重新生成缩略图…")
+                                    val ok = runCatching {
+                                        Thumbnails.resetThumbnail(context, target, null).await()
+                                    }.getOrDefault(false)
+                                    val finished = Thumbnails.hasCached(context, target)
+                                    if (ok) {
+                                        Notice.success("已换一帧画面")
+                                    } else if (!finished) {
+                                        Notice.info("这张图还在后台生成，稍后会自己刷出来")
+                                    } else {
+                                        Notice.error("这个视频取不到其它画面")
+                                    }
+                                }
+                            }
                         },
                         SelectionAction(Icons.Rounded.DeleteOutline, "删除", enabled = canAct, danger = true) {
                             when {
@@ -707,7 +756,6 @@ fun LocalScreen(
                         EmptyState(
                             icon = Icons.Rounded.Lock,
                             title = "需要视频读取权限",
-                            message = "只读取本机视频文件，不会上传任何数据。",
                             actionLabel = "授予权限",
                             onAction = { askPermission() },
                         )
@@ -716,23 +764,20 @@ fun LocalScreen(
                     // 首扫与下拉刷新统一交给 PullRefreshBox 顶部的转圈，
                     // 不再在这里另画一个居中转圈，避免「上面一个、中间一个」两个刷新提示。
                     videos.isEmpty() -> ScrollableFill {
+                        // 不给按钮：这一页的空态本身就能下拉刷新（外层 PullRefreshBox +
+                        // ScrollableFill），按钮只是把同一个动作抄了一遍，还占掉空态的视觉重心。
                         EmptyState(
                             icon = Icons.Rounded.Movie,
-                            title = "没有找到视频",
-                            // 不给按钮：这一页的空态本身就能下拉刷新（外层 PullRefreshBox +
-                            // ScrollableFill），按钮只是把同一个动作抄了一遍，还占掉空态的视觉重心。
-                            message = "把视频放进影片或相册目录后下拉刷新。",
+                            title = "还没有本地视频",
                         )
                     }
 
                     visibleFolders.isEmpty() && visibleVideos.isEmpty() -> ScrollableFill {
                         // 分两种：搜索没命中 / 这个文件夹本来就是空的。
-                        // 统一写"换个关键词试试"会让空文件夹看起来像"东西丢了"。
                         val searching = query.isNotBlank()
                         EmptyState(
                             icon = if (searching) Icons.Rounded.Search else Icons.Rounded.CreateNewFolder,
                             title = if (searching) "没有匹配的内容" else "这个文件夹是空的",
-                            message = if (searching) "换个关键词试试。" else "这里的视频可能已被移动或删除。",
                         )
                     }
 
@@ -842,7 +887,7 @@ fun LocalScreen(
                             // 扫描/导入时这块浮层比其它弹窗白一大截，像另一套 UI。
                             .appDialogSurface(
                                 shape = androidx.compose.foundation.shape.RoundedCornerShape(PageMetrics.PanelRadius),
-                                elevation = 8.dp,
+                                
                             )
                             .padding(horizontal = 28.dp, vertical = 22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -920,21 +965,43 @@ fun LocalScreen(
         DirPickerDialog(
             title = if (isCopy) "复制到" else "移动到",
             candidates = FileOps.knownVideoDirs(videos),
+            // 源视频所在目录不允许作为目标：原地复制/移动没有意义。
+            blockedDir = item.localPath?.let { File(it).parentFile },
             onDismiss = { dirOp = null },
             onPick = { dir ->
                 dirOp = null
                 // 同卷移动是瞬间的 rename；跨卷复制可能要几十秒，只转圈会让人以为卡死，
                 // 所以这里直接用进度条形态，百分比由 copyFile 回报。
-                runBusyProgress(if (isCopy) "正在复制…" else "正在移动…") { report ->
-                    val fresh = Graph.local.freshById(item.id) ?: item
-                    val onProgress: (Float) -> Unit = { report(it, null) }
-                    val result = if (isCopy) FileOps.copyTo(context, fresh, dir, onProgress)
-                    else FileOps.moveTo(context, fresh, dir, onProgress)
-                    result.fold(
-                        onSuccess = { if (isCopy) "复制完成" else "移动完成" },
-                        onFailure = { IssueText.reason(it, "操作失败") },
-                    )
-                }
+                runBusyProgress(
+                    if (isCopy) "正在复制…" else "正在移动…",
+                    { report ->
+                        val fresh = Graph.local.freshById(item.id) ?: item
+                        val onProgress: (Float) -> Unit = { report(it, null) }
+                        val result = if (isCopy) FileOps.copyTo(context, fresh, dir, onProgress)
+                        else FileOps.moveTo(context, fresh, dir, onProgress)
+                        result.fold(
+                            onSuccess = { if (isCopy) "复制完成" else "移动完成" },
+                            onFailure = { IssueText.reason(it, "操作失败") },
+                        )
+                    },
+                    onDone = { ok ->
+                        if (ok) {
+                            // 操作成功后留在原目录、还亮着选择态会让用户以为没做完：
+                            // 清掉选择并直接落到目的文件夹，刚放进去的那条高亮。
+                            selection.exit()
+                            val destKey = Graph.local.videos.value.firstOrNull {
+                                it.localPath?.substringBeforeLast('/') == dir.absolutePath
+                            }?.folderKey
+                            if (destKey != null) {
+                                navController.navigateOnce(Routes.localFolder(destKey, focus = item.id)) {
+                                    // 清掉源文件夹页：文件移走后那页已空，返回时不该再落到它。
+                                    // 保留本地首页（LOCAL）作为目的文件夹的上一层，返回即回首页。
+                                    popUpTo(Routes.LOCAL) { inclusive = false }
+                                }
+                            }
+                        }
+                    },
+                )
             },
         )
     }
@@ -1189,11 +1256,13 @@ fun LocalScreen(
     }
 }
 
-/** 一次「隐藏到保险箱」请求：[group] 非空表示整目录隐藏，用来在保险箱里还原出文件夹 */
-private data class VaultHide(val items: List<VideoItem>, val group: String = "")
+/**
+ * 一次「隐藏」请求：只有视频列表，目录结构不再保留。
+ */
+private data class VaultHide(val items: List<VideoItem>)
 
 /**
- * 把视频加密移入保险箱。抽成扩展函数是为了让长按面板与后续的文件夹批量隐藏共用同一套逻辑。
+ * 把视频加密移入保险箱。长按面板与文件夹批量加入都走这一条路径。
  */
 private fun hideToVault(
     request: VaultHide,
@@ -1202,7 +1271,7 @@ private fun hideToVault(
     if (request.items.isEmpty()) return
     runBusy("正在加密移入保险箱…") { report ->
         try {
-            Graph.vault.add(request.items, group = request.group) { index, total, p ->
+            Graph.vault.add(request.items) { index, total, p ->
                 // 多文件时总进度按「第几个 + 这个文件的百分比」折算，副标题给出文件名，
                 // 否则一串大文件连着加密时，界面只有百分比没有「在动哪一个」。
                 val count = total.coerceAtLeast(1)

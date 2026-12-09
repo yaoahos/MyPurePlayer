@@ -176,7 +176,9 @@ object FileOps {
             if (!copyFile(source, target, onProgress)) {
                 return@withContext Result.failure(IllegalStateException("复制失败，请检查存储空间"))
             }
-            scan(context, target.absolutePath)
+            // 等到 MediaStore 回调再返回：调用方要立刻按目标目录跳页，异步 scanFile
+            // 会让「新文件所在的文件夹」暂时查不到 bucketId，跳页落空。
+            scanAndAwait(context, listOf(target.absolutePath))
             Result.success(target.absolutePath)
         }
 
@@ -203,7 +205,8 @@ object FileOps {
                 return@withContext Result.failure(IllegalStateException("移动失败，请检查写入权限"))
             }
             Thumbnails.moveCacheKey(context, path, target.absolutePath)
-            scan(context, path, target.absolutePath)
+            // 同 copyTo：移动后要马上落到目的文件夹，不能让索引回调抢在跳页后面。
+            scanAndAwait(context, listOf(path, target.absolutePath))
             Result.success(target.absolutePath)
         }
 

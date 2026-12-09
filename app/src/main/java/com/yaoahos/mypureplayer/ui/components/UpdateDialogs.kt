@@ -326,7 +326,7 @@ private fun UpdateDialogBody(
                     scaleX = 0.94f + 0.06f * enter.value
                     scaleY = 0.94f + 0.06f * enter.value
                 }
-                .appDialogSurface(RoundedCornerShape(26.dp), elevation = 8.dp)
+                .appDialogSurface(RoundedCornerShape(26.dp))
                 .pointerInput(Unit) { detectTapGestures { } } // 吞掉点击，避免穿透到遮罩
                 .padding(horizontal = 22.dp, vertical = 20.dp),
         ) {

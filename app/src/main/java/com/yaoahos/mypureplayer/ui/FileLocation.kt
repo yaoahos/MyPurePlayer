@@ -67,7 +67,11 @@ object FileLocation {
             }
         }
 
-        MediaSource.STREAM -> null
+        // 串流没有目录可定位，但**条目本身可能已经不在了**（串流被删、地址被改）。
+        // 以前这里无条件 null，于是删掉串流后，历史 / 正在播放里的旧记录加入列表
+        // 会「成功」，直到点开播放才失败 —— 与本地「已删除」不是同一套判定。
+        MediaSource.STREAM ->
+            if (Graph.streams.isAlive(item.id, item.uri)) null else "${item.fileName} 已删除"
     }
 
     /**

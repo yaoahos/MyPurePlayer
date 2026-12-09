@@ -57,7 +57,7 @@ object Graph {
             local = LocalVideoRepo(app)
             servers = ServerRepo(app)
             streams = StreamRepo(app)
-            history = HistoryRepo(app)
+            history = HistoryRepo(app) { id, uri -> streams.isAlive(id, uri) }
             progress = PlaybackProgressRepo(app)
             queue = QueueRepo(app)
             playlists = PlaylistRepo(app)
@@ -67,7 +67,7 @@ object Graph {
             // 交给两个仓库各自的回调，界面不必记得在每个恢复入口补一次。
             trash = TrashRepo(app) { paths -> afterRestore(paths) }
             vault = VaultRepo(app) { restored -> afterVaultRestore(restored) }
-            Playback.init(app, servers, history, queue, settings, progress, local, playbackPrefs)
+            Playback.init(app, servers, history, queue, settings, progress, local, playbackPrefs, streams)
             ready = true
             // 启动即把历史和进度载入内存：播放器是同步读续播点的，
             // 等历史页打开才 load 会让冷启动后的第一次播放从 0 开始。

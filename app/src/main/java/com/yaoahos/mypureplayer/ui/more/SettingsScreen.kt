@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -152,8 +151,10 @@ fun SettingsScreen(navController: NavHostController) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SettingsGroup("外观") {
+                // 标题写「主题模式」而不是「深色模式」：这一排有三个选项，深色只是其中之一。
+                // 外层分组已叫「外观」，这里不再重复用「外观模式」。
                 Text(
-                    "深色模式",
+                    "主题模式",
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.padding(start = 16.dp, top = 14.dp),
                 )
@@ -161,12 +162,34 @@ fun SettingsScreen(navController: NavHostController) {
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val glass = appGlass()
                     listOf(0 to "跟随系统", 1 to "浅色", 2 to "深色").forEach { (value, label) ->
-                        FilterChip(
-                            selected = settings.darkMode == value,
-                            onClick = { scope.launchUi { Graph.settings.setDarkMode(value) } },
-                            label = { Text(label) },
-                        )
+                        // 选中态：主题色薄纱 + 强调色文字，不加对勾（三个短标签内放图标会挤）。
+                        // 原来用 M3 FilterChip，选中是一块灰蓝实心胶囊，和下面主题色的
+                        // 描边圆点、播放顺序的玻璃选项条都不是一种材料（用户反馈不一致）。
+                        val selected = settings.darkMode == value
+                        val shape = RoundedCornerShape(14.dp)
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .appGlassSurface(shape, tinted = selected)
+                                .glassPressable(
+                                    role = Role.RadioButton,
+                                    radius = 14.dp,
+                                    onClickLabel = label,
+                                ) {
+                                    if (!selected) scope.launchUi { Graph.settings.setDarkMode(value) }
+                                }
+                                .padding(vertical = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) glass.accent else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
                 // 固定配色：手动挑的色相，玻璃层次可以按套校准。

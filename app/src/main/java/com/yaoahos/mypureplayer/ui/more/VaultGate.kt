@@ -237,13 +237,6 @@ fun VaultSetupDialog(
         title = { Text("设置保险箱密码") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    if (Graph.vault.storageMode == VaultRepo.MODE_HIDDEN)
-                        "隐藏的视频会改名移入隐藏目录，普通文件管理器不会显示。"
-                    else "隐藏的视频会加密存放在私有目录，媒体库与文件管理器都看不到。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 // 长度规则写在输入框上方，而不是塞进 label：
                 // label 里带一长串括号，输入时会被浮到框上方挤成一团，也像校验报错。
                 Text(
@@ -283,17 +276,6 @@ fun VaultSetupDialog(
                 }
                 if (pin.isNotEmpty() && pin != confirm && confirm.isNotEmpty()) {
                     Text("两次输入的密码不一致", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                }
-                // 弱密码提示，不阻断设置。
-                //
-                // 四位数字在手机上最好按，也最容易被猜到；但下限就是用户自己定的
-                // （"四位数字是手机上最顺手的长度"），所以这里只提醒、不拦。
-                if (pin.length == Graph.vault.minPinLength() && pin.all { it.isDigit() }) {
-                    Text(
-                        "四位数字最好按，但也最容易被猜到；可以再加几位字母，同样能记住。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
                 error?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
@@ -546,7 +528,7 @@ fun VaultUnlockPanel(
 }
 
 /**
- * 「隐藏到保险箱」在保险箱已锁定时弹出的解锁框。
+ * 「隐藏」在保险箱已锁定时弹出的解锁框。
  *
  * 为什么需要它：数据密钥按设计只在解锁后驻留内存（冷启动后为空），
  * 于是"锁着状态直接隐藏"必然失败 —— 之前只是失败，不给入口。
@@ -639,7 +621,7 @@ private fun UnlockBody(
                 // 其它弹窗明显更白更实，看起来像"另一套弹窗"。改成同一张玻璃面板。
                 .appDialogSurface(
                     shape = RoundedCornerShape(PageMetrics.PanelRadius),
-                    elevation = 8.dp,
+                    
                 )
                 .padding(vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,

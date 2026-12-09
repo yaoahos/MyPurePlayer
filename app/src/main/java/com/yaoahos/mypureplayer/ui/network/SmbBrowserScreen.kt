@@ -141,7 +141,7 @@ fun SmbBrowserScreen(
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     // 待用户选择目标列表的视频；非空时弹出 PlaylistTargetSheet。
-    // 目标不再从路由参数预设，统一由用户自己挑（"不默认放进正在播放"）。
+    // 路由带了 targetPlaylist（从播放列表进入）时直接加入，不再弹选择器。
     var pendingAdd by remember { mutableStateOf<List<VideoItem>?>(null) }
     suspend fun commitAdd(targetId: String, name: String, items: List<VideoItem>) {
         if (items.isEmpty()) return
@@ -165,6 +165,23 @@ fun SmbBrowserScreen(
             Notice.queueAdd(alive.size)
         } else {
             Notice.playlistAdd(name, Graph.playlists.addVideos(targetId, alive))
+        }
+    }
+    /** 目标已由路由指定（从播放列表进入）就直接加入并返回；否则弹目标选择器。 */
+    suspend fun commitOrAsk(items: List<VideoItem>) {
+        if (items.isEmpty()) return
+        if (targetPlaylist.isNotBlank()) {
+            val name = Graph.playlists.playlists.value
+                .firstOrNull { it.id == targetPlaylist }?.name.orEmpty()
+            commitAdd(targetPlaylist, name, items)
+            if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                navController.navigateOnce(Routes.playlistDetail(targetPlaylist)) {
+                    launchSingleTop = true
+                    popUpTo(Routes.PLAY) { inclusive = false }
+                }
+            }
+        } else {
+            pendingAdd = items
         }
     }
     val settings by Graph.settings.settings.collectAsStateWithLifecycle(initialValue = Graph.settings.currentOrNull() ?: AppSettings())
@@ -326,7 +343,10 @@ fun SmbBrowserScreen(
         // 列目录、抽帧、播放首帧全跟着慢（详见 WifiPerf 的说明）。
         com.yaoahos.mypureplayer.data.WifiPerf.acquire(context)
         onDispose {
-            Thumbnails.resumeRemoteThumbs()
+            // 离开页面：**取消本页还在排队的抽帧**，不要再广播唤醒。
+            // 原来这里调 resumeRemoteThumbs —— 既让旧目录任务继续跑，又触发一次
+            // 全屏重取风暴；连续进出多个目录后队列被旧任务堵死，重置缩略图排不进队。
+            Thumbnails.cancelPendingThumbs()
             com.yaoahos.mypureplayer.data.WifiPerf.release()
         }
     }
@@ -448,13 +468,14 @@ fun SmbBrowserScreen(
         selectedVideos.any { (it.id to it.source) in historyKeys }
     }
 
-    // 系统返回键交给 NavHost 默认弹栈处理：目录层级就是返回栈，逐级 pop
-    // 天然沿目录树退回，不需要页面自己接管。选择态与搜索框的返回在下面优先处理。
+    // 系统返回键：目录层级就是返回栈，无勾选时交给 NavHost 逐级 pop。
+    // 有勾选时先清空勾选（留在选择页），再按一次才退页 —— 与本地选择页同一口径。
+    BackHandler(enabled = selectedCount > 0) { selection.clear() }
 
-    // 添加模式下选择态是常驻的：返回键应当直接退出页面，而不是"退选择"
-    BackHandler(enabled = selection.active && !addMode) { selection.exit() }
+    // 浏览模式的选择态已无勾选时，返回键退出选择态；添加模式选择态常驻，不走这条。
+    BackHandler(enabled = selection.active && selectedCount == 0 && !addMode) { selection.exit() }
 
-    // 搜索框打开时，返回键先关搜索框；写在上面之后才能优先于"退选择"。
+    // 搜索框优先：写在最后才能压过上面两条。
     BackHandler(enabled = searchOpen) {
         searchOpen = false
         query = ""
@@ -470,6 +491,16 @@ fun SmbBrowserScreen(
     var navigationPending by remember { mutableStateOf(false) }
     // 正在预检的目录地址：这段时间内卡片右上角转圈、不接受第二次点击
     var probingFolder by remember { mutableStateOf<String?>(null) }
+    // 预检转圈按 BUSY_SHOW_DELAY_MS 门槛延迟出现：局域网秒进时不闪一下
+    var showFolderSpinner by remember { mutableStateOf(false) }
+    LaunchedEffect(probingFolder) {
+        if (probingFolder == null) {
+            showFolderSpinner = false
+        } else {
+            kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+            if (probingFolder != null) showFolderSpinner = true
+        }
+    }
     // **必须同时以 probingFolder 为 key**（2026-12-06 修死锁）。
     //
     // 原来只 key 了 navigationPending，配合「预检成功后保持 pending=true、
@@ -594,7 +625,6 @@ fun SmbBrowserScreen(
                             text = "加入列表",
                             onClick = {
                                 // 选中的视频 + 选中文件夹的直属视频（不递归），按 id 去重。
-                                // 这里先把条目取出来，目标列表由随后弹出的选择器决定。
                                 scope.launch {
                                     val fromFolders = selectedFolders.flatMap { folder ->
                                         folderVideosOrNull(activeServer, folder.url).orEmpty()
@@ -602,7 +632,7 @@ fun SmbBrowserScreen(
                                     val seen = HashSet<String>()
                                     val items = (selectedVideos + fromFolders).filter { seen.add(it.id) }
                                     if (items.isEmpty()) Notice.error("所选文件夹里没有视频")
-                                    else pendingAdd = items
+                                    else commitOrAsk(items)
                                 }
                             },
                             enabled = selectedCount > 0,
@@ -619,7 +649,9 @@ fun SmbBrowserScreen(
                             enabled = canAct && selectedCount == 1,
                         ) {
                             when {
-                                soloVideo != null -> playFromFolder(navController, activeServer, entries, path, soloVideo)
+                                soloVideo != null -> playFromFolder(
+                                    navController, activeServer, entries, path, soloVideo, filteredVideos,
+                                )
                                 soloFolder != null -> openFolder(soloFolder.url)
                             }
                             selection.exit()
@@ -642,7 +674,7 @@ fun SmbBrowserScreen(
                                 }
                                 val seen = HashSet<String>()
                                 val list = (selectedVideos + fromFolders).filter { seen.add(it.id) }
-                                if (list.isNotEmpty()) pendingAdd = list else Notice.error("这里没有视频")
+                                if (list.isNotEmpty()) commitOrAsk(list) else Notice.error("这里没有视频")
                             }
                             selection.exit()
                         },
@@ -729,10 +761,8 @@ fun SmbBrowserScreen(
                         EmptyState(
                             icon = Icons.Rounded.Folder,
                             title = "无法打开这个位置",
-                            // 不给「重试」按钮：下拉刷新做的是同一件事，右下角/中间再摆一颗
-                            // 按钮只是把同一个动作写两遍。代价是必须把「可以下拉」说出来，
-                            // 否则错误页看起来像一条死路。
-                            message = "${error.orEmpty().trimEnd()}\n\n下拉可以重新尝试",
+                            // 错误正文是诊断信息，保留；「下拉重试」这类操作指引删掉。
+                            message = error.orEmpty().trimEnd(),
                         )
                     }
 
@@ -745,12 +775,10 @@ fun SmbBrowserScreen(
                         }
 
                     visibleVideos.isEmpty() && filteredFolders.isEmpty() -> ScrollableFill {
-                        // 文案承诺了「下拉可以重新加载」，那就必须真的能下拉：
-                        // 纯 Column 不是滚动节点，nestedScroll 收不到手势（这里原来就是断的）
+                        // 空态也要能下拉重载：纯 Column 不是滚动节点，nestedScroll 收不到手势。
                         EmptyState(
                             icon = Icons.Rounded.Movie,
                             title = "这里没有视频",
-                            message = "下拉可以重新加载；只显示视频文件与文件夹。",
                         )
                     }
 
@@ -831,6 +859,9 @@ fun SmbBrowserScreen(
                                 selected = selection.contains("d:${folder.url}"),
                                 selecting = selection.active,
                                 lastPlayed = folderContainsLastPlayed(lastPlayedPath, folder.url),
+                                // 预检中（点完到真正跳转之间）在卡片上转圈，
+                                // 否则那几秒里界面毫无反馈，像是点击没响应
+                                pending = showFolderSpinner && probingFolder == folder.url,
                             )
                         }
                         if (filteredFolders.isNotEmpty() && visibleVideos.isNotEmpty()) {
@@ -847,7 +878,9 @@ fun SmbBrowserScreen(
                                         selection.enter("v:${item.id}")
                                     } else {
                                         playFromFocus(item) {
-                                            playFromFolder(navController, activeServer, entries, path, item)
+                                            playFromFolder(
+                                                navController, activeServer, entries, path, item, filteredVideos,
+                                            )
                                         }
                                     }
                                 },
@@ -895,6 +928,8 @@ fun SmbBrowserScreen(
                                     selected = selection.contains("d:${folder.url}"),
                                     selecting = selection.active,
                                     lastPlayed = folderContainsLastPlayed(lastPlayedPath, folder.url),
+                                    // 列表模式同样要有预检反馈，否则和录屏里一样"点了没反应"
+                                    pending = showFolderSpinner && probingFolder == folder.url,
                                 )
                             }
                         }
@@ -912,7 +947,9 @@ fun SmbBrowserScreen(
                                             selection.enter("v:${item.id}")
                                         } else {
                                             playFromFocus(item) {
-                                                playFromFolder(navController, activeServer, entries, path, item)
+                                                playFromFolder(
+                                                navController, activeServer, entries, path, item, filteredVideos,
+                                            )
                                             }
                                         }
                                     },
@@ -1064,7 +1101,7 @@ private fun PageTopBarHost(
                 )
                 selectionActive -> PageTopBar(
                     title = "已选择 $selectionCount 项",
-                    subtitle = "点击勾选或取消 · 右上角可全选",
+                    subtitle = null,
                     onBack = onExitSelection,
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -1112,6 +1149,11 @@ private suspend fun folderVideosOrNull(server: SmbServer, folder: String): List<
 
 /**
  * 播放网络视频：把同目录所有视频排进播放列表，并从当前这一个开始。
+ *
+ * [ordered] 必须传**页面此刻排好序的列表**（`filteredVideos`）。不传就会退回服务器的
+ * 原始目录序（`SmbClient.toVideoItems`），于是播放列表的顺序和页面看到的顺序不一致——
+ * 用户按「名称」排好，点第 3 条播放，列表里它却是第 7 个，翻起来完全对不上。
+ * 本地页早就传 `orderedAll`（见 startPlayback 的 ordered 参数），这里补齐同一件事。
  */
 private fun playFromFolder(
     navController: NavHostController,
@@ -1119,8 +1161,10 @@ private fun playFromFolder(
     entries: List<SmbEntry>,
     folderPath: String,
     item: VideoItem,
+    ordered: List<VideoItem>? = null,
 ) {
-    val list: List<VideoItem> = SmbClient.toVideoItems(server, entries, folderPath)
+    val list: List<VideoItem> = ordered
+        ?: SmbClient.toVideoItems(server, entries, folderPath)
     val index = list.indexOfFirst { it.uri == item.uri }
     val queue = if (index >= 0) list else listOf(item)
     Playback.playChecked(queue, if (index >= 0) index else 0) {

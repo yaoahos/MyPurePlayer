@@ -140,7 +140,7 @@ private fun ConfirmBody(
                 }
                 // 与其它弹窗统一为首页渐变面板：淡底色 + 上亮下暗描边 + 轻投影，
                 // 不再用平涂的 panelStrong。elevation 保持轻，避免首帧大范围模糊。
-                .appDialogSurface(RoundedCornerShape(PageMetrics.PanelRadius), elevation = 6.dp),
+                .appDialogSurface(RoundedCornerShape(PageMetrics.PanelRadius)),
         ) {
             Column(Modifier.padding(top = 24.dp, start = 24.dp, end = 24.dp, bottom = 12.dp)) {
                 Text(title, style = MaterialTheme.typography.headlineSmall)

@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.local
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Button
@@ -50,6 +53,9 @@ import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
+import com.yaoahos.mypureplayer.ui.components.glassPressable
+import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
@@ -57,15 +63,17 @@ import com.yaoahos.mypureplayer.ui.components.GlassEdge
 import com.yaoahos.mypureplayer.ui.components.appGlassBar
 import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.EmptyState
+import com.yaoahos.mypureplayer.ui.components.MediaSectionLabel
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
 
 /**
  * 本地文件夹批量选择：把某个文件夹里的全部或部分视频加入播放列表。
  *
- * 视频挑好后点「加入列表」会弹出目标选择器，由用户决定加到「正在播放」还是某个自建列表，
- * 不再默认塞进正在播放。videosInFolder 只按 bucketId 取该文件夹**直属**视频，
- * 子文件夹的视频 bucketId 不同，天然不会被包含——这正是「不递归嵌套文件夹」的要求。
+ * 从播放列表详情进入时目标已由路由参数指定，点「加入列表」直接写入该列表；
+ * 从本地主页的通用入口进入（目标为空）才弹选择器让用户挑目标。
+ * videosInFolder 只按 bucketId 取该文件夹**直属**视频，子文件夹的视频 bucketId 不同，
+ * 天然不会被包含——这正是「不递归嵌套文件夹」的要求。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,6 +85,10 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
     val allSelected = videos.isNotEmpty() && selected.size == videos.size
     // 点「加入列表」后待定加入的视频；非空时弹出目标列表选择器
     var pendingAdd by remember { mutableStateOf<List<com.yaoahos.mypureplayer.data.VideoItem>?>(null) }
+
+    // 系统返回键：有勾选时先取消选择（保留在选择页），再按一次才逐级退回。
+    // 顶栏返回维持原样 —— 顶栏那颗箭头语义是「离开这一页」。
+    BackHandler(enabled = selected.isNotEmpty()) { selected.clear() }
 
     Scaffold(
         // 透明容器：背景由根部的常驻玻璃层统一绘制，内部页面与底栏页共用同一张底
@@ -129,8 +141,25 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                         onClick = {
                             val items = videos.filter { it.id in selected }
                             if (items.isEmpty()) return@GlassButton
-                            // 不预设目标，交给用户选
-                            pendingAdd = items
+                            if (targetPlaylist.isNotBlank()) {
+                                // 从播放列表详情进入：目标已定，直接加入，不弹目标选择。
+                                // 收起选择态再逐级退回，列表页就在上一层。
+                                scope.launch {
+                                    val name = Graph.playlists.playlists.value
+                                        .firstOrNull { it.id == targetPlaylist }?.name.orEmpty()
+                                    com.yaoahos.mypureplayer.ui.components.Notice.playlistAdd(
+                                        name,
+                                        Graph.playlists.addVideos(targetPlaylist, items),
+                                    )
+                                    // 多了「文件夹选择」这一层，加入成功要直接回列表详情，
+                                    // 不能停在文件夹页；非播放列表入口没有该目的地时再逐级退。
+                                    if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                                        navController.popBackStack()
+                                    }
+                                }
+                            } else {
+                                pendingAdd = items
+                            }
                         },
                         enabled = selected.isNotEmpty(),
                     )
@@ -143,7 +172,6 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
             EmptyState(
                 icon = Icons.Rounded.Movie,
                 title = "这里没有视频",
-                message = "文件夹里已经没有可选的视频了。",
             )
             return@Scaffold
         }
@@ -223,14 +251,190 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                 if (targetId.isEmpty()) {
                     Playback.addToQueue(items)
                     com.yaoahos.mypureplayer.ui.components.Notice.queueAdd(items.size)
-                    navController.popBackStack()
+                    if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                        navController.popBackStack()
+                    }
                 } else {
                     scope.launch {
                         com.yaoahos.mypureplayer.ui.components.Notice.playlistAdd(
                             name,
                             Graph.playlists.addVideos(targetId, items),
                         )
+                        if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                            navController.popBackStack()
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+/**
+ * 添加视频到播放列表时的本机文件夹选择页。
+ *
+ * 与网络共享的加入模式同一形态：整页「文件夹」分组 + 玻璃卡片 + 右侧复选框 +
+ * 底部「已选 N 项 / 加入列表」。点名称进该文件夹挑单个视频，勾选则是整夹加入
+ * （保住「直接添加整个文件夹」的能力）。目标已由路由指定时加入后直接回列表。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: String = "") {
+    val scope = rememberCoroutineScope()
+    val groups = remember { Graph.local.folders() }
+    val selected = remember { mutableStateListOf<String>() }
+    var pendingAdd by remember { mutableStateOf<List<com.yaoahos.mypureplayer.data.VideoItem>?>(null) }
+
+    fun commit(items: List<com.yaoahos.mypureplayer.data.VideoItem>) {
+        if (items.isEmpty()) {
+            com.yaoahos.mypureplayer.ui.components.Notice.error("所选文件夹里没有视频")
+            return
+        }
+        if (targetPlaylist.isBlank()) {
+            pendingAdd = items
+        } else {
+            scope.launch {
+                val name = Graph.playlists.playlists.value
+                    .firstOrNull { it.id == targetPlaylist }?.name.orEmpty()
+                com.yaoahos.mypureplayer.ui.components.Notice.playlistAdd(
+                    name,
+                    Graph.playlists.addVideos(targetPlaylist, items),
+                )
+                if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                    navController.popBackStack()
+                }
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        modifier = Modifier.fillMaxSize().glassPageBackground(),
+        topBar = {
+            PageTopBar(
+                title = "选择文件夹",
+                subtitle = "${groups.sumOf { it.videos.size }} 个视频可选",
+                onBack = { navController.popBackStack() },
+            )
+        },
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            if (groups.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    EmptyState(icon = Icons.Rounded.Folder, title = "这里没有文件夹")
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = PageMetrics.HPad,
+                        end = PageMetrics.HPad,
+                        top = 4.dp,
+                        bottom = 96.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item { MediaSectionLabel("文件夹") }
+                    items(groups, key = { it.key }) { group ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .mediaCardOutline(pressed = false)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .glassPressable(
+                                        role = Role.Button,
+                                        onClickLabel = "打开文件夹",
+                                    ) {
+                                        navController.navigateOnce(
+                                            Routes.picker(group.key, targetPlaylist = targetPlaylist)
+                                        )
+                                    }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(36.dp),
+                                )
+                                Spacer(Modifier.size(12.dp))
+                                Text(
+                                    group.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.size(8.dp))
+                            Checkbox(
+                                checked = group.key in selected,
+                                onCheckedChange = { checked ->
+                                    if (checked) selected.add(group.key) else selected.remove(group.key)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .appGlassBar(GlassEdge.TOP)
+                    .navigationBarsPadding(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "已选 ${selected.size} 项",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    com.yaoahos.mypureplayer.ui.components.GlassButton(
+                        text = "加入列表",
+                        enabled = selected.isNotEmpty(),
+                        onClick = {
+                            val items = groups.filter { it.key in selected }
+                                .flatMap { it.videos }
+                                .distinctBy { it.id }
+                            commit(items)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    pendingAdd?.let { items ->
+        PlaylistTargetSheet(
+            onDismiss = { pendingAdd = null },
+            onPick = { targetId, name ->
+                pendingAdd = null
+                if (targetId.isEmpty()) {
+                    Playback.addToQueue(items)
+                    com.yaoahos.mypureplayer.ui.components.Notice.queueAdd(items.size)
+                    if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
                         navController.popBackStack()
+                    }
+                } else {
+                    scope.launch {
+                        com.yaoahos.mypureplayer.ui.components.Notice.playlistAdd(
+                            name,
+                            Graph.playlists.addVideos(targetId, items),
+                        )
+                        if (!navController.popBackStack(Routes.PLAYLIST_DETAIL, inclusive = false)) {
+                            navController.popBackStack()
+                        }
                     }
                 }
             },

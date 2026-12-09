@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui.network
 
+import com.yaoahos.mypureplayer.ui.components.AppBottomSheet
 import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -95,7 +97,6 @@ import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.Notice
-import com.yaoahos.mypureplayer.ui.components.InlineResult
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -155,8 +156,24 @@ fun NetworkScreen(navController: NavHostController) {
     // 连续 navigate 同一个 smb 目的地，压出一叠相同页面（表现为"重复进入同一个文件夹"）。
     // 这里在导航层加闸门，600ms 大于转场时长、短于用户再次主动点击的间隔。
     var navigationPending by remember { mutableStateOf(false) }
-    // 预检在飞：连接慢的时候可能超过 600ms 闸门，靠它继续挡住连点
-    var probingServer by remember { mutableStateOf(false) }
+    // 预检在飞：记录**正在探测哪个共享**（不是布尔）。
+    //
+    // 原来是 Boolean，只能挡住连点、没法把「正在连这一台」告诉卡片 ——
+    // ServerGridCard / ServerCard 早就写好了 pending 参数和转圈，却一直没人传值，
+    // 于是从点击到跳转之间（建 TCP + 认证 + 列根目录，两三秒）界面**一点反应都没有**，
+    // 用户体感就是「点击没反应」。改成 id 之后卡片可以按 id 显示转圈，挡连点照旧。
+    var probingServerId by remember { mutableStateOf<Long?>(null) }
+    val probingServer = probingServerId != null
+    // 转圈按 BUSY_SHOW_DELAY_MS 门槛延迟出现：秒连的场景不该闪一下
+    var showServerSpinner by remember { mutableStateOf(false) }
+    LaunchedEffect(probingServerId) {
+        if (probingServerId == null) {
+            showServerSpinner = false
+        } else {
+            kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+            if (probingServerId != null) showServerSpinner = true
+        }
+    }
     LaunchedEffect(navigationPending) {
         if (navigationPending && !probingServer) {
             kotlinx.coroutines.delay(600)
@@ -188,10 +205,10 @@ fun NetworkScreen(navController: NavHostController) {
             go()
             return
         }
-        probingServer = true
+        probingServerId = server.id
         scope.launch {
             val probed = runCatching { SmbClient.list(server, server.rootPath) }
-            probingServer = false
+            probingServerId = null
             navigationPending = false
             val failure = probed.exceptionOrNull()
             when {
@@ -255,7 +272,7 @@ fun NetworkScreen(navController: NavHostController) {
             if (selection.active) {
                 PageTopBar(
                     title = "已选择 ${selectedServers.size} 项",
-                    subtitle = "点击勾选或取消 · 右上角可全选",
+                    subtitle = null,
                     onBack = { selection.exit() },
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
@@ -277,14 +294,18 @@ fun NetworkScreen(navController: NavHostController) {
                     title = "网络视频",
                     subtitle = if (servers.isEmpty()) "添加 SMB 共享后即可直接播放" else "${servers.size} 个共享位置",
                     actions = {
-                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "搜索")
-                        }
-                        IconButton(onClick = {
-                            sortDraft = MediaSortDraft(gridMode, sortName, ascending)
-                            sortSheetOpen = true
-                        }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        // 没有共享位置时搜索/排序都没有对象，右上角只留返回键。
+                        // 用全量 servers 而不是 filtered：搜索没命中时按钮必须还在，否则关不掉搜索。
+                        if (servers.isNotEmpty()) {
+                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "搜索")
+                            }
+                            IconButton(onClick = {
+                                sortDraft = MediaSortDraft(gridMode, sortName, ascending)
+                                sortSheetOpen = true
+                            }) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                            }
                         }
                     },
                 )
@@ -343,11 +364,6 @@ fun NetworkScreen(navController: NavHostController) {
                     EmptyState(
                         icon = Icons.Rounded.Cloud,
                         title = if (servers.isEmpty()) "还没有网络共享" else "没有匹配的共享",
-                        message = if (servers.isEmpty()) {
-                            "点「+」添加共享，这里只显示视频"
-                        } else {
-                            "换个关键词试试。"
-                        },
                     )
                 }
             } else if (gridMode) {
@@ -389,6 +405,7 @@ fun NetworkScreen(navController: NavHostController) {
                             selected = selection.contains(server.id.toString()),
                             selecting = selection.active,
                             lastPlayed = settings.lastRemotePlayedPath.startsWith(server.rootPath),
+                            pending = showServerSpinner && probingServerId == server.id,
                         )
                     }
                 }
@@ -473,7 +490,15 @@ fun NetworkScreen(navController: NavHostController) {
 
     testing?.let { server ->
         // 列表页的「测试」是已完成、可继续操作的轻量结果，成功与失败都走顶部提示。
-        // 内联结果位只留给底部编辑面板：那里面板盖住顶部提示条，结果必须留在眼前。
+        //
+        // 这里和编辑面板的测试**同一通道**（都是 Notice），不存在"第一行内联、其余卡片"
+        // 的分裂。面板早已换成 AppBottomSheet（应用内浮层、不盖提示条），原先那条
+        // 「面板盖住提示条所以结果要留原地」的注释是过期理由，已删除。
+        //
+        // 唯一的"原地"提示是字段校验红框（地址框 isError）—— 那是另一种信息：
+        // Material Design 的错误规范明确区分「输入错误」（标在字段上、持续到改正）
+        // 与「操作结果」（临时提示条）。MUI / M3 的 TextField 都是 error + supportingText
+        // 内联、请求结果走 Snackbar；NewPipe 同样把字段校验与请求失败分开处理。
         LaunchedEffect(server.id, testNonce) {
             val result = SmbClient.test(server)
             result.fold(
@@ -507,6 +532,8 @@ private fun ServerCard(
     selecting: Boolean = false,
     /** 最近播放的那个视频就在这个共享里：标题跟着上色，和视频卡用同一个网络色 */
     lastPlayed: Boolean = false,
+    /** 正在对这个共享做首次连接探测：图位压半透明底 + 转圈（与宫格视图一致） */
+    pending: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -545,6 +572,21 @@ private fun ServerCard(
                 contentAlignment = Alignment.Center,
             ) {
                 NetworkArtwork(size = slotHeight)
+                // 首次连接探测中：与宫格视图同一套反馈，别让列表视图"点了没反应"
+                if (pending) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
                 if (selecting) {
                     SelectionBadge(
                         selected, Modifier.align(Alignment.TopEnd).padding(2.dp),
@@ -595,6 +637,14 @@ private fun ServerGridCard(
     selecting: Boolean = false,
     /** 最近播放的那个视频就在这个共享里：标题跟着上色，和视频卡用同一个网络色 */
     lastPlayed: Boolean = false,
+    /**
+     * 正在对这个共享做首次连接探测。
+     *
+     * 没有它的时候，点服务器卡片到真正跳进去之间可能有两三秒（要建 TCP、认证、
+     * 列根目录），而界面**一点反馈都没有** —— 用户说的「进入网络连接时顿几秒没反应」。
+     * 这段是网络 I/O，压不下去，但必须让用户看见在动。
+     */
+    pending: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -632,6 +682,22 @@ private fun ServerGridCard(
                 contentAlignment = Alignment.Center,
             ) {
                 NetworkArtwork(size = iconSize)
+                // 首次连接探测中：图标位压一层半透明底 + 转圈。
+                // 直接盖在图标上、不占额外布局，卡片尺寸不因此跳动。
+                if (pending) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(26.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
                 if (selecting) {
                     SelectionBadge(
                         selected, Modifier.align(Alignment.TopEnd).padding(6.dp),
@@ -684,26 +750,38 @@ private fun ServerEditSheet(
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
 ) {
-    // 底部面板是独立窗口，会盖住顶部的提示条，所以测试结果也在这里显示一份
-    var testState by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    // **地址校验改为输入框变红**，不再在面板里另写一行提示文字。
+    //
+    // 用户原话：「内联提示是否能改为把参数输入框变红警告」。这确实更贴合 Material
+    // 的做法：M3 的 TextField 自带 `isError`（描边/标签变红 + 辅助文字），错误就标在
+    // 出错的那个字段上，视线不用离开正在填的输入框；另起一行 Text 既重复又会被
+    // 弹窗滚动区挤到看不见。
+    //
+    // buildServer() 只在 parsed.host 为空时返回 null，所以只有「服务器地址」需要标红。
+    // 连接测试的成功/失败仍走顶部 Notice，与全站操作结果同一通道。
+    // **必填校验改为点按钮时才发生**（用户 2026-12-09 定调）：
+    // 打开面板不标红、按钮也不置灰；点了测试/保存发现地址为空才走顶部圆角提示卡片
+    // （复用全站 Notice）+ 标红该框。面板是应用内浮层，根部 Notice 会盖在面板上方。
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(initial?.name.orEmpty()) }
     var host by remember { mutableStateOf(initial?.host.orEmpty()) }
+    var submitAttempted by remember { mutableStateOf(false) }
+    val hostError = submitAttempted && host.isBlank()
     var share by remember { mutableStateOf(initial?.share.orEmpty()) }
     var user by remember { mutableStateOf(initial?.username.orEmpty()) }
     var password by remember { mutableStateOf(initial?.password.orEmpty()) }
     var testing by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
 
-    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    androidx.compose.material3.ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        // 玻璃底：与全站面板同一套材质
-        containerColor = appGlass().panelStrong,
-    ) {
+    // **改用全站统一的 AppBottomSheet**（原来是全项目唯一残留的 M3 ModalBottomSheet）。
+    //
+    // 换掉的理由不是"看起来差不多"，而是 M3 那套在这个表单上有四个实际代价
+    // （完整说明见 AppBottomSheet.kt 文件头）：布局偏移挪面板导致每帧重排、进场弹簧
+    // 尾段拖长、锚点随内容高度变化会重启动画、以及**它开的是独立窗口**
+    // —— 独立窗口会盖住应用内的顶部提示条，本文件上面那句
+    // 「测试结果也在这里显示一份」就是因为这个限制才写的。
+    // 换到应用内浮层之后，材质、动画节奏与其它面板一致，也不再额外开窗（省 50~65ms）。
+    AppBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -730,18 +808,28 @@ private fun ServerEditSheet(
             val runTest: () -> Unit = {
                 val draft = buildServer(initial, name, host, share, user, password)
                 if (draft == null) {
-                    // 校验失败也写在输入框下方：弹窗里已经有一个结果位，
-                    // 再往页面顶部发一条提示就是同一件事说两遍
-                    testState = false to "请先填写服务器地址"
-                } else {
+                    // 点按钮才校验：顶部圆角提示列出缺的必填项，并把地址框标红
+                    submitAttempted = true
+                    Notice.error("请填写：服务器地址")
+                } else if (!testing) {
                     testing = true
                     scope.launchUi {
                         val result = SmbClient.test(draft)
                         testing = false
-                        // 结果只落在弹窗内的结果位，不再往页面上叠提示
+                        // **测试结果走顶部 Notice**（原来是面板内的 InlineResult）。
+                        //
+                        // 原来内联的唯一理由是「M3 ModalBottomSheet 是独立窗口，
+                        // 会盖住应用内顶部的提示条」。面板已经换成 AppBottomSheet
+                        // （应用内浮层，层级在 NoticeOverlay 之下），这个限制不存在了 ——
+                        // 结果提示与全站其它操作（网络位置预检、SMB 目录打开）同一条通道，
+                        // 用户不必在"有的失败弹顶部、有的写在表单里"之间来回适应。
+                        //
+                        // 顺带解决一个真实问题：成功时内联那行字会一直留在面板上，
+                        // 用户改完地址再测、看到同一句「连接成功」会分不清是哪一次的结果。
+                        // Notice 是瞬时提示，天然按次出现。
                         result.fold(
-                            onSuccess = { testState = true to "连接成功" },
-                            onFailure = { testState = false to SmbErrors.describe(it) },
+                            onSuccess = { Notice.success("连接成功") },
+                            onFailure = { Notice.error(SmbErrors.describe(it)) },
                         )
                     }
                 }
@@ -756,6 +844,7 @@ private fun ServerEditSheet(
                 value = host,
                 onValueChange = { host = it },
                 label = "服务器地址（可粘贴完整路径）",
+                isError = hostError,
                 placeholder = "192.168.1.10 或 192.168.1.10/media",
                 // 地址栏用 URI 键盘：. / : / \ 这些符号在第一屏，且不被输入法当普通文本纠错
                 keyboardOptions = KeyboardOptions(
@@ -792,28 +881,26 @@ private fun ServerEditSheet(
                 keyboardActions = KeyboardActions(onDone = { runTest() }),
             )
 
-            testState?.let { (ok, msg) ->
-                InlineResult(msg, ok = ok, modifier = Modifier.padding(bottom = 10.dp))
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+            // **与 SortLayoutSheet 的按钮区逐字对齐**（2026-12-09）：
+            // 两边都是 AppBottomSheet，按钮样式不该有两套。原来这里混用了两个组件 ——
+            // 「测试」是裸 GlassDialogButton（文字走默认 bodyLarge 16sp），
+            // 「保存」用 GlassButton（内部写死 labelLarge 14sp）—— 同一行里两个字号，
+            // 和排列排序面板（两个都 16sp）也不一样。用户一眼就看出"字体不一样"。
+            //
+            // 现在两个都用 GlassDialogButton、文字都不写 style（跟随弹窗默认），
+            // 间距 8dp、右对齐；面板 Column 统一的 12dp 间距正好与 SortLayoutSheet 一致，
+            // 不再在密码框和按钮之间额外垫 12dp（那里曾出现 24dp 的大空档）。
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                GlassDialogButton(onClick = runTest) {
+                    Text(if (testing) "测试中…" else "测试")
+                }
+                Spacer(Modifier.size(8.dp))
                 GlassDialogButton(
-                    onClick = runTest,
-                    modifier = Modifier.weight(1f),
-                    // 「测试」是次要动作，把强调色留给「保存」
-                    tone = GlassButtonTone.Neutral,
-                ) { Text(if (testing) "测试中…" else "测试连接") }
-
-                com.yaoahos.mypureplayer.ui.components.GlassButton(
-                    text = "保存",
                     onClick = {
                         val draft = buildServer(initial, name, host, share, user, password)
                         if (draft == null) {
-                            // 底部面板是独立窗口，会盖住顶部的提示条（NoticeOverlay），
-                            // 校验结果必须写在输入框下方才看得见 —— 与「测试连接」同一套路
-                            testState = false to "请先填写服务器地址"
+                            submitAttempted = true
+                            Notice.error("请填写：服务器地址")
                         } else {
                             scope.launchUi {
                                 SmbClient.invalidate(draft.id)
@@ -823,8 +910,9 @@ private fun ServerEditSheet(
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                )
+                    // 主操作在**最右**且用强调色，与「确定」同一位置、同一语气
+                    tone = GlassButtonTone.Accent,
+                ) { Text("保存") }
             }
         }
     }
@@ -867,6 +955,7 @@ private fun OutlinedInput(
     value: String,
     onValueChange: (String) -> Unit,
     label: String,
+    isError: Boolean = false,
     placeholder: String? = null,
     visualTransformation: androidx.compose.ui.text.input.VisualTransformation =
         androidx.compose.ui.text.input.VisualTransformation.None,
@@ -880,6 +969,7 @@ private fun OutlinedInput(
         value = value,
         onValueChange = onValueChange,
         label = label,
+        isError = isError,
         placeholder = placeholder,
         visualTransformation = visualTransformation,
         trailingIcon = trailing,

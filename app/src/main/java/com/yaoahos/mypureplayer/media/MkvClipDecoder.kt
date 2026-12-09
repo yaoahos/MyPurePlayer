@@ -656,23 +656,6 @@ internal object MkvClipDecoder {
         }
     }
 
-    /** 「4 字节长度 + NAL」→ Annex-B 起始码分隔 */
-    private fun toAnnexB(buf: ByteArray): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
-        var p = 0
-        while (p + 4 <= buf.size) {
-            val len = ((buf[p].toInt() and 0xFF) shl 24) or
-                ((buf[p + 1].toInt() and 0xFF) shl 16) or
-                ((buf[p + 2].toInt() and 0xFF) shl 8) or
-                (buf[p + 3].toInt() and 0xFF)
-            p += 4
-            if (len <= 0 || p + len > buf.size) return null
-            out.write(byteArrayOf(0, 0, 0, 1))
-            out.write(buf, p, len)
-            p += len
-        }
-        return if (out.size() > 0) out.toByteArray() else null
-    }
 
     // ------------------------------------------------------------ 解码
 

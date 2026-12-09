@@ -346,7 +346,7 @@ fun TrashScreen(navController: NavHostController) {
                 // 只说明"这里是什么"，不再报数量、不再教怎么点：
                 // 条目数在每张卡片上有，操作方式点一下就知道，标题下面塞两行提示只会变成噪音。
                 subtitle = when {
-                    selection.active -> "点击勾选或取消 · 右上角可全选"
+                    selection.active -> null
                     query.isNotBlank() -> "找到 ${shown.size} 项"
                     // 回收站只处理本机文件：网络共享上的视频没有本地路径，删除走的是
                     // 服务器自己那一套，不会进这里。之前写「本地 / 群晖」是把注释里的
@@ -378,26 +378,25 @@ fun TrashScreen(navController: NavHostController) {
                                 contentDescription = if (allSelected) "取消全选" else "全选",
                             )
                         }
-                    } else {
+                    } else if (entries.isNotEmpty()) {
+                        // 回收站空时搜索/排序/清空都没有对象，右上角只留返回键。
                         IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
-                        if (entries.isNotEmpty()) {
-                            // 排序：删掉的是一个文件夹时也要能按名字找回来
-                            IconButton(onClick = {
-                                sortDraft = MediaSortDraft(gridMode, sortKey.name, ascending)
-                                sortSheetOpen = true
-                            }) {
-                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
-                            }
-                            // 清空是破坏性操作：图标也用错误色，不再和普通动作长一样
-                            IconButton(onClick = { confirmClear = true }) {
-                                Icon(
-                                    Icons.Rounded.DeleteSweep,
-                                    contentDescription = "清空回收站",
-                                    tint = MaterialTheme.colorScheme.error,
-                                )
-                            }
+                        // 排序：删掉的是一个文件夹时也要能按名字找回来
+                        IconButton(onClick = {
+                            sortDraft = MediaSortDraft(gridMode, sortKey.name, ascending)
+                            sortSheetOpen = true
+                        }) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        }
+                        // 清空是破坏性操作：图标也用错误色，不再和普通动作长一样
+                        IconButton(onClick = { confirmClear = true }) {
+                            Icon(
+                                Icons.Rounded.DeleteSweep,
+                                contentDescription = "清空回收站",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 },
@@ -475,11 +474,6 @@ fun TrashScreen(navController: NavHostController) {
                 EmptyState(
                     icon = if (query.isNotBlank()) Icons.Rounded.Search else Icons.Rounded.DeleteOutline,
                     title = if (query.isNotBlank()) "没有匹配的内容" else "回收站是空的",
-                    message = if (query.isNotBlank()) {
-                        "换个关键词试试。"
-                    } else {
-                        "本地视频删除后会先进入这里，可以恢复；在回收站内删除才会彻底移除。"
-                    },
                 )
                 return@Column
             }
@@ -652,10 +646,6 @@ private fun trashVideoMeta(entry: TrashEntry): String = buildString {
 /** 一天的毫秒数，保留期按自然日算 */
 private const val DAY_MS = 24L * 3600_000L
 
-/** 详情里的时间戳统一格式，避免创建时间与删除时间两行写法不一致 */
-private fun formatTime(ms: Long): String =
-    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
-
 /**
  * 缩略图左上角的保留期角标：还能在回收站里放几天。
  *
@@ -682,7 +672,7 @@ private fun retentionBadge(entry: TrashEntry, retentionDays: Int): Pair<String, 
  */
 @Composable
 private fun TrashInfoDialog(entry: TrashEntry, onDismiss: () -> Unit) {
-    val deletedAt = formatTime(entry.deletedAt)
+    val deletedAt = Formats.formatDateTime(entry.deletedAt)
     AlertDialog(
         shape = RoundedCornerShape(26.dp),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -709,11 +699,12 @@ private fun TrashInfoDialog(entry: TrashEntry, onDismiss: () -> Unit) {
                     if (entry.width > 0 && entry.height > 0) "${entry.width} × ${entry.height}"
                     else "未知",
                 )
-                // 文件日期用删除前记下的 mtime：Android 没有可靠的「创建时间」API，
-                // 文件管理器里看到的「日期」也是它。旧条目没记（0）就显示未知，不拿删除时间顶替。
+                // 标签与取值对齐：这里拿的是删除前记下的 mtime，就该叫「修改时间」。
+                // 原先写成「创建时间」但值仍是 mtime —— 用户一眼看出不对。
+                // 旧条目没记（0）就显示未知，不拿删除时间顶替。
                 InfoRow(
-                    "创建时间",
-                    if (entry.originalModified > 0L) formatTime(entry.originalModified) else "未知",
+                    "修改时间",
+                    if (entry.originalModified > 0L) Formats.formatDateTime(entry.originalModified) else "未知",
                 )
                 InfoRow("删除时间", deletedAt)
             }

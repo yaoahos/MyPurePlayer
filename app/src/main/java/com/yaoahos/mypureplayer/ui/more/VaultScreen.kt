@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,7 +36,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Fingerprint
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
@@ -98,15 +96,12 @@ import com.yaoahos.mypureplayer.ui.components.AdaptiveSheet
 import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.components.BitmapHolder
 import com.yaoahos.mypureplayer.ui.components.EmptyState
-import com.yaoahos.mypureplayer.ui.components.FolderInfoDialog
 import com.yaoahos.mypureplayer.ui.components.InfoRow
 import com.yaoahos.mypureplayer.ui.components.ListSelection
-import com.yaoahos.mypureplayer.ui.components.MediaFolderGridCard
-import com.yaoahos.mypureplayer.ui.components.MediaFolderRow
-import com.yaoahos.mypureplayer.ui.components.MediaSectionLabel
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.NoticeHost
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PasswordEye
@@ -135,8 +130,9 @@ import com.yaoahos.mypureplayer.ui.openPlayer
 /**
  * 保险箱。
  *
- * 交互与「本地视频」完全一致 —— 搜索、排列与排序、点击播放、长按菜单、文件夹下钻，
- * 唯一的区别是这里的内容是加密的（列表里没有可截的帧，用锁牌代替缩略图）。
+ * 交互与「本地视频」一致 —— 搜索、排列与排序、点击播放、长按菜单；
+ * 内容一律按视频平铺，不再区分文件夹（整目录加入也拆成一条条视频），
+ * 这样加入与还原都是同一条批处理路径，不会为了维持目录结构反复读写文件。
  *
  * 之前这里只有一行「锁图标 + 文件名 + 三个小按钮」：点整行没反应（只能点右侧那颗
  * 小小的播放键）、不能搜索、不能排序、不能长按，用户原话是
@@ -172,21 +168,17 @@ fun VaultScreen(navController: NavHostController) {
     var ascending by rememberSaveable { mutableStateOf(appSettings.vaultAscending) }
     var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
     var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
-    var currentFolder by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(appSettings.vaultGrid, appSettings.vaultSort, appSettings.vaultAscending) {
         gridMode = appSettings.vaultGrid
         sortName = appSettings.vaultSort
         ascending = appSettings.vaultAscending
     }
 
-    // 长按 = 选中 + 弹面板；视频 / 文件夹各有一张面板，关掉面板后点按其它条目继续加选。
+    // 长按 = 选中 + 弹面板；关掉面板后点按其它条目继续加选。
     val selection = remember { ListSelection() }
     var infoEntry by remember { mutableStateOf<VaultEntry?>(null) }
-    var infoFolder by remember { mutableStateOf<VaultFolder?>(null) }
     var restoreTarget by remember { mutableStateOf<List<VaultEntry>?>(null) }
     var deleteTarget by remember { mutableStateOf<List<VaultEntry>?>(null) }
-    var folderRestoreTarget by remember { mutableStateOf<List<VaultFolder>?>(null) }
-    var folderDeleteTarget by remember { mutableStateOf<List<VaultFolder>?>(null) }
 
     var disableConfirm by remember { mutableStateOf(false) }
     // 关闭保险箱 = 清掉门禁 + 把内容全部解密搬回原目录，属于不可逆操作。
@@ -200,6 +192,7 @@ fun VaultScreen(navController: NavHostController) {
     var oldPinText by remember { mutableStateOf("") }
     var showOldPin by remember { mutableStateOf(false) }
     var oldPinError by remember { mutableStateOf<String?>(null) }
+    var oldPinMissing by remember { mutableStateOf(false) }
     var oldPinBusy by remember { mutableStateOf(false) }
     // 「修改密码」刚验证过的原密码：改密码时要靠它解出原数据密钥再重包，
     // 否则新密码会绑到一把新密钥上，旧文件全部解不开。
@@ -223,9 +216,8 @@ fun VaultScreen(navController: NavHostController) {
     }
 
     // ------------------------------------------------------------ 数据整理
-    // 文件夹按加密前所在的目录分组：隐藏整目录后，保险箱里仍然是一个文件夹，
-    // 而不是一堆散文件 —— 这也是「怎么删的就怎么恢复」的前提。
-    val folders = remember(entries) { vaultFolders(entries) }
+    // 全部按视频平铺：groupKey 只保留在数据里兼容旧条目，界面不再按它分组，
+    // 加入 / 还原也不需要维护目录层级（用户 2026-12-09 要求，整夹操作太慢）。
     val filtered = remember(entries, query, sortKey, ascending) {
         val base = entries.filter { e ->
             query.isBlank() ||
@@ -241,24 +233,10 @@ fun VaultScreen(navController: NavHostController) {
         }
         base.sortedWith(if (ascending) comparator else comparator.reversed())
     }
-    val visibleFolders = remember(folders, query, currentFolder) {
-        if (currentFolder != null) emptyList()
-        else folders.filter { query.isBlank() || it.name.contains(query, ignoreCase = true) }
-    }
-    val visibleVideos = remember(filtered, currentFolder) {
-        if (currentFolder == null) filtered.filter { it.vaultFolderKey().isEmpty() }
-        else filtered.filter { it.vaultFolderKey() == currentFolder }
-    }
-    val currentFolderName = folders.firstOrNull { it.key == currentFolder }?.name.orEmpty()
-
-    // v:/d: 前缀区分视频和文件夹，避免一个视频的 id 恰好等于某个文件夹的 key
     val selectedEntries = remember(entries, selection.ids) {
         entries.filter { selection.contains("v:${it.id}") }
     }
-    val selectedFolders = remember(folders, selection.ids) {
-        folders.filter { selection.contains("d:${it.key}") }
-    }
-    val selectedCount = selectedEntries.size + selectedFolders.size
+    val selectedCount = selectedEntries.size
     val hasProgress = remember(selectedEntries, marks) {
         val keys = selectedEntries.mapTo(HashSet()) {
             com.yaoahos.mypureplayer.data.PlaybackProgressRepo.vaultKey(it.id)
@@ -269,17 +247,10 @@ fun VaultScreen(navController: NavHostController) {
     // 注意：这里不能再根据「选中数归零」自动退出选择态。
     // 取消全选后 selectedCount == 0 是合法状态，顶栏应保持「已选择 0 项」+ X。
 
-    // 系统返回键：多选态先退出多选；否则在文件夹里逐层退回，只有站在保险箱首页才退出。
-    // 之前没有拦文件夹返回，用户只是想从文件夹退出来，却被迫重新输密码。
-    BackHandler(enabled = selection.active || currentFolder != null) {
-        if (selection.active) {
-            selection.exit()
-        } else {
-            currentFolder = currentFolder?.let { parentFolderKey(it, folders) }
-        }
-    }
+    // 返回键只负责退出多选：内容已平铺，没有文件夹层级需要逐层退回。
+    BackHandler(enabled = selection.active) { selection.exit() }
 
-    // 搜索框打开时返回键先收搜索框，再谈退文件夹/退出页面。
+    // 搜索框打开时返回键先收搜索框，再退出页面。
     // 写在上面那条之后，保证同时启用时它先拿到事件。
     BackHandler(enabled = searchOpen) {
         searchOpen = false
@@ -377,16 +348,19 @@ fun VaultScreen(navController: NavHostController) {
             val report = progressReporter()
             try {
                 targets.forEachIndexed { index, entry ->
-                    progressTitle = "正在移出保险箱"
+                    progressTitle = "正在还原视频"
                     progressDetail = if (targets.size > 1) {
                         "第 ${index + 1}/${targets.size} 个 · ${entry.fileName}"
                     } else {
                         entry.fileName
                     }
                     report(index.toFloat() / total)
-                    Graph.vault.restore(entry) { p ->
-                        report(((index + p) / total).coerceIn(0f, 1f))
-                    }.fold(
+                    // 批量移出推迟扫描：循环结束后统一扫一次，避免逐条 IPC 卡住界面
+                    Graph.vault.restore(
+                        entry = entry,
+                        onProgress = { p -> report(((index + p) / total).coerceIn(0f, 1f)) },
+                        deferScan = targets.size > 1,
+                    ).fold(
                         onSuccess = { ok++ },
                         onFailure = { failed += it.message ?: entry.fileName },
                     )
@@ -396,78 +370,20 @@ fun VaultScreen(navController: NavHostController) {
             }
             Graph.local.scan(silent = true)
             message = when {
-                failed.isEmpty() && targets.size == 1 -> "已移出：${targets.first().fileName}"
-                failed.isEmpty() -> "已移出 $ok 个视频"
-                else -> "已移出 $ok 个，${failed.size} 个失败：${failed.first()}"
+                failed.isEmpty() && targets.size == 1 -> "已还原：${targets.first().fileName}"
+                failed.isEmpty() -> "已还原 $ok 个视频"
+                else -> "已还原 $ok 个，${failed.size} 个失败：${failed.first()}"
             }
             selection.exit()
         }
     }
 
-    fun restoreFolders(targets: List<VaultFolder>) {
-        launchUi {
-            var ok = 0
-            val failed = mutableListOf<String>()
-            // 文件夹先摊平：进度按「总共第几个文件」算，跨文件夹连续推进，
-            // 否则每个文件夹的进度条都会从 0 重新开始，看起来像卡住重来。
-            val allEntries = targets.flatMap { it.entries }
-            val total = allEntries.size.coerceAtLeast(1)
-            val report = progressReporter()
-            try {
-                allEntries.forEachIndexed { index, entry ->
-                    progressTitle = "正在移出保险箱"
-                    progressDetail = if (allEntries.size > 1) {
-                        "第 ${index + 1}/${allEntries.size} 个 · ${entry.fileName}"
-                    } else {
-                        entry.fileName
-                    }
-                    report(index.toFloat() / total)
-                    Graph.vault.restore(entry) { p ->
-                        report(((index + p) / total).coerceIn(0f, 1f))
-                    }.fold(
-                        onSuccess = { ok++ },
-                        onFailure = { failed += it.message ?: entry.fileName },
-                    )
-                }
-            } finally {
-                progressTitle = null
-            }
-            Graph.local.scan(silent = true)
-            message = if (failed.isEmpty()) {
-                if (targets.size == 1) {
-                    "已把「${targets.first().name}」的 $ok 个视频移出保险箱"
-                } else {
-                    "已把 ${targets.size} 个文件夹的 $ok 个视频移出保险箱"
-                }
-            } else {
-                "已移出 $ok 个，${failed.size} 个失败：${failed.first()}"
-            }
-            selection.exit()
-        }
-    }
-
-    fun deleteFolders(targets: List<VaultFolder>) {
-        launchUi {
-            val entries = targets.flatMap { it.entries }
-            Graph.vault.deletePermanently(entries)
-            message = if (targets.size == 1) {
-                "已彻底删除「${targets.first().name}」（${entries.size} 个视频）"
-            } else {
-                "已彻底删除 ${targets.size} 个文件夹（${entries.size} 个视频）"
-            }
-            selection.exit()
-        }
-    }
-
-    // 视频与文件夹混选时，两套确认框各管各的类型（视频走单条 API，文件夹按整夹处理）。
     fun requestRestore() {
         if (selectedEntries.isNotEmpty()) restoreTarget = selectedEntries.toList()
-        if (selectedFolders.isNotEmpty()) folderRestoreTarget = selectedFolders.toList()
     }
 
     fun requestDelete() {
         if (selectedEntries.isNotEmpty()) deleteTarget = selectedEntries.toList()
-        if (selectedFolders.isNotEmpty()) folderDeleteTarget = selectedFolders.toList()
     }
 
     Scaffold(
@@ -477,33 +393,22 @@ fun VaultScreen(navController: NavHostController) {
         modifier = Modifier.fillMaxSize().glassPageBackground(),
         topBar = {
             PageTopBar(
-                title = if (selection.active) {
-                    "已选择 $selectedCount 项"
-                } else if (currentFolder == null) "保险箱" else currentFolderName,
+                title = if (selection.active) "已选择 $selectedCount 项" else "保险箱",
                 subtitle = when {
-                    selection.active -> "点击勾选或取消 · 右上角可全选"
+                    selection.active -> null
                     !config.enabled -> "尚未设置密码"
                     !unlocked -> "已锁定"
                     entries.isEmpty() -> "已解锁 · 暂无内容"
-                    currentFolder != null -> "${visibleVideos.size} 个视频"
-                    else -> "共 ${entries.size} 个视频 · ${folders.size} 个文件夹 · " +
-                        Formats.formatSize(Graph.vault.totalSize())
+                    else -> "共 ${entries.size} 个视频 · " + Formats.formatSize(Graph.vault.totalSize())
                 },
                 onBack = {
-                    if (selection.active) {
-                        selection.exit()
-                    } else if (currentFolder != null) {
-                        // 与系统返回键同一套规则：先逐层退文件夹，到首页才退出保险箱
-                        currentFolder = currentFolder?.let { parentFolderKey(it, folders) }
-                    } else {
-                        navController.popBackStack()
-                    }
+                    if (selection.active) selection.exit() else navController.popBackStack()
                 },
                 backIcon = if (selection.active) Icons.Rounded.Close else null,
                 backLabel = if (selection.active) "退出选择" else "返回",
                 actions = {
                     if (selection.active) {
-                        val allKeys = visibleFolders.map { "d:${it.key}" } + visibleVideos.map { "v:${it.id}" }
+                        val allKeys = filtered.map { "v:${it.id}" }
                         val allSelected = allKeys.isNotEmpty() && selectedCount == allKeys.size
                         IconButton(onClick = {
                             if (allSelected) {
@@ -519,14 +424,17 @@ fun VaultScreen(navController: NavHostController) {
                             )
                         }
                     } else if (config.enabled && unlocked) {
-                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "搜索")
-                        }
-                        IconButton(onClick = {
-                            sortDraft = MediaSortDraft(gridMode, sortName, ascending)
-                            sortSheetOpen = true
-                        }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        // 没有条目时搜索与排序都没有对象，右上角只保留「更多」里的设置项。
+                        if (entries.isNotEmpty()) {
+                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "搜索")
+                            }
+                            IconButton(onClick = {
+                                sortDraft = MediaSortDraft(gridMode, sortName, ascending)
+                                sortSheetOpen = true
+                            }) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                            }
                         }
                         // 不再提供「立即锁定」按钮：退出保险箱页（或切后台）已由 AppNav / MainActivity 自动锁定
                         Box {
@@ -591,37 +499,23 @@ fun VaultScreen(navController: NavHostController) {
                 val single = selectedCount == 1
                 val canAct = selectedCount > 0
                 val soloVideo = selectedEntries.singleOrNull()
-                val soloFolder = selectedFolders.singleOrNull()
                 SelectionActionBar(
                     actions = listOf(
-                        SelectionAction(
-                            if (soloFolder != null) Icons.Rounded.Folder else Icons.Rounded.PlayArrow,
-                            if (soloFolder != null) "打开" else "播放",
-                            enabled = canAct && single,
-                        ) {
-                            when {
-                                soloVideo != null -> {
-                                    play(soloVideo)
-                                    selection.exit()
-                                }
-                                soloFolder != null -> {
-                                    selection.exit()
-                                    currentFolder = soloFolder.key
-                                }
-                            }
+                        SelectionAction(Icons.Rounded.PlayArrow, "播放", enabled = canAct && single) {
+                            soloVideo?.let { play(it) }
+                            selection.exit()
                         },
                         SelectionAction(Icons.Rounded.Info, "详情", enabled = canAct && single) {
-                            if (soloVideo != null) infoEntry = soloVideo
-                            if (soloFolder != null) infoFolder = soloFolder
+                            soloVideo?.let { infoEntry = it }
                         },
-                        // 「移出」在第三格；彻底删除不可撤销，收进「更多」
-                        SelectionAction(Icons.Rounded.Restore, "移出", enabled = canAct) { requestRestore() },
+                        // 「还原」在第三格；彻底删除不可撤销，收进「更多」
+                        SelectionAction(Icons.Rounded.Restore, "还原", enabled = canAct) { requestRestore() },
                         SelectionAction(Icons.Rounded.DeleteForever, "彻底删除", enabled = canAct, danger = true) {
                             requestDelete()
                         },
                         // 进度在独立的 playback_marks.json，历史页管不到，只能在这里清
                         SelectionAction(
-                            // 与「移出」的 Restore 图标区分开：扫帚只清记录、不动视频
+                            // 与「还原」的 Restore 图标区分开：扫帚只清记录、不动视频
                             Icons.Rounded.DeleteSweep,
                             "清除播放进度",
                             enabled = hasProgress,
@@ -659,9 +553,6 @@ fun VaultScreen(navController: NavHostController) {
                 !config.enabled -> EmptyState(
                     icon = Icons.Rounded.Shield,
                     title = "保险箱未启用",
-                    message = if (config.mode == com.yaoahos.mypureplayer.data.VaultRepo.MODE_HIDDEN)
-                        "设置密码后，视频会改名移入隐藏目录，普通文件管理器不会显示。"
-                    else "设置密码后，视频会加密存放在私有目录，媒体库和文件管理器都看不到。",
                     actionLabel = "设置密码",
                     onAction = {
                         setupWasEnabled = config.enabled
@@ -678,7 +569,6 @@ fun VaultScreen(navController: NavHostController) {
                 entries.isEmpty() -> EmptyState(
                     icon = Icons.Rounded.LockOpen,
                     title = "保险箱是空的",
-                    message = "在「本地」长按视频或文件夹，选择「隐藏到保险箱」即可加入。",
                 )
 
                 else -> Column(Modifier.fillMaxSize()) {
@@ -695,16 +585,17 @@ fun VaultScreen(navController: NavHostController) {
                     // 以前这个空态是外层 when 的一个分支：一旦没有匹配，整块内容被它
                     // 顶掉，搜索框跟着消失、关键词却还在 —— 用户只看到「没有匹配的内容」，
                     // 想改关键词只能按返回键，而返回键又把整个搜索撤了。
-                    if (visibleFolders.isEmpty() && visibleVideos.isEmpty()) {
+                    val vaultGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+                    if (filtered.isEmpty()) {
                         val searching = query.isNotBlank()
                         EmptyState(
                             icon = if (searching) Icons.Rounded.Search else Icons.Rounded.LockOpen,
-                            title = if (searching) "没有匹配的内容" else "这个文件夹是空的",
-                            message = if (searching) "换个关键词试试。" else "这里的视频可能已被移出或删除。",
+                            title = if (searching) "没有匹配的内容" else "保险箱是空的",
                         )
                     } else if (gridMode) {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                            state = vaultGridState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
                                 start = PageMetrics.HPad,
@@ -715,30 +606,7 @@ fun VaultScreen(navController: NavHostController) {
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (visibleFolders.isNotEmpty()) {
-                                item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("文件夹") }
-                            }
-                            items(visibleFolders, key = { "d${it.key}" }) { folder ->
-                                val folderKey = "d:${folder.key}"
-                                MediaFolderGridCard(
-                                    name = folder.name,
-                                    subtitle = "${folder.entries.size} 个视频",
-                                    onClick = {
-                                        if (selection.active) selection.toggle(folderKey)
-                                        else flashClick { currentFolder = folder.key }
-                                    },
-                                    onLongClick = {
-                                        // 长按只进入选择态，不弹更多面板
-                                        selection.enter(folderKey)
-                                    },
-                                    selected = selection.contains(folderKey),
-                                    selecting = selection.active,
-                                )
-                            }
-                            if (visibleVideos.isNotEmpty()) {
-                                item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("视频") }
-                            }
-                            items(visibleVideos, key = { it.id }) { entry ->
+                            items(filtered, key = { it.id }) { entry ->
                                 val videoKey = "v:${entry.id}"
                                 VaultGridCard(
                                     entry = entry,
@@ -758,6 +626,7 @@ fun VaultScreen(navController: NavHostController) {
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = listRowMinSize()),
+                            state = vaultGridState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
                                 start = PageMetrics.HPad,
@@ -768,30 +637,7 @@ fun VaultScreen(navController: NavHostController) {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (visibleFolders.isNotEmpty()) {
-                                item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("文件夹") }
-                            }
-                            items(visibleFolders, key = { "d${it.key}" }) { folder ->
-                                val folderKey = "d:${folder.key}"
-                                MediaFolderRow(
-                                    name = folder.name,
-                                    subtitle = "${folder.entries.size} 个视频",
-                                    onClick = {
-                                        if (selection.active) selection.toggle(folderKey)
-                                        else flashClick { currentFolder = folder.key }
-                                    },
-                                    onLongClick = {
-                                        // 长按只进入选择态，不弹更多面板
-                                        selection.enter(folderKey)
-                                    },
-                                    selected = selection.contains(folderKey),
-                                    selecting = selection.active,
-                                )
-                            }
-                            if (visibleVideos.isNotEmpty()) {
-                                item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("视频") }
-                            }
-                            items(visibleVideos, key = { it.id }) { entry ->
+                            items(filtered, key = { it.id }) { entry ->
                                 val videoKey = "v:${entry.id}"
                                 VaultListRow(
                                     entry = entry,
@@ -818,18 +664,6 @@ fun VaultScreen(navController: NavHostController) {
         VaultInfoDialog(entry = entry, onDismiss = { infoEntry = null })
     }
 
-    infoFolder?.let { folder ->
-        FolderInfoDialog(
-            name = folder.name,
-            location = folder.entries.firstOrNull()?.originalPath?.substringBeforeLast('/')
-                ?: folder.key,
-            videoCount = folder.entries.size,
-            totalSize = folder.sizeBytes,
-            source = "保险箱",
-            onDismiss = { infoFolder = null },
-        )
-    }
-
     // ------------------------------------------------------------ 对话框
     if (oldPinCheck) {
         AlertDialog(
@@ -841,10 +675,13 @@ fun VaultScreen(navController: NavHostController) {
                 oldPinCheck = false
                 oldPinText = ""
                 oldPinError = null
+                oldPinMissing = false
             },
             title = { Text("验证当前密码") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    // AlertDialog 是独立窗口：根部 NoticeOverlay 会被盖住，这里挂同一个宿主
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
                     Text(
                         "修改密码前，请先输入当前密码确认身份。",
                         style = MaterialTheme.typography.bodySmall,
@@ -853,9 +690,13 @@ fun VaultScreen(navController: NavHostController) {
                     Spacer(Modifier.height(10.dp))
                     GlassTextField(
                         value = oldPinText,
-                        onValueChange = { oldPinText = Graph.vault.normalizePin(it); oldPinError = null },
+                        onValueChange = {
+                            oldPinText = Graph.vault.normalizePin(it)
+                            oldPinError = null
+                            if (it.isNotBlank()) oldPinMissing = false
+                        },
                         label = "当前密码",
-                        isError = oldPinError != null,
+                        isError = oldPinError != null || (oldPinMissing && oldPinText.isBlank()),
                         visualTransformation = if (showOldPin) {
                             VisualTransformation.None
                         } else {
@@ -877,8 +718,14 @@ fun VaultScreen(navController: NavHostController) {
             },
             confirmButton = {
                 GlassDialogButton(
-                    enabled = oldPinText.isNotBlank() && !oldPinBusy,
                     onClick = {
+                        if (oldPinBusy) return@GlassDialogButton
+                        if (oldPinText.isBlank()) {
+                            oldPinMissing = true
+                            Notice.error("请填写：当前密码")
+                            return@GlassDialogButton
+                        }
+                        oldPinMissing = false
                         oldPinBusy = true
                         scope.launch {
                             val ok = runCatching { Graph.vault.verifyPin(oldPinText) }.getOrDefault(false)
@@ -928,7 +775,7 @@ fun VaultScreen(navController: NavHostController) {
             modifier = Modifier.alertDialogGlassSurface(),
             tonalElevation = 0.dp,
             onDismissRequest = { restoreTarget = null },
-            title = { Text("移出保险箱") },
+            title = { Text("还原到原目录") },
             text = {
                 Text(
                     if (targets.size == 1) {
@@ -942,37 +789,9 @@ fun VaultScreen(navController: NavHostController) {
                 GlassDialogButton(onClick = {
                     restoreTarget = null
                     restoreEntries(targets)
-                }, tone = GlassButtonTone.Danger) { Text("移出") }
+                }, tone = GlassButtonTone.Danger) { Text("还原") }
             },
             dismissButton = { GlassDialogButton(onClick = { restoreTarget = null }) { Text("取消") } },
-        )
-    }
-
-    folderRestoreTarget?.let { targets ->
-        AlertDialog(
-            shape = RoundedCornerShape(26.dp),
-            containerColor = androidx.compose.ui.graphics.Color.Transparent,
-            modifier = Modifier.alertDialogGlassSurface(),
-            tonalElevation = 0.dp,
-            onDismissRequest = { folderRestoreTarget = null },
-            title = { Text(if (targets.size == 1) "移出整个文件夹" else "移出选中的文件夹") },
-            text = {
-                Text(
-                    if (targets.size == 1) {
-                        "「${targets.first().name}」里的 ${targets.first().entries.size} 个视频会放回原目录，" +
-                            "文件夹结构保持不变。"
-                    } else {
-                        "选中的 ${targets.size} 个文件夹会放回原目录，文件夹结构保持不变。"
-                    },
-                )
-            },
-            confirmButton = {
-                GlassDialogButton(onClick = {
-                    folderRestoreTarget = null
-                    restoreFolders(targets)
-                }, tone = GlassButtonTone.Danger) { Text("移出") }
-            },
-            dismissButton = { GlassDialogButton(onClick = { folderRestoreTarget = null }) { Text("取消") } },
         )
     }
 
@@ -1007,33 +826,6 @@ fun VaultScreen(navController: NavHostController) {
         )
     }
 
-    folderDeleteTarget?.let { targets ->
-        AlertDialog(
-            shape = RoundedCornerShape(26.dp),
-            containerColor = androidx.compose.ui.graphics.Color.Transparent,
-            modifier = Modifier.alertDialogGlassSurface(),
-            tonalElevation = 0.dp,
-            onDismissRequest = { folderDeleteTarget = null },
-            title = { Text(if (targets.size == 1) "彻底删除文件夹" else "彻底删除选中的文件夹") },
-            text = {
-                Text(
-                    if (targets.size == 1) {
-                        "「${targets.first().name}」里的 ${targets.first().entries.size} 个视频将被永久删除，无法恢复。"
-                    } else {
-                        "选中的 ${targets.size} 个文件夹里的视频将被永久删除，无法恢复。"
-                    },
-                )
-            },
-            confirmButton = {
-                GlassDialogButton(onClick = {
-                    folderDeleteTarget = null
-                    deleteFolders(targets)
-                }, tone = GlassButtonTone.Danger) { Text("删除") }
-            },
-            dismissButton = { GlassDialogButton(onClick = { folderDeleteTarget = null }) { Text("取消") } },
-        )
-    }
-
     if (disableConfirm) {
         fun closeVault() {
             if (disableBusy) return
@@ -1045,8 +837,8 @@ fun VaultScreen(navController: NavHostController) {
             disableError = null
             val all = entries
             launchUi {
-                progressTitle = "正在移出保险箱"
-                progressDetail = if (all.isEmpty()) "没有需要移出的视频" else "共 ${all.size} 个视频"
+                progressTitle = "正在还原视频"
+                progressDetail = if (all.isEmpty()) "没有需要还原的视频" else "共 ${all.size} 个视频"
                 progressValue = 0f
                 val report = progressReporter()
                 try {
@@ -1260,41 +1052,6 @@ fun VaultScreen(navController: NavHostController) {
 }
 
 // ---------------------------------------------------------------- 数据模型
-
-private data class VaultFolder(
-    val key: String,
-    val name: String,
-    val entries: List<VaultEntry>,
-) {
-    val sizeBytes: Long get() = entries.sumOf { it.sizeBytes }
-}
-
-/** 保险箱内的分组键：只有「整个文件夹」加入时才有值，单独加入的视频一律在根目录 */
-private fun VaultEntry.vaultFolderKey(): String = groupKey.trimEnd('/')
-
-private fun vaultFolders(entries: List<VaultEntry>): List<VaultFolder> =
-    entries
-        .filter { it.vaultFolderKey().isNotEmpty() }
-        .groupBy { it.vaultFolderKey() }
-        .map { (key, list) ->
-            // 优先用加入时记下的文件夹名；缺失时退回路径末段
-            val name = list.firstOrNull { it.originalFolderName.isNotBlank() }?.originalFolderName
-                ?: key.substringAfterLast('/')
-            VaultFolder(key, name, list.sortedByDescending { it.addedAt })
-        }
-        .sortedBy { it.name.lowercase() }
-
-/**
- * 当前文件夹的上一层。
- *
- * 返回键必须「逐层」退：在文件夹里按返回只能回到上一层文件夹，只有已经在保险箱
- * 首页时才能退出保险箱 —— 因为退出保险箱 = 重新认证，退错了代价很高。
- */
-private fun parentFolderKey(current: String, folders: List<VaultFolder>): String? =
-    folders.asSequence()
-        .map { it.key }
-        .filter { it != current && current.startsWith("$it/") }
-        .maxByOrNull { it.length }
 
 // ---------------------------------------------------------------- 列表卡片
 
@@ -1535,7 +1292,7 @@ private fun vaultMeta(entry: VaultEntry, compact: Boolean = false): String {
  */
 @Composable
 private fun VaultInfoDialog(entry: VaultEntry, onDismiss: () -> Unit) {
-    val added = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(entry.addedAt))
+    val added = Formats.formatDateTime(entry.addedAt)
     AlertDialog(
         shape = RoundedCornerShape(26.dp),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -1561,6 +1318,12 @@ private fun VaultInfoDialog(entry: VaultEntry, onDismiss: () -> Unit) {
                     else "未知",
                 )
                 InfoRow("大小", Formats.formatSize(entry.sizeBytes))
+                // 保险箱与本地 / 网络详情不同：这里保留「加入时间」，因为它说的是
+                // **什么时候移进保险箱**，是用户在这款应用里做过的一个动作，有实际意义，
+                // 与媒体库那个「收录时间」不是一回事。文件时间则统一只给「修改时间」。
+                if (entry.originalModified > 0L) {
+                    InfoRow("修改时间", Formats.formatDateTime(entry.originalModified))
+                }
                 InfoRow("加入时间", added)
                 InfoRow(
                     "状态",

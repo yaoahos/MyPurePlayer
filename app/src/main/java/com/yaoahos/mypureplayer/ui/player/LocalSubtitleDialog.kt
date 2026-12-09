@@ -179,7 +179,7 @@ fun LocalSubtitlePickerDialog(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "此处没有字幕，可点击上方面包屑或返回上一层继续查找",
+                        "此处没有字幕",
                         style = MaterialTheme.typography.bodySmall,
                         color = glass.onGlassSecondary,
                     )

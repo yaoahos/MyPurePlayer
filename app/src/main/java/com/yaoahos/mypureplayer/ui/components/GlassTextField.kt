@@ -17,12 +17,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -31,6 +36,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.addOutline
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -67,6 +74,8 @@ fun GlassTextField(
     label: String? = null,
     placeholder: String? = null,
     singleLine: Boolean = true,
+    /** 多行输入的最大行数；单行模式（默认）仍由 singleLine 决定。 */
+    maxLines: Int = Int.MAX_VALUE,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     visualTransformation: VisualTransformation = VisualTransformation.None,
@@ -78,11 +87,47 @@ fun GlassTextField(
     enabled: Boolean = true,
     shape: Shape = RoundedCornerShape(14.dp),
     minHeight: Dp = 52.dp,
+    /**
+     * 首次组合时把光标放到文本末尾并聚焦。给「重命名」这类长文件名用：
+     * 单行输入框超出可视区后，末尾要靠拖动手柄横跨整段文字才够得到，
+     * 手指一碰到屏幕边缘就拖不动了；直接在打开时把光标落末尾，用户不用拖。
+     */
+    initialCursorAtEnd: Boolean = false,
 ) {
     val glass = appGlass()
     val cs = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+
+    // 光标位置必须外部可写：BasicTextField 的 String 重载把 selection 藏在内部，
+    // 调用方只能改文本、改不了光标。这里统一走 TextFieldValue，对外仍是 String API，
+    // 所有调用方不用改；内部始终以 fieldValue 为准，value 只作为外部同步源。
+    val focusRequester = remember { FocusRequester() }
+    var fieldValue by remember {
+        mutableStateOf(
+            if (initialCursorAtEnd) {
+                TextFieldValue(value, selection = TextRange(value.length))
+            } else {
+                TextFieldValue(value)
+            },
+        )
+    }
+    LaunchedEffect(value) {
+        if (fieldValue.text != value) {
+            // 外部改值（撤销、重置表单等）时保留光标位置，只是别越出新文本长度
+            val start = fieldValue.selection.start.coerceAtMost(value.length)
+            val end = fieldValue.selection.end.coerceAtMost(value.length)
+            fieldValue = fieldValue.copy(text = value, selection = TextRange(start, end))
+        }
+    }
+    LaunchedEffect(initialCursorAtEnd) {
+        if (initialCursorAtEnd) {
+            // 聚焦 + 重新落一次末尾：初次组合后输入法可能自己把 selection 归零，
+            // 这里再压一次，同时让 BasicTextField 把末尾滚进可视区。
+            runCatching { focusRequester.requestFocus() }
+            fieldValue = fieldValue.copy(selection = TextRange(fieldValue.text.length))
+        }
+    }
 
     val labelColor = when {
         isError -> cs.error
@@ -140,10 +185,14 @@ fun GlassTextField(
             )
         }
         BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
+            value = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                onValueChange(next.text)
+            },
             enabled = enabled,
             singleLine = singleLine,
+            maxLines = maxLines,
             textStyle = MaterialTheme.typography.bodyMedium.copy(
                 // 禁用态（如保险箱未配置指纹时的字段）压暗，否则看起来仍可输入
                 color = if (enabled) cs.onSurface else cs.onSurface.copy(alpha = 0.45f),
@@ -153,7 +202,7 @@ fun GlassTextField(
             keyboardOptions = keyboardOptions,
             keyboardActions = keyboardActions,
             interactionSource = interaction,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
             decorationBox = { inner ->
                 Row(
                     Modifier
