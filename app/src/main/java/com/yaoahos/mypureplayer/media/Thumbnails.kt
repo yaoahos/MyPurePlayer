@@ -5268,18 +5268,25 @@ object Thumbnails {
             val frame = runCatching {
                 scaledFrameAt(retriever, timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxWidth)
             }.getOrNull()
-            Log.w(
+            Log.d(
                 "MPPclip",
                 "probe ${timeUs / 1_000_000}s " +
                     "${System.currentTimeMillis() - tProbe}ms ok=${frame != null}",
             )
             if (frame == null) continue
+            // 两套判据必须在这里统一，否则会互相拆台（2026-12-11 K20 Pro 真机）：
+            //   · frameScore 看「中心区域、亮点占比 >1%」，片头 2s 的暗场也能 >=0；
+            //   · 函数末尾的 isNearlyBlank 看「全图均值 <20」，又把它判为空。
+            // 旧实现循环里只看 frameScore 就 break，末尾再被 isNearlyBlank 丢弃，
+            // 而 5s/10s 的正片点根本没机会尝试 —— 同目录 8 集里 2 集始终无封面。
+            // 现在判空帧既不选为 raw 也不留作 fallback，直接回收、继续下一个点。
+            val blank = isNearlyBlank(frame)
             val score = frameScore(frame)
-            if (score >= 0) {
+            if (score >= 0 && !blank) {
                 raw = frame
                 break
             }
-            if (score > fallbackScore) {
+            if (!blank && score > fallbackScore) {
                 fallback?.recycle()
                 fallback = frame
                 fallbackScore = score
