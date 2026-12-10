@@ -865,6 +865,257 @@ object Thumbnails {
         return out
     }
 
+    /** MP4 box 的解析结果（含 header 长度，兼容 largesize） */
+    private data class ClipBox(val type: String, val start: Int, val end: Int, val hdr: Int)
+
+    /**
+     * 解析 [from]..[to) 内的 MP4 box，可选递归子 box。
+     * 只用于片段重建，失败时返回已解析到的部分，由调用方做完整性校验。
+     */
+    private fun parseClipBoxes(
+        data: ByteArray, from: Int, to: Int, depth: Int = 0, maxDepth: Int = 6,
+    ): List<ClipBox> {
+        val out = mutableListOf<ClipBox>()
+        var p = from
+        var guard = 0
+        val recurse = setOf("moov", "trak", "mdia", "minf", "stbl", "edts")
+        while (p + 8 <= to && guard++ < 200_000) {
+            var size = readInt32(data, p).toLong() and 0xffffffffL
+            var hdr = 8
+            if (size == 1L) {
+                if (p + 16 > to) break
+                size = readInt64(data, p + 4)
+                hdr = 16
+            } else if (size == 0L) size = (to - p).toLong()
+            if (size < hdr || p + size > to) break
+            val end = (p + size).toInt()
+            val type = String(data.copyOfRange(p + 4, minOf(p + 8, to)), Charsets.US_ASCII)
+            out.add(ClipBox(type, p, end, hdr))
+            if (depth < maxDepth && type in recurse) {
+                out.addAll(parseClipBoxes(data, p + hdr, end, depth + 1, maxDepth))
+            }
+            p = end
+        }
+        return out
+    }
+
+    /**
+     * 重写视频轨 sample table，只保留片头约 12MB（~16 秒）的 sample。
+     *
+     * K20 Pro 2026-12-10 真机：目标 1080p WEB-DL 的视频轨有 94,295 个 sample /
+     * 94,295 个 chunk 偏移、3,144 个关键帧，moov 5.17MB。仅删音轨降到 2.07MB 后
+     * MMR 仍卡死 —— 真正的问题是这 9 万条索引里绝大多数 chunk 偏移指向 3.5GB
+     * 原文件的深处，在 16MB 片段里全部越界。把视频轨 sample table 真正裁到片头
+     * （stts/stsz/stco/stss 全部重建、时长对齐）后 moov 只有约 10KB。
+     *
+     * @return 重建后的 moov（stco/co64 保留**原文件偏移**，由 [assembleMp4] 统一平移）；
+     *         解析失败返回 null，调用方回退到 [trimMoovKeepVideo]。
+     */
+    private fun rebuildMoovHeadClip(moov: ByteArray): ByteArray? {
+        val all = parseClipBoxes(moov, 0, moov.size)
+        val mvhd = all.firstOrNull { it.type == "mvhd" } ?: return null
+        val videoTrak = all.firstOrNull { b ->
+            if (b.type != "trak") false else {
+                val h = indexOfAscii(moov, "hdlr", b.start)
+                h >= 0 && h + 16 <= b.end &&
+                    String(moov.copyOfRange(h + 12, h + 16), Charsets.US_ASCII) == "vide"
+            }
+        } ?: return null
+        fun child(parent: ClipBox, tag: String): ClipBox? = all.firstOrNull {
+            it.type == tag && it.start >= parent.start && it.end <= parent.end
+        }
+        val mdia = child(videoTrak, "mdia") ?: return null
+        val minf = child(mdia, "minf") ?: return null
+        val stbl = child(minf, "stbl") ?: return null
+        val stsd = child(stbl, "stsd") ?: return null
+        val tkhd = child(videoTrak, "tkhd") ?: return null
+        val mdhd = child(mdia, "mdhd") ?: return null
+        val stts = child(stbl, "stts") ?: return null
+        val stsc = child(stbl, "stsc") ?: return null
+        val stsz = child(stbl, "stsz") ?: return null
+        val stss = child(stbl, "stss")
+        val stco = child(stbl, "stco")
+        val co64 = child(stbl, "co64")
+        if (stco == null && co64 == null) return null
+
+        val u32 = { b: ByteArray, o: Int -> readInt32(b, o).toLong() and 0xffffffffL }
+        // ---- sample sizes ----
+        val uniformSize = u32(moov, stsz.start + 12)
+        val sampleCount = u32(moov, stsz.start + 16).toInt()
+        if (sampleCount <= 0 || sampleCount > 2_000_000) return null
+        val sizes = IntArray(sampleCount)
+        if (uniformSize != 0L) {
+            if (uniformSize > Int.MAX_VALUE) return null
+            java.util.Arrays.fill(sizes, uniformSize.toInt())
+        } else {
+            if (stsz.start + 20L + sampleCount.toLong() * 4L > stsz.end) return null
+            for (i in 0 until sampleCount) sizes[i] = readInt32(moov, stsz.start + 20 + i * 4)
+        }
+        // 取 12MB：小于 16MB body 的固定余量，保证保留的 stco 偏移都在实际写入的数据内
+        var keep = 0
+        var cum = 0L
+        while (keep < sampleCount && cum < 12L * 1024L * 1024L) {
+            cum += sizes[keep].toLong()
+            keep++
+        }
+        if (keep <= 0) return null
+
+        // ---- chunk offsets（原文件偏移，交给 assembleMp4 平移）----
+        fun readOffsets(box: ClipBox, wide: Boolean): LongArray? {
+            val cnt = u32(moov, box.start + 12).toInt()
+            val es = if (wide) 8 else 4
+            if (cnt <= 0 || cnt > 2_000_000) return null
+            if (box.start + 16L + cnt.toLong() * es > box.end) return null
+            return LongArray(cnt) { i ->
+                if (wide) readInt64(moov, box.start + 16 + i * 8)
+                else u32(moov, box.start + 16 + i * 4)
+            }
+        }
+        val offsets = (if (stco != null) readOffsets(stco, false) else readOffsets(co64!!, true))
+            ?: return null
+        keep = minOf(keep, offsets.size)
+        if (keep <= 0) return null
+
+        // ---- stts：截断到 keep 个 sample，同时算片段时长 ----
+        val sttsCnt = u32(moov, stts.start + 12).toInt()
+        if (sttsCnt <= 0 || sttsCnt > 2_000_000 ||
+            stts.start + 16L + sttsCnt.toLong() * 8L > stts.end
+        ) return null
+        val newStts = mutableListOf<Pair<Int, Int>>()
+        var acc = 0
+        var clipTicks = 0L
+        for (i in 0 until sttsCnt) {
+            if (acc >= keep) break
+            val c = readInt32(moov, stts.start + 16 + i * 8)
+            val d = readInt32(moov, stts.start + 20 + i * 8)
+            if (c <= 0) break
+            val take = minOf(c, keep - acc)
+            newStts.add(take to d)
+            clipTicks += take.toLong() * (d.toLong() and 0xffffffffL)
+            acc += take
+        }
+        if (newStts.isEmpty()) return null
+
+        // ---- box 构造工具 ----
+        fun concat(vararg parts: ByteArray): ByteArray {
+            val n = parts.sumOf { it.size }
+            val out = ByteArray(n)
+            var p = 0
+            for (part in parts) { part.copyInto(out, p); p += part.size }
+            return out
+        }
+        fun word(v: Long): ByteArray = byteArrayOf(
+            (v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte(),
+        )
+        fun box(type: String, payload: ByteArray): ByteArray = concat(
+            word((8L + payload.size)), type.toByteArray(Charsets.US_ASCII), payload,
+        )
+        val vf = byteArrayOf(0, 0, 0, 0)
+
+        val sttsBody = concat(word(newStts.size.toLong()),
+            *newStts.flatMap { listOf(word(it.first.toLong()), word(it.second.toLong())) }.toTypedArray())
+        val newSttsBox = box("stts", concat(vf, sttsBody))
+
+        val stszEntries = ByteArray(keep * 4)
+        for (i in 0 until keep) writeInt32(stszEntries, i * 4, sizes[i])
+        val newStszBox = box("stsz", concat(vf, word(0L), word(keep.toLong()), stszEntries))
+
+        // 统一输出 stco（32 位）：片段偏移都 < 16MB，32 位足够
+        val stcoEntries = ByteArray(keep * 4)
+        for (i in 0 until keep) writeInt32(stcoEntries, i * 4, offsets[i].toInt())
+        val newStcoBox = box("stco", concat(vf, word(keep.toLong()), stcoEntries))
+
+        val newStssBox = stss?.let { s ->
+            val cnt = u32(moov, s.start + 12).toInt()
+            if (cnt > 0 && cnt <= 2_000_000 && s.start + 16L + cnt.toLong() * 4L <= s.end) {
+                val kept = (0 until cnt).map { readInt32(moov, s.start + 16 + it * 4) }
+                    .filter { it in 1..keep }
+                box("stss", concat(vf, word(kept.size.toLong()),
+                    *kept.map { word(it.toLong()) }.toTypedArray()))
+            } else null
+        }
+
+        // ---- 重建 stbl → minf → mdia → trak → moov，保留兄弟 box ----
+        fun rebuildParent(parent: ClipBox, replacementTag: String, replacement: ByteArray): ByteArray {
+            val direct = parseClipBoxes(moov, parent.start + parent.hdr, parent.end, 1, 1)
+                .filter { it.start >= parent.start && it.end <= parent.end }
+            val parts = direct.map { c ->
+                when (c.type) {
+                    replacementTag -> replacement
+                    else -> moov.copyOfRange(c.start, c.end)
+                }
+            }
+            return box(parent.type, concat(*parts.toTypedArray()))
+        }
+        // stbl 里要替换 5 个表，单独拼（rebuildParent 只处理单个 tag）
+        val newStbl = run {
+            val direct = parseClipBoxes(moov, stbl.start + stbl.hdr, stbl.end, 1, 1)
+                .filter { it.start >= stbl.start && it.end <= stbl.end }
+            val parts = direct.map { c ->
+                when (c.type) {
+                    "stsd" -> moov.copyOfRange(c.start, c.end)
+                    "stts" -> newSttsBox
+                    "stss" -> newStssBox ?: moov.copyOfRange(c.start, c.end)
+                    "stsc" -> moov.copyOfRange(c.start, c.end)
+                    "stsz" -> newStszBox
+                    "stco", "co64" -> newStcoBox
+                    else -> moov.copyOfRange(c.start, c.end)
+                }
+            }
+            box("stbl", concat(*parts.toTypedArray()))
+        }
+        val newMinf = rebuildParent(minf, "stbl", newStbl)
+
+        fun patchDuration(raw: ByteArray, boxTag: String, ticks: Long): ByteArray {
+            val r = raw.copyOf()
+            val ver = r[8].toInt() and 0xFF
+            when {
+                boxTag == "tkhd" && ver == 0 -> writeInt32(r, 28, ticks.toInt())
+                boxTag == "tkhd" -> writeInt64(r, 36, ticks)
+                ver == 0 -> writeInt32(r, 24, ticks.toInt())
+                else -> writeInt64(r, 32, ticks)
+            }
+            return r
+        }
+        val mdhdTimescale = u32(moov, mdhd.start + 20)
+        val mvhdTimescale = u32(moov, mvhd.start + 20)
+        if (mdhdTimescale <= 0L || mvhdTimescale <= 0L) return null
+        val clipMs = clipTicks * 1000L / mdhdTimescale
+        val movieTicks = clipMs * mvhdTimescale / 1000L
+
+        val newMdhd = patchDuration(moov.copyOfRange(mdhd.start, mdhd.end), "mdhd", clipTicks)
+        val newMdia = run {
+            val direct = parseClipBoxes(moov, mdia.start + mdia.hdr, mdia.end, 1, 1)
+                .filter { it.start >= mdia.start && it.end <= mdia.end }
+            val parts = direct.map { c ->
+                when (c.type) {
+                    "mdhd" -> newMdhd
+                    "minf" -> newMinf
+                    else -> moov.copyOfRange(c.start, c.end)
+                }
+            }
+            box("mdia", concat(*parts.toTypedArray()))
+        }
+        val newTkhd = patchDuration(moov.copyOfRange(tkhd.start, tkhd.end), "tkhd", movieTicks)
+        val newTrak = let {
+            val direct = parseClipBoxes(moov, videoTrak.start + videoTrak.hdr, videoTrak.end, 1, 1)
+                .filter { it.start >= videoTrak.start && it.end <= videoTrak.end }
+            val parts = direct.map { c ->
+                when (c.type) {
+                    "tkhd" -> newTkhd
+                    "mdia" -> newMdia
+                    else -> moov.copyOfRange(c.start, c.end)
+                }
+            }
+            box("trak", concat(*parts.toTypedArray()))
+        }
+        val newMvhd = patchDuration(moov.copyOfRange(mvhd.start, mvhd.end), "mvhd", movieTicks)
+        val newMoov = box("moov", concat(newMvhd, newTrak))
+        Log.w("MPPthumb", "moov 重建 ${moov.size / 1024}KB→${newMoov.size / 1024}KB " +
+            "sample $sampleCount→$keep dur ${clipMs}ms")
+        return newMoov
+    }
+
     private suspend fun buildMp4Clip(
         context: Context,
         item: VideoItem,
@@ -897,10 +1148,10 @@ object Thumbnails {
                 }
                 return@runCatching buildTailMoovClip(context, item, server, head)
             }
-            // 大 moov 精简（K20 Pro 真机关键修复）：moov 超过 512KB 时，
-            // 音频轨往往占了十几万条 sample table，MMR setDataSource 会卡死超过
-            // 60 秒。裁成仅视频轨后交给 assembleMp4，它会同步改写 stco 偏移、
-            // 回填 avc1 宽高，避免"索引对了却一帧都不出"。
+            // 大 moov 精简（K20 Pro 真机）：moov 超过 512KB 时，sample table 动辄
+            // 十几万条。优先用 [rebuildMoovHeadClip] 把视频轨裁到片头 12MB 并重排
+            // stts/stsz/stco/stss（moov 降到约 10KB）；失败再回退到仅删音轨的
+            // [trimMoovKeepVideo]。两者都交给 assembleMp4 统一平移 stco、回填尺寸。
             val moovStart = moovAt - 4
             if (moovStart >= 0) {
                 val rawSize = readInt32(head, moovStart).toLong() and 0xffffffffL
@@ -909,11 +1160,15 @@ object Thumbnails {
                     moovStart + moovSize <= head.size
                 ) {
                     val raw = head.copyOfRange(moovStart, (moovStart + moovSize).toInt())
+                    val rebuilt = rebuildMoovHeadClip(raw)
+                    if (rebuilt != null && rebuilt.size < raw.size / 2) {
+                        return@runCatching assembleMp4(context, item, server, head, rebuilt)
+                    }
                     val trimmed = trimMoovKeepVideo(raw)
                     if (trimmed.size < raw.size * 3 / 4) {
                         Log.w(
                             "MPPthumb",
-                            "moov 精简 ${raw.size / 1024}KB → ${trimmed.size / 1024}KB ${item.fileName}",
+                            "moov 精简(回退) ${raw.size / 1024}KB → ${trimmed.size / 1024}KB ${item.fileName}",
                         )
                         return@runCatching assembleMp4(context, item, server, head, trimmed)
                     }
@@ -2956,12 +3211,11 @@ object Thumbnails {
                                         // 仍在卡片 30s 预算附近，超时的卡片先显示图标，
                                         // 后台跑完会落盘并广播 thumbVersion 补图。
                                         //
-                                        // K20 Pro 二次真机：22s 仍整批超时，且新增的
-                                        // setDataSource 计时日志一条都没输出 —— 卡点
-                                        // 是 MMR 的 native 绑定本身（24MB 片段里 moov
-                                        // 有 4.78MB sample table）。先放宽到 60s 验证
-                                        // 是「慢但可出」还是「永久卡死」。
-                                        timeoutMs = 60_000L,
+                                        // moov 重建后只有约 10KB sample table，取帧
+                                        // 应在秒级完成；22s 足够，超时先出图标、
+                                        // 后台落盘再补图。不再放宽到 60s（会让失败
+                                        // 卡片白等一分钟）。
+                                        timeoutMs = 22_000L,
                                         trustDuration = false,
                                     )
                                     val ok = local?.takeIf { !isUnusableFrame(it) }
@@ -4642,25 +4896,12 @@ object Thumbnails {
         val task = java.util.concurrent.FutureTask<Bitmap?>({
             val retriever = MediaMetadataRetriever()
             try {
-                val tSet = System.currentTimeMillis()
                 retriever.setDataSource(file.absolutePath)
-                Log.w(
-                    "MPPclip",
-                    "setDataSource ${System.currentTimeMillis() - tSet}ms " +
-                        "${file.length() / 1024}KB ${file.name}",
-                )
-                val tFrame = System.currentTimeMillis()
-                val bmp = frameFrom(
+                frameFrom(
                     context, retriever, item, maxWidth, nearStart,
                     extraDepth = extraDepth, cueTimeUs = cueTimeUs,
                     trustDuration = trustDuration,
                 )
-                Log.w(
-                    "MPPclip",
-                    "frameFrom ${System.currentTimeMillis() - tFrame}ms " +
-                        "result=${bmp != null} ${file.name}",
-                )
-                bmp
             } catch (t: Throwable) {
                 Log.d(TAG, "片头抽帧异常：${t.javaClass.simpleName} ${t.message}")
                 null

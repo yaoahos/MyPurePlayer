@@ -109,12 +109,14 @@ internal object Mp4ClipDecoder {
             // MIUI 上 createDecoderByType 会枚举全部编解码器，冷启动时能卡满 9 秒
             // （真机日志：setDataSource/seek/读样本都只花 73ms，下一步再无输出）。
             // 按名字直接建，1080p 软件 AVC 解一帧只要几十毫秒，缩略图完全够用。
+            // K20 Pro 真机：按顺序试 "c2.android.avc.decoder" 时 createByCodecName
+            // 永久阻塞 20 秒（日志停在「创建解码器 14ms」，下一个"选中"再无输出）。
+            // 播放链路实际用的是高通 OMX 硬解，把它排到最前；C2 全部去掉，
+            // 避免 MIUI 上 C2 初始化卡死拖垮缩略图。
             val names = if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
                 listOf(
-                    "c2.android.avc.decoder",
-                    "OMX.google.h264.decoder",
-                    "c2.qti.avc.decoder",
                     "OMX.qcom.video.decoder.avc",
+                    "OMX.google.h264.decoder",
                 )
             } else emptyList()
             var codec: MediaCodec? = null
