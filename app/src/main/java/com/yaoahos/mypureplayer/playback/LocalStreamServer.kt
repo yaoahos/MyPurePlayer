@@ -193,6 +193,22 @@ object LocalStreamServer {
     }
 
     /**
+     * SMB 视频的**本机回环**地址，给缩略图抽帧用。
+     *
+     * 为什么需要：`MediaMetadataRetriever` 挂在 `SmbMediaDataSource` 上时，
+     * MP4 的 moov 常在文件尾部，解码器要「跳到尾部读索引、再跳回首个关键帧」，
+     * 两次远距离随机读在 SMB 上极慢 —— 真机实测 18 秒仍取不到帧
+     * （日志整批 `数据源抽帧超时 18000ms`）。
+     * 而本服务把同一个文件转成支持 Range 的 HTTP 流，MMR 走的是标准 HTTP
+     * 语义，命中本地回环，重试与预读都由系统负责，能显著改善。
+     */
+    fun urlForSmb(
+        context: Context,
+        item: com.yaoahos.mypureplayer.data.VideoItem,
+        server: SmbServer,
+    ): String = smbUrl(context, item, server, "127.0.0.1")
+
+    /**
      * SMB 视频投屏地址：电视无法识别 smb://，由本服务用 SMB 随机读转成
      * 支持 Range 的 HTTP 流，电视按需拉取而不必先把几个 GB 文件下载下来。
      */
@@ -211,8 +227,9 @@ object LocalStreamServer {
         server: SmbServer,
         host: String,
     ): String {
-        // 电视要访问，监听范围才临时扩到局域网；仅本机播放时服务只在回环上。
-        val port = ensureStarted(context, lan = true)
+        // 电视要访问时监听范围才扩到局域网；本机（127.0.0.1）只在回环上，
+        // 避免为了抽一张缩略图把端口暴露到局域网。
+        val port = ensureStarted(context, lan = host != "127.0.0.1")
         pruneExpired()
         val existing = registry.entries.firstOrNull {
             it.value.host == host && it.value.smbUrl == item.uri &&

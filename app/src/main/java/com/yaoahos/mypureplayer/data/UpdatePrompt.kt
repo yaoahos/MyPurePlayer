@@ -132,7 +132,18 @@ object UpdatePrompt {
                     }
                 },
                 onFailure = { error ->
-                    _download.value = Download(running = false, error = error.message ?: "下载安装包失败")
+                    // **不要把原始异常消息直接摆到界面上**（2026-12-09 用户截图反馈）。
+                    //
+                    // 原来写的是 `error.message ?: "下载安装包失败"`，于是用户看到的是
+                    // `unexpected end of stream on com.android.okhttp.Address@433c13f0`
+                    // —— 一句带内部类名和对象哈希的英文，既看不懂也帮不上忙。
+                    // 这是全项目一类系统性问题的又一个漏网点（见 `IssueText.reason`），
+                    // 统一走那套映射：网络断/超时/没空间/没权限各给一句中文，
+                    // 认不出的一律回落到「下载失败」。
+                    _download.value = Download(
+                        running = false,
+                        error = com.yaoahos.mypureplayer.data.IssueText.reason(error, "下载失败，请检查网络后重试"),
+                    )
                     UpdateNotifications.clear(app)
                 },
             )

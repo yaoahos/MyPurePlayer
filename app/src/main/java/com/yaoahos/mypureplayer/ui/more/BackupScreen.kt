@@ -220,6 +220,16 @@ fun BackupScreen(navController: NavHostController) {
         davPort,
     )
 
+    /**
+     * 点「测试 / 保存」时把空地址补齐成坚果云，输入框本身跟着变。
+     *
+     * 之前只在 [base] 计算时兜底，输入框一直是空的 —— 用户点了保存，落盘的
+     * config.url 还是空串，下次进页又显示 placeholder，看不出「已按坚果云保存」。
+     */
+    fun fillDefaultUrl() {
+        if (davUrl.isBlank()) davUrl = ConfigBackup.DEFAULT_DAV_URL
+    }
+
     fun config(): WebDavConfig = WebDavConfig(
         url = davUrl,
         port = davPort,
@@ -248,10 +258,26 @@ fun BackupScreen(navController: NavHostController) {
     /**
      * 必填校验只在点按钮时做：缺项弹卡片提示，并把对应输入框标红。
      *
-     * 地址故意不设为必填 —— 留空时用 [ConfigBackup.DEFAULT_DAV_URL]（坚果云），
-     * 输入框的 placeholder 也写明了这一点；必填的是真正决定能否连上/加密的字段。
+     * 每个按钮只检查它自己功能真正需要的参数（用户 2026-12-10 定的规则）：
+     * - WebDAV「测试 / 保存」：只查 WebDAV 账号、密码、端口。地址留空按坚果云补齐，
+     *   不再作为必填项（[fillDefaultUrl] 在点按钮时先补齐输入框）。
+     * - 云端「保存 / 上传 / 恢复」：只查备份密码、设备名，**外加** WebDAV 是否已落盘
+     *   保存 —— 未填写、或填了没点「保存」，一律按未保存算（[davSaved]），不能靠
+     *   上传动作顺手把连接配置也存了。
+     * - 「测试」从不保存任何配置，只验证当前输入框里的值。
      */
-    fun validate(needDav: Boolean, needCloud: Boolean): Boolean {
+    fun davSaved(): Boolean {
+        val saved = savedConfig ?: return false
+        return davUrl == saved.url &&
+            davPort == saved.port.ifBlank { defaultPortOf(saved.url) } &&
+            davFolder == saved.folder.ifBlank { ConfigBackup.DEFAULT_FOLDER } &&
+            davUser == saved.username &&
+            davPassword == saved.password &&
+            // 保存过但账号密码为空也算没存好（坚果云至少要账号 + 应用密码）
+            saved.username.isNotBlank() && saved.password.isNotBlank()
+    }
+
+    fun validate(needDav: Boolean, needCloud: Boolean, needDavSaved: Boolean = false): Boolean {
         validated = true
         val missing = mutableListOf<String>()
         if (needDav) {
@@ -263,6 +289,7 @@ fun BackupScreen(navController: NavHostController) {
             if (backupPasswordMissing) missing += "备份密码（至少 ${BackupCrypto.MIN_PASSWORD} 位）"
             if (deviceNameMissing) missing += "设备名称"
         }
+        if (needDavSaved && !davSaved()) missing += "WebDAV 尚未保存，请先点上方「保存」"
         if (missing.isNotEmpty()) {
             // 复用全站顶部圆角提示卡（不是居中弹窗，也不是另画一张卡）
             Notice.error("请填写：${missing.joinToString("、")}")
@@ -272,8 +299,8 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     /** 显式保存：只登记定时任务，绝不上传，避免刚填完地址就把空配置推上云端。 */
-    fun saveConnection(needDav: Boolean, needCloud: Boolean) {
-        if (!validate(needDav, needCloud)) return
+    fun saveConnection(needDav: Boolean, needCloud: Boolean, needDavSaved: Boolean = false) {
+        if (!validate(needDav, needCloud, needDavSaved)) return
         scope.launch {
             busyOp = "保存"
             val r = runCatching {
@@ -348,7 +375,9 @@ fun BackupScreen(navController: NavHostController) {
 
     /** 云端文件选好后下载、用已保存的备份密码解密，再交给确认框。 */
     fun loadCloudFile(file: CloudBackup.RemoteFile) {
-        if (!validate(needDav = true, needCloud = true)) return
+        // 云端操作只查备份密码、设备名 + WebDAV 是否已落盘保存。
+        // WebDAV 账号/密码/端口用已保存的那份，不再拿当前输入框的值去连。
+        if (!validate(needDav = false, needCloud = true, needDavSaved = true)) return
         scope.launch {
             busyOp = "读取备份"
             val result = runCatching {
@@ -363,7 +392,7 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun loadCloudList() {
-        if (!validate(needDav = true, needCloud = true)) return
+        if (!validate(needDav = false, needCloud = true, needDavSaved = true)) return
         scope.launch {
             busyOp = "恢复"
             val result = runCatching {
@@ -378,7 +407,7 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun uploadCloud() {
-        if (!validate(needDav = true, needCloud = true)) return
+        if (!validate(needDav = false, needCloud = true, needDavSaved = true)) return
         scope.launch {
             busyOp = "上传"
             val result = runCatching {
@@ -402,7 +431,8 @@ fun BackupScreen(navController: NavHostController) {
     }
 
     fun chooseAutoHours(hours: Int) {
-        if (hours > 0 && !validate(needDav = true, needCloud = true)) return
+        // 开启自动备份依赖已落盘的 WebDAV + 加密口令 + 设备名；关闭无需任何参数
+        if (hours > 0 && !validate(needDav = false, needCloud = true, needDavSaved = true)) return
         autoHours = hours
         scope.launch {
             busyOp = "自动备份"
@@ -564,6 +594,8 @@ fun BackupScreen(navController: NavHostController) {
                         text = "测试",
                         loading = shownBusyOp == "测试",
                         onClick = {
+                            // 地址留空按坚果云补齐输入框；测试只验证、不保存任何配置
+                            fillDefaultUrl()
                             if (busy || !validate(needDav = true, needCloud = false)) return@GlassButton
                             scope.launch {
                                 busyOp = "测试"
@@ -585,7 +617,11 @@ fun BackupScreen(navController: NavHostController) {
                     GlassButton(
                         text = "保存",
                         loading = shownBusyOp == "保存",
-                        onClick = { if (!busy) saveConnection(needDav = true, needCloud = false) },
+                        onClick = {
+                            if (busy) return@GlassButton
+                            fillDefaultUrl()
+                            saveConnection(needDav = true, needCloud = false)
+                        },
                     )
                 }
             }
@@ -665,7 +701,9 @@ fun BackupScreen(navController: NavHostController) {
                     GlassButton(
                         text = "保存",
                         loading = shownBusyOp == "保存",
-                        onClick = { if (!busy) saveConnection(needDav = false, needCloud = true) },
+                        onClick = {
+                            if (!busy) saveConnection(needDav = false, needCloud = true, needDavSaved = true)
+                        },
                     )
                     GlassButton(
                         text = "上传",

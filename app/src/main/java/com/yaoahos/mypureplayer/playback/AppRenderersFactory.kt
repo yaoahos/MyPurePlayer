@@ -176,17 +176,53 @@ private class StyleProbeTextOutput(
     private val delegate: TextOutput,
     private val onCueKind: (Boolean) -> Unit,
 ) : TextOutput {
+
+    /**
+     * 把文本 cue 的片源位置字段清掉，让字幕位置统一由
+     * `SubtitleView.setBottomPaddingFraction()`（我们的位置调节）决定。
+     *
+     * 根因（2026-12-10 反编译 media3-ui 1.11.1 + 静态解析片源确证）：
+     * `setApplyEmbeddedStyles(false)` 只会清 windowColor 与文字 span，
+     * 不会清 `cue.line/lineType/lineAnchor`。WEB-DL 的 tx3g(mov_text) 字幕
+     * 自带 line≈0.8，SubtitlePainter 优先用它定位，bottomPaddingFraction
+     * 完全被忽略 —— 这正是「位置能调但不生效」。把这些字段重置为 UNSET，
+     * painter 才会退回到底部留白比例。
+     *
+     * 只处理文本 cue：位图字幕（PGS/DVB/图形 ASS）必须保留片源的精确排版位置，
+     * 且它们本来就走位图分支、四项已置灰。
+     */
+    private fun normalize(cues: List<Cue>): List<Cue> {
+        var changed = false
+        val out = cues.map { cue ->
+            if (cue.bitmap != null || cue.text == null ||
+                (cue.line == Cue.DIMEN_UNSET && cue.position == Cue.DIMEN_UNSET && cue.size == Cue.DIMEN_UNSET)
+            ) {
+                cue
+            } else {
+                changed = true
+                cue.buildUpon()
+                    .setLine(Cue.DIMEN_UNSET, Cue.LINE_TYPE_FRACTION)
+                    .setLineAnchor(Cue.ANCHOR_TYPE_END)
+                    .setPosition(Cue.DIMEN_UNSET)
+                    .setPositionAnchor(Cue.TYPE_UNSET)
+                    .setSize(Cue.DIMEN_UNSET)
+                    .build()
+            }
+        }
+        return if (changed) out else cues
+    }
+
     override fun onCues(cues: List<Cue>) {
         // 空 cue 只是两句话之间的空档，不代表换了字幕类型；这时不改判定，
         // 否则位图字幕在每句之间都会把四项重新放开。
         if (cues.isNotEmpty()) onCueKind(cues.any { it.bitmap != null })
-        delegate.onCues(cues)
+        delegate.onCues(normalize(cues))
     }
 
     override fun onCues(cueGroup: CueGroup) {
         if (cueGroup.cues.isNotEmpty()) {
             onCueKind(cueGroup.cues.any { it.bitmap != null })
         }
-        delegate.onCues(cueGroup)
+        delegate.onCues(CueGroup(normalize(cueGroup.cues), cueGroup.presentationTimeUs))
     }
 }

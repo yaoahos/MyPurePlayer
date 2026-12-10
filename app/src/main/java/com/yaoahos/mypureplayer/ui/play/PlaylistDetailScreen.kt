@@ -206,12 +206,13 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
             Thumbnails.resumeRemoteThumbs()
         }
     }
-    // 离开页面时取消这一批还在排队的抽帧（与 SMB 目录页同一处理）。
-    // 不取消的话，连进几个播放列表后旧任务会堆满 remoteSemaphore，
-    // 新页面的封面和「重置缩略图」都排在队尾，表现就是越用越卡、点了没反应。
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { Thumbnails.cancelPendingThumbs() }
-    }
+    // 离开页面时**不取消**已经排队的抽帧（与 SMB 目录页同一口径，2026-12-09 真机修正）。
+    //
+    // 原来这里调 `cancelPendingThumbs()`，担心「连进几个播放列表后旧任务堆满
+    // remoteSemaphore，新页面排到队尾」。但 onDispose 在进播放页、切换底栏、
+    // 转场重建时都会触发，一整批已经读了 4MB 的任务被掐断 —— 回来时整屏只剩图标，
+    // 且不会自愈。`inflight` 的复用与 2 路并发限制已经足够防止任务堆积，
+    // 所以这里不再主动取消。见 `SmbBrowserScreen` 里同一处改动的完整说明。
     var previewSort by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
     var previewGrid by remember { mutableStateOf<Boolean?>(null) }
     var addSheetOpen by remember { mutableStateOf(false) }

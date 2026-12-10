@@ -3381,18 +3381,20 @@ private fun TrackSheet(
                     SubtitleDelayRow(subtitleShiftMs, canShiftSubtitle, onShiftSubtitle)
                 }
                 if (!subtitleAdjustable) {
+                    // 位图字幕（PGS / VobSub / 走 libass 的 ASS/SSA）四项全灰。
+                    // 说明要一次讲清「为什么四项都不能调」，避免用户逐项试：
+                    // 会不会有个别项其实能生效？——不会，位图里连像素都定死了。
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "当前为内嵌字幕，由播放内核渲染，无法调整外观",
+                        "当前是图形字幕（PGS / VobSub 等），文字已按片源画成图像，" +
+                            "字号、颜色、描边、位置都无法调整",
                         style = MaterialTheme.typography.labelSmall,
                         color = glass.onGlassSecondary,
                     )
                 } else if (!subtitleEdgeAdjustable) {
-                    // ASS / SSA：字号、颜色是我们在排版，能调；描边写在字幕文件里，
-                    // 播放器切了也不变，所以只灰这一行并说明原因。
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "当前字幕自带描边样式，这一项无法调整，字号与颜色仍可调",
+                        "当前字幕自带描边样式，这一项无法调整",
                         style = MaterialTheme.typography.labelSmall,
                         color = glass.onGlassSecondary,
                     )

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 单色图层（Android 13 的「主题图标」用）。
+     系统只取这张图的 alpha 当遮罩、再染成主题色，所以这里必须是单色剪影。
+
+     第 24 版及以前是「一圈环 + 一个三角」，染色后是个空心圆环，视觉重量比
+     彩色图标轻一大截，主题图标和普通图标放在一起像两个应用。
+     本版改成 Material 常见做法：**实心圆挖掉一个三角**（fillType=evenOdd），
+     轮廓与彩色图标的盘径完全一致（半径 28.8），挖空处透出主题背景色。
+
+     三角按彩色层的 1.125 缩放预先换算到本层坐标，圆角同为缩放后的 1.24。
+
+     2026-12-10 二次调整：桌面观感「三角偏小且偏左」，三角缩放 1.125 → 1.26，
+     并加 translateX=+1.2 视觉补偿。基础等边三顶点
+     (47.07,42)/(67.86,54)/(47.07,66)，变换后
+     (46.47,41.28)/(70.58,54)/(46.47,66.72)，质心 (55.2,54)，
+     视觉重心回到球心 (54,54)。圆角半径 1.1 → 1.39。
+     圆比例保持原版大小（外层放大已撤销），与彩色层一致。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 桌面专用版：与 ic_launcher_foreground_large.xml 同步，圆为原版大小。 -->
+    <group android:pivotX="54" android:pivotY="54"
+        android:scaleX="1.0" android:scaleY="1.0">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,25.2 C69.91,25.2 82.8,38.09 82.8,54 C82.8,69.91 69.91,82.8 54,82.8 C38.09,82.8 25.2,69.91 25.2,54 C25.2,38.09 38.09,25.2 54,25.2 Z M48.55,40.08 L70.58,52.80 A1.39,1.39 0 0 1 70.58,55.20 L48.55,67.92 A1.39,1.39 0 0 1 46.47,66.72 L46.47,41.28 A1.39,1.39 0 0 1 48.55,40.08 Z" />
+    </group>
+</vector>

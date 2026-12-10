@@ -51,7 +51,12 @@ import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.Notice
-import io.github.peerless2012.ass.media.kt.buildWithAssSupport
+import androidx.media3.extractor.DefaultExtractorsFactory
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.AssHandlerConfig
+import io.github.peerless2012.ass.media.kt.withAssMkvSupport
+import io.github.peerless2012.ass.media.kt.withAssSupport
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
 import io.github.peerless2012.ass.media.type.AssRenderType
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -1121,8 +1126,7 @@ object Playback {
             TAG,
             "字幕 cue 形态：轨道=$trackId " +
                 if (bitmap) {
-                    if (trackAdjustable) "位图（ASS/SSA：字号颜色放行，仅描边置灰）"
-                    else "位图（图形字幕：四项全灰）"
+                    "位图（图形字幕：四项全灰）"
                 } else {
                     "文本（四项可调）"
                 },
@@ -1154,20 +1158,24 @@ object Playback {
      * 「一会儿能调一会儿不能」。现在的规则是：**看到位图就灰，没看到就按格式说**。
      */
     private fun syncSubtitleAdjustable() {
-        // 位图 cue 分两种，不能一律按"整组不可调"处理：
-        //  - PGS/VobSub/DVB：`trackAdjustable` 已经是 false，四项本来就灰，到这里仍灰；
-        //  - ASS/SSA：`trackAdjustable` 是 true（字号/颜色由我们排版），但 libass 也可能
-        //    把整行画成位图 cue。这时**字号与颜色仍然生效**（SubtitleView 排版的是我们
-        //    的字号/颜色，只是描边来自 cue 样式），所以只要灰描边这一项。
+        // **位图 cue 一律四项全灰**（2026-12-10 修正，用户反馈的直接根因）。
         //
-        // 旧实现这里是 `trackAdjustable && !bitmapCueSeen`，位图 cue 一来就把四项全关 ——
-        // 用户在"模范出租车"这类片源上看到的就是「明明能调大小和颜色，却全灰」。
-        val assFamily = bitmapCueSeen && trackAdjustable
-        val value = trackAdjustable && !bitmapCueSeen
-        val edgeValue = trackEdgesAdjustable && !bitmapCueSeen
-        // ASS 家族遇到位图 cue：字号/颜色放行，只灰描边
-        val resolvedAdjustable = if (assFamily) trackAdjustable else value
-        val resolvedEdge = if (assFamily) false else edgeValue
+        // ASS / SSA 已在 [AdjustableAssParserFactory] 改成文本 cue，不再落到这里；
+        // 仍然送到位图 cue 的只剩 PGS / VobSub / DVB 这类真·图形字幕。
+        // media3-ui 1.11.1 的 SubtitlePainter.draw() 中：
+        //
+        //     Cue.bitmap != null  →  isTextCue = false  →  只走 cueBitmap 分支
+        //     textPaint（字号/颜色/描边）在这条分支里**一次都没被读到**
+        //     bottomPaddingFraction 只参与文本布局的垂直定位，位图分支另用 cue.line
+        //
+        // 也就是说位图 cue 上「字号、颜色、描边、位置」四项全部无效。置灰判断
+        // 却把它们放行，用户点下去毫无变化 —— 这正是「有的视频调颜色大小没效果、
+        // 有的调描边没效果、有的调位置没效果，但对应功能没有置灰」。
+        //
+        // 现在：看到位图 cue 就四项全灰（PGS 与本就走 libass 位图的 ASS/SSA 同此），
+        // 只有真正的文本 cue 才放开。宁可少给一个按不动的按钮，也不留「能点但没用」。
+        val resolvedAdjustable = trackAdjustable && !bitmapCueSeen
+        val resolvedEdge = trackEdgesAdjustable && !bitmapCueSeen
         if (_state.value.subtitleAdjustable != resolvedAdjustable ||
             _state.value.subtitleEdgeAdjustable != resolvedEdge
         ) {
@@ -1667,11 +1675,36 @@ object Playback {
             subtitleView?.setApplyEmbeddedStyles(false)
             subtitleView?.setApplyEmbeddedFontSizes(false)
             applyCaptionStyle()
+            // 手工装配 ass-media 的三块，而不是用 buildWithAssSupport：后者会把
+            // SubtitleParser.Factory 写死成库自己的 AssSubtitleParserFactory，
+            // 那条路把 ASS 事件渲染成位图 cue，字号/颜色/描边/位置四项全部失效。
+            // 这里保留它的 Matroska 提取器（PGS 位图字幕仍正常），但把 ASS/SSA
+            // 的 parser 换成 AdjustableAssParserFactory：文本由 SubtitleView 排版，
+            // 四项设置才真正作用到画面上（见 AdjustableAssParser 的说明）。
+            val assHandler = AssHandler(AssRenderType.CUES, AssHandlerConfig())
+            val baseExtractors: androidx.media3.extractor.ExtractorsFactory =
+                DefaultExtractorsFactory()
+            val extractorsFactory = baseExtractors.withAssMkvSupport(
+                AssSubtitleParserFactory(assHandler),
+                assHandler,
+            )
+            val mediaSourceFactory = DefaultMediaSourceFactory(
+                SmbRoutingDataSource.Factory(app),
+                extractorsFactory,
+            ).setSubtitleParserFactory(AdjustableAssParserFactory())
+            val baseRenderers: androidx.media3.exoplayer.RenderersFactory = AppRenderersFactory(
+                app,
+                softwareDecode = !(folderPrefs().hardwareDecode ?: settings.hardwareDecode),
+            ) { bitmap -> noteSubtitleCueKind(bitmap) }
+                .setExtensionRendererMode(
+                    androidx.media3.exoplayer.DefaultRenderersFactory
+                        .EXTENSION_RENDERER_MODE_ON,
+                )
+            val renderersFactory = baseRenderers.withAssSupport(assHandler)
             // smb:// 走直连数据源（复用 SMB 句柄、seek 不重新握手），其余走默认源。
-            // 注意：buildWithAssSupport 内部会新建 DefaultMediaSourceFactory 并覆盖
-            // Builder 上设置的 MediaSourceFactory，所以自定义工厂必须作为参数传入，
-            // 不能只 setMediaSourceFactory —— 否则直连不生效。
             ExoPlayer.Builder(app)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .setRenderersFactory(renderersFactory)
                 .setLoadControl(
                     // 内网高带宽场景的缓冲策略：起播、seek 恢复都要快，不需要弱网那套大缓冲。
                     // - bufferForPlayback=500ms / AfterRebuffer=750ms：seek 后只要 0.75 秒数据就恢复播，
@@ -1689,40 +1722,14 @@ object Playback {
                         .setPrioritizeTimeOverSizeThresholds(true)
                         .build(),
                 )
-                .buildWithAssSupport(
-                    context = app,
-                    // —— 为什么仍然用 libass 的 CUES ——
-                    //
-                    // 试过把整条链路换成 Media3 的文字解析（原生 MatroskaExtractor +
-                    // SsaParser）：ASS 确实能出文本 cue、四项设置真正生效，但同一条
-                    // 播放链路上 PGS 图形字幕会坏掉 —— 实测视频轨与字幕轨都在、cue 也
-                    // 解析出了 407x107 的位图，画面却一个像素都不显示（原生提取器没有
-                    // 把 PGS 的调色板带下来，位图是全透明的）。而 libass 版的
-                    // AssMatroskaExtractor 又会把 ASS 采样直接喂给 libass、Tracks 里
-                    // 干脆没有文字轨。两者不可兼得。
-                    //
-                    // 取舍：保住「PGS 与 ASS 都能正常显示」。代价是这两类字幕的样式
-                    // 由片源渲染成位图，字号/颜色/描边/位置改不动 —— 界面据此把这四项
-                    // 置灰并写明原因，只对真正的文本字幕（SRT / WebVTT / TTML）开放。
-                    renderType = AssRenderType.CUES,
-                    // 系统解码器不够用时才走 FFmpeg（DTS / DTS-HD / TrueHD）：
-                    // EXTENSION_RENDERER_MODE_ON 把扩展排在所有系统渲染器之后，
-                    // AAC/AC3 这些设备自带的编码仍然走硬解，功耗与延迟不变。
-                    // 解码方式在**建播放器时**就得定下来：渲染器只在构造时挑一次 codec，
-                    // 运行时改参数不会换解码器。软件模式交给工厂过滤候选，
-                    // 切换开关由 toggleHardwareDecode() 重建播放器生效。
-                    renderersFactory = AppRenderersFactory(
-                        app,
-                        softwareDecode = !(folderPrefs().hardwareDecode ?: settings.hardwareDecode),
-                    ) { bitmap -> noteSubtitleCueKind(bitmap) }
-                        .setExtensionRendererMode(
-                            androidx.media3.exoplayer.DefaultRenderersFactory
-                                .EXTENSION_RENDERER_MODE_ON,
-                        ),
-                    subtitleView = subtitleView,
-                    dataSourceFactory = SmbRoutingDataSource.Factory(app),
-                )
+                // 系统解码器不够用时才走 FFmpeg（DTS / DTS-HD / TrueHD）：
+                // EXTENSION_RENDERER_MODE_ON 把扩展排在所有系统渲染器之后，
+                // AAC/AC3 这些设备自带的编码仍然走硬解，功耗与延迟不变。
+                // 解码方式在建播放器时就得定下来：渲染器只在构造时挑一次 codec，
+                // 切换开关由 toggleHardwareDecode() 重建播放器生效。
+                .build()
                 .apply {
+                    assHandler.init(this)
                     playWhenReady = true
                     addListener(playerListener)
                 }

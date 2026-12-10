@@ -336,6 +336,14 @@ fun LocalScreen(
         } finally {
             Thumbnails.resumeLocalThumbs()
         }
+        // 进目录时给本地条目一次自愈机会（2026-12-09 补齐）。
+        //
+        // 此前本地**没有**任何恢复入口：`allowRetry` 内部只清 SMB 条目，本地列表页
+        // 也从不调用它。于是「刚录完 / 刚拷进来」的文件在媒体库出图之前失败两次，
+        // 就落下一周的判死标记 —— 用户看到的是「这个视频第一次没生成，以后一直没有图」。
+        // 这里放在转场落位之后调用，只清「近期失败」的标记（窗口见
+        // `LOCAL_RESCUE_WINDOW_MS`），不会每进一次目录就把所有坏文件重抽一遍。
+        Thumbnails.allowRetry(context, videos)
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {

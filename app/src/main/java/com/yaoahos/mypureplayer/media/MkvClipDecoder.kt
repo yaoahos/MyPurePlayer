@@ -43,7 +43,7 @@ internal object MkvClipDecoder {
 
     /** 诊断输出：界面层把它接到缩略图缓存目录的 probe.log，出问题时可直接 pull 出来看 */
     @Volatile
-    var diag: (String) -> Unit = {}
+    var diag: ((String) -> Unit)? = null
 
     /** 视频轨解析结果：解码器格式 + 样本数据 */
     private class VideoSample(
@@ -84,7 +84,7 @@ internal object MkvClipDecoder {
         runOnLooperThread {
             val samples = extractVideoSamples(file, MAX_SAMPLES)
             if (samples == null || samples.samples.isEmpty()) {
-                diag("  多帧: 没解出视频样本")
+                diag?.invoke("  多帧: 没解出视频样本")
                 return@runOnLooperThread null
             }
             // **必须从关键帧开始喂**（2026-07-06 实测确认的根因）。
@@ -97,12 +97,21 @@ internal object MkvClipDecoder {
             //
             // 所以这里把前导的非关键帧整段丢掉，只为「从关键帧起、到片段结束」这段解码。
             val keyStart = samples.samples.indexOfFirst { it.isKey }
-            if (keyStart < 0) {
-                diag("  多帧: 样本里没有关键帧，无法解码")
-                return@runOnLooperThread null
+            // **没有关键帧也照样解**（2026-12-10 改）。
+            //
+            // 原来这里直接判死，于是 Cues 偏移算错 / 片段截在 GOP 中间时，
+            // 该集永远出不了图（真机：怪奇物语 S04 的 9 集里有 4 集走这条）。
+            // 现在把 keyStart 归 0（从第一个样本硬解）：部分硬件解码器
+            // （高通 c2.qti.*）能从 P/B 帧链里补出画面，输出帧少、起始偏花，
+            // 但对缩略图完全够用；解码器顶不住也只是返回 null，没有额外风险。
+            val hardMode = keyStart < 0
+            if (hardMode) diag?.invoke("  多帧: 无关键帧，从首个样本硬解")
+            val effectiveStart = if (hardMode) 0 else keyStart
+            val usable = if (effectiveStart == 0) samples.samples
+                else samples.samples.subList(effectiveStart, samples.samples.size)
+            if (!hardMode) {
+                diag?.invoke("  多帧: 丢弃前 $keyStart 个非关键帧，实际喂 ${usable.size} 个")
             }
-            val usable = if (keyStart == 0) samples.samples else samples.samples.subList(keyStart, samples.samples.size)
-            diag("  多帧: 丢弃前 ${keyStart} 个非关键帧，实际喂 ${usable.size} 个")
             val first = usable.first().ptsUs
             val last = usable.last().ptsUs
             // 喂入上限：覆盖到「最晚的候选时刻 + 一点余量」即可，不必解完整段
@@ -111,19 +120,26 @@ internal object MkvClipDecoder {
             val span = (last - first).coerceAtLeast(1L)
             // 每档比例换算成一个目标时刻；按时间排序，便于解码时顺序判断
             val targets = fractions.map { first + (span * it).toLong() }.sorted()
-            diag("  多帧: 片段 ${first}~${last}us（${(span / 1000)}ms），" +
+            diag?.invoke("  多帧: 片段 ${first}~${last}us（${(span / 1000)}ms），" +
                 "${usable.size} 个样本，候选 ${targets.size} 个时刻")
 
             val mime = samples.format.getString(MediaFormat.KEY_MIME) ?: return@runOnLooperThread null
+            // **诊断桩（2026-12-10）**：真机日志显示卡死发生在
+            // 「样本收集完成」与「多帧: 丢弃前 N 个」之间，逐段打点定位。
+            diag?.invoke("  多帧: 样本收集完成，开始选解码器")
             val codecName = pickHardwareDecoder(mime)
+            diag?.invoke("  多帧: 解码器选定 ${codecName ?: "(默认)"}")
             val codec = if (codecName != null) {
                 MediaCodec.createByCodecName(codecName)
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
+            diag?.invoke("  多帧: 实例创建完成，configure 中…")
             try {
                 codec.configure(samples.format, null, null, 0)
+                diag?.invoke("  多帧: configure 完成，start 中…")
                 codec.start()
+                diag?.invoke("  多帧: start 完成，开始喂帧")
                 var queued = 0
                 var nextTarget = 0
                 var best: Bitmap? = null
@@ -165,7 +181,7 @@ internal object MkvClipDecoder {
                     val outIndex = try {
                         codec.dequeueOutputBuffer(info, 200L)
                     } catch (e: Throwable) {
-                        diag("  多帧: dequeue 异常 ${e.javaClass.simpleName}: ${e.message}")
+                        diag?.invoke("  多帧: dequeue 异常 ${e.javaClass.simpleName}: ${e.message}")
                         -1
                     }
 
@@ -196,7 +212,7 @@ internal object MkvClipDecoder {
                                 val bmp = yuvToBitmap(image, maxWidth)
                                 if (bmp != null) {
                                     val sc = score(bmp)
-                                    diag("  多帧: 候选 pts=${info.presentationTimeUs}us 得分=$sc")
+                                    diag?.invoke("  多帧: 候选 pts=${info.presentationTimeUs}us 得分=$sc")
                                     if (sc > bestScore) {
                                         best?.let { runCatching { it.recycle() } }
                                         best = bmp
@@ -223,7 +239,7 @@ internal object MkvClipDecoder {
                         if ((queued >= usable.size || usable[queued].ptsUs > feedUntilUs) && idleRounds > 6) break
                     }
                 }
-                diag("  多帧: 采用最高分 $bestScore")
+                diag?.invoke("  多帧: 采用最高分 $bestScore")
                 best
             } finally {
                 runCatching { codec.stop() }
@@ -231,7 +247,7 @@ internal object MkvClipDecoder {
             }
         }
     }.onFailure {
-        diag("  多帧解码异常 ${it.javaClass.simpleName}: ${it.message}")
+        diag?.invoke("  多帧解码异常 ${it.javaClass.simpleName}: ${it.message}")
     }.getOrNull()
 
     /**
@@ -249,16 +265,16 @@ internal object MkvClipDecoder {
         runOnLooperThread {
             val samples = extractVideoSamples(file, MAX_SAMPLES)
             if (samples == null || samples.samples.isEmpty()) {
-                diag("  多帧: 没解出视频样本")
+                diag?.invoke("  多帧: 没解出视频样本")
                 return@runOnLooperThread null
             }
-            diag("  多帧: 收到 ${samples.samples.size} 个样本 " +
+            diag?.invoke("  多帧: 收到 ${samples.samples.size} 个样本 " +
                 "${samples.width}x${samples.height} 首帧=${samples.samples.first().ptsUs}us " +
                 "末帧=${samples.samples.last().ptsUs}us")
             decodeAt(samples, maxWidth, fraction)
         }
     }.onFailure {
-        diag("  多帧解码异常 ${it.javaClass.simpleName}: ${it.message}")
+        diag?.invoke("  多帧解码异常 ${it.javaClass.simpleName}: ${it.message}")
     }.getOrNull()
 
     /**
@@ -268,7 +284,83 @@ internal object MkvClipDecoder {
      * 比例点全落在前面去了。片段本身有 12 秒数据量，收 360 个能覆盖约 13 秒
      * （24fps 计），足够把整段读完。再多就开始吃内存了（4K 帧每帧几百 KB）。
      */
-    private const val MAX_SAMPLES = 360
+    /**
+     * 单次多帧解码最多收多少个视频样本（**硬上限**，防止大片段吃满内存）。
+     *
+     * 历史：360 → 60（2026-12-10 为绕开解析死循环）→ 240（同日真机回归）。
+     *
+     * 60 太小是致命的：4K x265 的 GOP 通常是 10 秒 / 250 帧，而 Cues 给出的
+     * `CueClusterPosition` 只定位到**簇起点**，簇内第一个 Block 未必是关键帧
+     * （x265 常见做法是把 IDR 之外的 B/P 帧也放进同一簇）。于是切出来的片段
+     * 前 60 个样本可能**一个 key=true 都没有** → [decodeClipBest] 直接打出
+     * 「样本里没有关键帧，无法解码」→ 多帧补救 0 帧产出 → 该集永远出不了图。
+     * 真机证据（怪奇物语 S04，2026-12-10 平板）：9 集里 4 集走到这条死路。
+     *
+     * 现在以 [TrackCollector.trimToFirstKey] 为主闸（收到第一个关键帧后
+     * 再收 [KEY_TAIL_SAMPLES] 个就停），240 只是「一直等不到关键帧」时的兜底，
+     * 保证最坏情况也不会把 12 秒的片段全解一遍。
+     */
+    private const val MAX_SAMPLES = 240
+
+    /**
+     * 收到第一个关键帧后，再收多少个非关键帧就停止解析。
+     *
+     * 多帧解码的候选时刻是按样本实际跨度换算的（[MULTI_FRAME_FRACTIONS] 打在最晚
+     * 95% 处），必须有「关键帧之后的一段连续样本」才能解出画面；只收关键帧本身
+     * 会让 span=1us，六个候选时刻全撞在同一帧上。
+     * 120 帧 ≈ 5 秒（24fps）/ 2 秒（60fps），足够覆盖候选区间且不浪费解析。
+     */
+    private const val KEY_TAIL_SAMPLES = 200
+
+    /**
+     * 前导非关键帧备份的字节上限（8MB）。
+     *
+     * 只在「整段都等不到 IDR」的极端片段里才用得上；正常情况下这些帧
+     * 收进 [TrackCollector.leadingFallback] 后一直闲置。给 8MB 是因为
+     * 4K HEVC 单帧压缩数据能到 300~500KB，8MB 约 16~26 帧，够验证一次硬解。
+     */
+    private const val LEADING_FALLBACK_BYTES = 8L * 1024 * 1024
+
+    /**
+     * 样本数据的**总字节上限**（16MB）。
+     *
+     * 只有 [MAX_SAMPLES] 这个「个数」上限是不够的（2026-12-10 真机实测）：
+     * 片子是 x265 1080p Blu-ray 时单帧压缩数据能到 300~500KB，
+     * 360 帧就是 **100MB 以上**的 `ByteArray` 常驻在堆里。真机上表现为：
+     *
+     *  · `HeapTaskDaemon` 持续 **100% CPU**，`sticky/non sticky GC` 每 8~30ms 交替触发；
+     *  · 解码线程被 `WaitForGcToComplete blocked Alloc` 反复卡住（单次 27ms）；
+     *  · 主线程抢不到 CPU，列表滑动卡顿，**片子越重越明显** —— 用户说的
+     *    「十几个 2G 视频生图后整机卡、必须重启」正是这个机制的极端形态。
+     *
+     * 16MB 足够覆盖 13 秒的 1080p 片段（平均 1.2MB/s 的压缩码流）；
+     * 真遇到 4K 高码率，宁可少收几个样本、少覆盖几秒，也不能把堆撑爆。
+     * 覆盖不到的部分由 [MULTI_FRAME_FRACTIONS] 的靠后档位与「重置缩略图」补。
+     */
+    // **16MB → 按堆预算**（2026-12-10 真机 + 全链路复查）。
+    //
+    // 16MB 对 4K 是硬伤：单帧 300~500KB 时只能收 32~50 帧，永远等不到关键帧
+    // （实测该片源 GOP 长达 275 帧）。但也不能写死 48MB —— 它要跟同时持有的
+    // 片段字节（[Thumbnails] 那边按 1/8 堆预算，256MB 机器约 32MB）叠加，
+    // 两路并发就能吃掉大半堆。这里同样按堆的 1/8 给，并在
+    // [KEY_TAIL_SAMPLES] 之外允许「够用就停」，把实际占用压在下限。
+    //
+    // 256MB 堆 → 32MB（约 64~100 帧）：配合 KEY_TAIL_SAMPLES=200 会先撞字节闸，
+    // 收不满 200 帧也能解码（从关键帧起连续帧就够出图）。
+    // 512MB 堆 → 64MB，4K 长 GOP 能完整跨过。
+    private val MAX_SAMPLE_BYTES: Long =
+        (Runtime.getRuntime().maxMemory() / 8).coerceIn(16L * 1024 * 1024, 64L * 1024 * 1024)
+
+    /**
+     * 实际生效的尾部样本数：按堆预算缩放，避免「字节闸先满、个数闸永远到不了」
+     * 导致只能等 [MAX_SAMPLE_BYTES] 耗尽才停（多读数据、多耗时间）。
+     *
+     * 4K HEVC 单帧压缩数据约 300~500KB，按 [MAX_SAMPLE_BYTES] 反推能装多少帧，
+     * 取它与 [KEY_TAIL_SAMPLES] 的较小值：256MB 堆约 64~100 帧（够解出画面），
+     * 512MB 堆才拿到完整的 200 帧。
+     */
+    private val keyTailSamples: Int =
+        minOf(KEY_TAIL_SAMPLES, (MAX_SAMPLE_BYTES / (400L * 1024)).toInt().coerceAtLeast(24))
 
     /**
      * 跨过目标时刻后，最多再尝试取图多少帧。
@@ -289,7 +381,7 @@ internal object MkvClipDecoder {
         runOnLooperThread {
             val sample = extractFirstVideoSample(file)
             if (sample == null) {
-                diag("  解码: 没解出视频样本")
+                diag?.invoke("  解码: 没解出视频样本")
                 Log.d(TAG, "片段里没解出视频样本")
                 return@runOnLooperThread null
             }
@@ -298,38 +390,94 @@ internal object MkvClipDecoder {
                 "${sample.format.getInteger(MediaFormat.KEY_WIDTH)}x" +
                 "${sample.format.getInteger(MediaFormat.KEY_HEIGHT)}"
             Log.d(TAG, desc)
-            diag("  $desc")
+            diag?.invoke("  $desc")
             decode(sample, maxWidth)
         }
     }.onFailure {
-        diag("  解码异常 ${it.javaClass.simpleName}: ${it.message}")
+        diag?.invoke("  解码异常 ${it.javaClass.simpleName}: ${it.message}")
         Log.d(TAG, "片段解码失败 ${it.javaClass.simpleName}: ${it.message}")
     }.getOrNull()
+
+    /**
+     * 解码用的**唯一**后台线程（懒创建、进程内复用）。
+     *
+     * **为什么不再每次新建 HandlerThread**（2026-12-09 修复整机卡顿）：
+     *
+     * 原来是「每次调用 new HandlerThread → post → 等 7 秒 → quitSafely」。
+     * 问题出在超时之后：`quitSafely()` 只是「排空消息队列后退出」，**不会打断
+     * 已经卡在 native 里的 MediaCodec 调用**。一旦某个 ROM 的解码器挂在
+     * `dequeueOutputBuffer` / `getOutputImage` 上，这个线程就永久存活，
+     * 连同它持有的 MediaCodec 实例一起泄漏。
+     *
+     * 十几个 2G 视频连续抽帧时，这种任务会有几十个：
+     *  · 每个失败/超时的多帧解码都留下一个永不退出的线程 + 一个解码器实例；
+     *  · 解码器实例在系统层面是**全局资源**（`media.codec` 服务统一分配），
+     *    泄漏几十个之后该服务响应不过来 —— 表现就是「整机都卡」，连桌面都掉帧。
+     *
+     * 现在改成进程内单例：所有解码任务在**同一个** looper 线程上串行执行。
+     * 最坏情况也只泄漏这一个线程、一个解码器实例，不会随视频数量累积。
+     * 串行还能顺带避免「多路 4K 解码同时吃满大核」造成的 UI 卡顿（
+     * 这正是 `REMOTE_THUMB_CONCURRENCY` 从 4 降到 2 的同一个理由）。
+     */
+    private val looperThread: android.os.HandlerThread by lazy {
+        android.os.HandlerThread("mkv-clip-decoder").apply { start() }
+    }
+
+    /** 串行化并发请求：同一时刻只有一个解码任务占用 looper 线程 */
+    private val decodeLock = java.util.concurrent.locks.ReentrantLock()
 
     /**
      * 在一个带 Looper 的后台线程上执行 [block]，超时返回 null。
      *
      * 用 HandlerThread 而不是 Dispatchers.IO：MediaCodec 的同步接口背后是 ALooper
      * 驱动的状态机，线程上没有 Looper 时它会一直等一个永远不会送达的消息。
+     *
+     * 线程**复用**（见 [looperThread]），并且**不调用 quitSafely**：一旦某个 block
+     * 卡死，退出该线程只会让泄漏更隐蔽（下次又新建一个）。保活一个线程、串行复用，
+     * 泄漏上限就固定为 1。卡死的那个任务由 [decodeLock] 之外的超时逻辑放弃即可。
      */
     private fun runOnLooperThread(block: () -> Bitmap?): Bitmap? {
-        val thread = android.os.HandlerThread("mkv-clip-decoder")
-        thread.start()
-        val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>()
-        val done = java.util.concurrent.CountDownLatch(1)
-        android.os.Handler(thread.looper).post {
-            try {
-                holder.set(block())
-            } catch (t: Throwable) {
-                diag("  线程内异常 ${t.javaClass.simpleName}: ${t.message}")
-            } finally {
-                done.countDown()
-            }
+        // 串行：拿不到锁说明已有解码在跑，直接放弃这一轮（缩略图可以稍后再取，
+        // 但绝不能让多路解码同时压满 CPU）。
+        //
+        // **等 2 秒 → 0.5 秒**（2026-12-10 全链路复查）：
+        // 一次 4K 多帧解码现在要 8~16 秒，两路并发同时到达时，第二路等 2 秒
+        // 也绝不可能拿到锁 —— 那 2 秒是纯粹白等，还占着它自己的抽帧许可，
+        // 反而拖慢别人。0.5 秒只够「前一个刚好收尾」的情况，够用且不浪费。
+        if (!decodeLock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            diag?.invoke("  解码忙，跳过本轮")
+            return null
         }
-        val finished = done.await(7, java.util.concurrent.TimeUnit.SECONDS)
-        if (!finished) diag("  解码线程超时未返回")
-        runCatching { thread.quitSafely() }
-        return holder.get()
+        try {
+            val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>()
+            val done = java.util.concurrent.CountDownLatch(1)
+            val tPost = android.os.SystemClock.elapsedRealtime()
+            diag?.invoke("  任务已投递到 looper 线程")
+            android.os.Handler(looperThread.looper).post {
+                try {
+                    diag?.invoke("  任务开始执行 +${android.os.SystemClock.elapsedRealtime() - tPost}ms")
+                    holder.set(block())
+                } catch (t: Throwable) {
+                    diag?.invoke("  线程内异常 ${t.javaClass.simpleName}: ${t.message}")
+                } finally {
+                    done.countDown()
+                }
+            }
+            // **7 → 16 秒**（2026-12-10 真机修预算错配）。
+            //
+            // 这里是「解析 + 解码」的总等待。7 秒时多次实测：解析（等关键帧、
+            // 12MB 片段解复用）就要 3~6 秒，剩下给 MediaCodec 的时间不够它
+            // 从 configure/start 跑到第一个输出帧，日志只留下
+            // 「多帧补救无画面」，而内层解码循环自己还有 5.5 秒 deadline ——
+            // 两层预算互相矛盾，等于永远拿不到图。
+            // 放到 16 秒后：解析最多 3 秒（墙钟保险丝）+ 解码 5.5 秒，留足余量。
+            // 外层仍是 20 秒（tryMultiFrame），不会顶到卡片 30 秒的总预算。
+            val finished = done.await(16, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) diag?.invoke("  解码线程超时未返回")
+            return holder.get()
+        } finally {
+            decodeLock.unlock()
+        }
     }
 
     // ------------------------------------------------------------ 解复用
@@ -343,27 +491,124 @@ internal object MkvClipDecoder {
      */
     private fun extractVideoSamples(file: File, maxSamples: Int): ClipSamples? {
         val dataSource = FileDataSource()
-        val length = dataSource.open(DataSpec(android.net.Uri.fromFile(file)))
+        val uri = android.net.Uri.fromFile(file)
+        var length = dataSource.open(DataSpec(uri))
         try {
             val track = Collector()
             // **必须在 init 之前设好上限**：track() 回调发生在第一次 read 里，
             // 而 TrackCollector 是那一刻才 new 出来的，init 之后再调 limitSamples
             // 根本影响不到已经建好的收集器 —— 实测就是只收到 1 个样本。
             track.limitSamples(maxSamples)
-            val extractor: Extractor = MatroskaExtractor()
+            // **等到关键帧再收尾部**（2026-12-10 真机修复 4K 出图率）：
+            // Cues 的 CueClusterPosition 只给「簇起点」，簇内第一个 Block 未必是
+            // 关键帧。这段片段的前导 N 个样本可能全是 B/P 帧，解码器等不到 IDR
+            // 就一帧都不吐。打开后前导非关键帧不落盘、一直读到首个 IDR，
+            // 再收 KEY_TAIL_SAMPLES 个就停（详见 MAX_SAMPLES 的注释）。
+            track.waitForKeyThenTail()
+            // **FLAG_DISABLE_SEEK_FOR_CUES**（2026-12-10 真机修复解码线程空转烧 CPU）。
+            //
+            // 片段剥掉了 Cues，但 SeekHead 还在：extractor 读到 SeekHead 后会返回
+            // RESULT_SEEK 要求跳去读（已不存在的）Cues。即使调用方正确处理了 seek，
+            // 它读回的位置还是找不到 Cues，于是**反复 seek、反复重读，永远循环**
+            // —— 真机 `kill -3` 线程栈：mkv-clip-decoder 线程 Runnable、
+            // utm 累计 97 秒 CPU 全烧在 MatroskaExtractor.read 里，样本收集
+            // 永远结束不了，后续所有解码请求全部「解码忙」。
+            // 这个 flag 让 extractor 对无 Cues 的流按线性读完，
+            // 从根源上不再发起 seek（RESULT_SEEK 处理保留作兜底）。
+            val extractor: Extractor =
+                androidx.media3.extractor.mkv.MatroskaExtractor(
+                    androidx.media3.extractor.mkv.MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+                )
             extractor.init(track)
             val position = PositionHolder()
-            val input = DefaultExtractorInput(dataSource, 0L, length)
+            var input = DefaultExtractorInput(dataSource, 0L, length)
             var guard = 0
+            val tParse = android.os.SystemClock.elapsedRealtime()
             try {
-                while (!track.ready && guard++ < 8192) {
-                    if (extractor.read(input, position) == Extractor.RESULT_END_OF_INPUT) break
+                while (!track.ready && !track.abort && guard++ < 8192) {
+                    // **墙钟保险丝**（2026-12-10 真机）：解析曾在这条循环里永久卡死
+                    // （诊断桩显示样本 100ms 收完、之后 7 秒无任何日志直到外层 7s
+                    // 看门狗放弃），底下的 RESULT_SEEK 处理是根因修复，这里再兜一层：
+                    // 超时就带着已收样本走，缩略图照样能解。
+                    if (guard % 64 == 0 &&
+                        android.os.SystemClock.elapsedRealtime() - tParse > 3_000L
+                    ) {
+                        diag?.invoke(
+                            "  多样本解析超时 3s，guard=$guard，" +
+                                "用已收 ${track.videoPicked().size} 个样本继续",
+                        )
+                        break
+                    }
+                    when (extractor.read(input, position)) {
+                        Extractor.RESULT_END_OF_INPUT -> break
+                        // **RESULT_SEEK 必须真的 seek**（2026-12-10 真机修复）。
+                        //
+                        // 片段把 Cues 剥掉了，但 SeekHead 还指向（已不存在的）Cues
+                        // 位置；MatroskaExtractor 读完 Clusters 后会返回 RESULT_SEEK
+                        // 要求跳到那个位置。原代码把返回值忽略，循环在原地反复 read
+                        // —— extractor 期待的数据永远不来，8192 次 guard 全被烧光
+                        // 都到不了头，looper 线程被这一个解析任务永久占死：这就是
+                        // 「多帧补救无画面」与「片段取帧无画面」同毫秒出现、
+                        // 解码器一次都没跑过的直接原因（真机诊断：收集完 294 个
+                        // 样本后静默 7s 直到超时，之后所有解码请求全部「解码忙」）。
+                        //
+                        // Media3 自己的处理（ProgressiveMediaPeriod.ExtractingLoadable）
+                        // 就是按 positionHolder.position 重建输入流 —— 这里照做；
+                        // seek 目标落在片段外（被剥掉的 Cues）时直接停止收集，
+                        // 已收样本足够解码。
+                        Extractor.RESULT_SEEK -> {
+                            val seekPos = position.position
+                            if (seekPos <= 0L || seekPos >= length) {
+                                diag?.invoke(
+                                    "  解析 seek 目标 $seekPos 在片段外($length)，停止收集",
+                                )
+                                break
+                            }
+                            runCatching { dataSource.close() }
+                            val remain = length - seekPos
+                            val opened = runCatching {
+                                dataSource.open(DataSpec(uri, seekPos, remain))
+                            }.getOrElse {
+                                diag?.invoke("  解析重开数据流失败，停止收集")
+                                break
+                            }
+                            length = seekPos + opened
+                            input = DefaultExtractorInput(dataSource, seekPos, opened)
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 // 片段末尾被截断、SeekHead 指向文件外，都会在这里抛；已收下的样本仍然可用
-                diag("  多样本解复用中断 ${t.javaClass.simpleName}: ${t.message}")
+                diag?.invoke("  多样本解复用中断 ${t.javaClass.simpleName}: ${t.message}")
             }
-            val v = track.videoPicked()
+            diag?.invoke(
+                "  多样本收集结束 guard=$guard ready=${track.ready} " +
+                    "视频样本=${track.videoPicked().size} 耗时=${android.os.SystemClock.elapsedRealtime() - tParse}ms",
+            )
+            val (seen, keys, firstKey) = track.videoKeyStats()
+            Log.d(
+                TAG,
+                "片段解析 guard=$guard ready=${track.ready} abort=${track.abort} " +
+                    "视频样本=${track.videoPicked().size} 耗时=${android.os.SystemClock.elapsedRealtime() - tParse}ms",
+            )
+            // **关键帧分布**：这是「为什么出不了图」最关键的一条诊断。
+            // 若 keys=0 → 片段里真的没有 IDR，只能硬解或换切点；
+            // 若 keys>0 但 firstKey 很大 → 说明切点离关键帧太远，需要调整 MAX_SAMPLES。
+            Log.w(
+                TAG,
+                "关键帧分布：扫过 $seen 个视频样本，其中关键帧 $keys 个，首个关键帧下标 $firstKey",
+            )
+            // **兜底**（2026-12-10）：解析提前结束（墙钟保险丝 / 超长元素 abort /
+            // 异常中断）时，picked 可能仍为空 —— 前导非关键帧全被跳过而关键帧
+            // 还没读到。这时把备份的非关键帧转正，交给解码器硬解：
+            // 部分硬件解码器能从 P/B 帧链补出画面，比直接判死强。
+            val v = track.videoPicked().ifEmpty {
+                val fb = track.leadingFallbackSamples()
+                if (fb.isNotEmpty()) {
+                    diag?.invoke("  解析未等到关键帧，用备份 ${fb.size} 帧兜底")
+                }
+                fb
+            }
             if (v.isEmpty()) return null
             val f = v.first().format
             return ClipSamples(
@@ -404,7 +649,7 @@ internal object MkvClipDecoder {
             val last = clip.samples.last().ptsUs
             val span = (last - first).coerceAtLeast(1L)
             val targetUs = first + (span * fraction).toLong()
-            diag("  多帧: 目标 ${targetUs}us（片段 ${first}~${last}，比例 $fraction）")
+            diag?.invoke("  多帧: 目标 ${targetUs}us（片段 ${first}~${last}，比例 $fraction）")
 
             // 灌入全部样本。输入缓冲可能不够，逐帧排队并在没空间时先排空输出。
             var queued = 0
@@ -439,7 +684,7 @@ internal object MkvClipDecoder {
                     if (reached && image != null) {
                         val bmp = yuvToBitmap(image, maxWidth)
                         codec.releaseOutputBuffer(outIndex, false)
-                        diag("  多帧: 第 $outCount 帧命中 pts=${info.presentationTimeUs}us")
+                        diag?.invoke("  多帧: 第 $outCount 帧命中 pts=${info.presentationTimeUs}us")
                         return bmp
                     }
                     if (image == null) {
@@ -454,7 +699,7 @@ internal object MkvClipDecoder {
                     if (outCount > 0) break
                 }
             }
-            diag("  多帧: 未命中目标，共产出 $outCount 帧")
+            diag?.invoke("  多帧: 未命中目标，共产出 $outCount 帧")
             best
         } finally {
             runCatching { codec.stop() }
@@ -464,22 +709,52 @@ internal object MkvClipDecoder {
 
     private fun extractFirstVideoSample(file: File): VideoSample? {
         val dataSource = FileDataSource()
-        val length = dataSource.open(DataSpec(android.net.Uri.fromFile(file)))
+        val uri = android.net.Uri.fromFile(file)
+        var length = dataSource.open(DataSpec(uri))
         try {
             val track = Collector()
-            val extractor: Extractor = MatroskaExtractor()
+            // 同 extractVideoSamples：剥了 Cues 的片段禁用「找 Cues 的 seek」，
+            // 避免 extractor 反复 seek 空转（见那边的详细注释）
+            val extractor: Extractor =
+                androidx.media3.extractor.mkv.MatroskaExtractor(
+                    androidx.media3.extractor.mkv.MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+                )
             extractor.init(track)
             val position = PositionHolder()
-            val input = DefaultExtractorInput(dataSource, 0L, length)
+            var input = DefaultExtractorInput(dataSource, 0L, length)
             var guard = 0
+            val tParse = android.os.SystemClock.elapsedRealtime()
             // 片段截掉了 Cues，SeekHead 还指在文件外：读到后面必然报错。
             // 这里把异常吞掉 —— 只要第一个关键帧样本已经收下，就不影响出图。
             try {
-                while (!track.ready && guard++ < 4096) {
-                    if (extractor.read(input, position) == Extractor.RESULT_END_OF_INPUT) break
+                while (!track.ready && !track.abort && guard++ < 4096) {
+                    // 墙钟保险丝 + RESULT_SEEK 处理：与 extractVideoSamples 同根的
+                    // 卡死隐患（本路径 ready 触发早、风险低，但同样不能靠吞异常兜）。
+                    if (guard % 64 == 0 &&
+                        android.os.SystemClock.elapsedRealtime() - tParse > 2_000L
+                    ) {
+                        diag?.invoke("  解复用超时 2s，guard=$guard")
+                        break
+                    }
+                    when (extractor.read(input, position)) {
+                        Extractor.RESULT_END_OF_INPUT -> break
+                        Extractor.RESULT_SEEK -> {
+                            val seekPos = position.position
+                            if (seekPos <= 0L || seekPos >= length) {
+                                diag?.invoke("  解复用 seek 目标 $seekPos 在片段外，停止")
+                                break
+                            }
+                            runCatching { dataSource.close() }
+                            val opened = runCatching {
+                                dataSource.open(DataSpec(uri, seekPos, length - seekPos))
+                            }.getOrElse { break }
+                            length = seekPos + opened
+                            input = DefaultExtractorInput(dataSource, seekPos, opened)
+                        }
+                    }
                 }
             } catch (t: Throwable) {
-                diag("  解复用中断 ${t.javaClass.simpleName}: ${t.message}")
+                diag?.invoke("  解复用中断 ${t.javaClass.simpleName}: ${t.message}")
             }
             return track.build(maxWidth = Int.MAX_VALUE)
         } finally {
@@ -498,11 +773,28 @@ internal object MkvClipDecoder {
         var ready = false
             private set
 
+        /** 任何轨道报告了异常尺寸的回调（容器解析疑似异常）时置位，读循环据此中止 */
+        var abort = false
+            private set
+
+        /** 稀疏异常日志：不受 [Thumbnails.diagEnabled] 控制（每次尝试最多几条，不会背压 logd） */
+        internal fun noteAbort(reason: String) {
+            if (!abort) {
+                abort = true
+                Log.w(TAG, "MKV 解析中止：$reason")
+                diag?.invoke("  解析中止：$reason")
+            }
+        }
+
         private var wantedSamples = 1
+        private var waitForKey = false
 
         override fun track(id: Int, type: Int): TrackOutput {
-            val c = TrackCollector(type) { ready = true }
-            if (type == androidx.media3.common.C.TRACK_TYPE_VIDEO) c.limitSamples(wantedSamples)
+            val c = TrackCollector(type, { ready = true }, { noteAbort(it) })
+            if (type == androidx.media3.common.C.TRACK_TYPE_VIDEO) {
+                c.limitSamples(wantedSamples)
+                if (waitForKey) c.waitForKeyThenTail()
+            }
             outputs.add(c)
             return c
         }
@@ -516,14 +808,32 @@ internal object MkvClipDecoder {
             outputs.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
                 ?.picked() ?: emptyList()
 
+        /** 前导非关键帧备份（等不到 IDR 时的兜底，见 [TrackCollector.leadingFallback]） */
+        fun leadingFallbackSamples(): List<VideoSample> =
+            outputs.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+                ?.leadingFallbackSamples() ?: emptyList()
+
+        /** 视频轨的关键帧分布：(扫过的样本数, 关键帧数, 首个关键帧下标) */
+        fun videoKeyStats(): Triple<Int, Int, Int> =
+            outputs.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+                ?.keyStats() ?: Triple(0, 0, -1)
+
         /** 设置每条视频轨最多收多少个样本（默认 1）。须在 [MatroskaExtractor.init] 之前调用 */
         fun limitSamples(n: Int) {
             wantedSamples = n.coerceAtLeast(1)
             outputs.forEach { if (it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO) it.limitSamples(wantedSamples) }
         }
 
+        /** 让视频轨等到关键帧再收尾部（见 [TrackCollector.waitForKeyThenTail]） */
+        fun waitForKeyThenTail() {
+            waitForKey = true
+            outputs.forEach {
+                if (it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO) it.waitForKeyThenTail()
+            }
+        }
+
         fun build(@Suppress("UNUSED_PARAMETER") maxWidth: Int): VideoSample? {
-            diag("  轨道数=${outputs.size} 类型=" + outputs.joinToString(",") { it.type.toString() })
+            diag?.invoke("  轨道数=${outputs.size} 类型=" + outputs.joinToString(",") { it.type.toString() })
             val v = outputs.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
                 ?: return null
             return v.sample()
@@ -533,10 +843,28 @@ internal object MkvClipDecoder {
     private class TrackCollector(
         val type: Int,
         private val onReady: () -> Unit,
+        private val onAbort: (String) -> Unit,
     ) : TrackOutput {
 
         private var format: Format? = null
         private val buffer = java.io.ByteArrayOutputStream()
+
+        /**
+         * **复用的读缓冲**（2026-12-10 真机修复 GC 风暴）。
+         *
+         * 原来在 `sampleData` 里每次回调都 `ByteArray(minOf(length, 256KB))`：
+         * 收一个 14MB 片段的全部样本要几千次回调，就产生几千个 256KB 的
+         * **LOS 大对象**（>12KB 直接进 Large Object Space）—— 真机 GC 日志
+         * `freed 799(202MB) LOS objects`。LOS 对象 sticky GC 不回收，堆一直
+         * 涨到触发秒级 full concurrent copying GC，此时所有分配线程都卡死在
+         * `WaitForGcToComplete`：解码线程收样本收一半就冻住 7 秒，外层看门狗
+         * 判超时，「多帧补救」从没跑完过（`kill -3` 线程栈实锤卡点）。
+         * 复用一个缓冲区后 LOS 恒定只有这一个大对象。
+         *
+         * 只在 looper 线程的 `extractor.read` 循环里访问（串行），无并发问题。
+         */
+        private val chunk = ByteArray(64 * 1024)
+
         private var keyFrame = false
         private var expectedSize = 0
         private var collected = 0
@@ -545,12 +873,94 @@ internal object MkvClipDecoder {
         private val picked = ArrayList<VideoSample>()
         private var maxSamples = 1
 
+        /**
+         * 「收到首个关键帧后再收 [KEY_TAIL_SAMPLES] 个就停」模式。
+         *
+         * 多帧补救专用：Cues 切点可能落在 GOP 中间，前导几十上百个样本全是
+         * B/P 帧（key=false），此时 [maxSamples] 只数个数就停会「一个关键帧都没收到」。
+         * 打开这里后：
+         *  · 关键字（首帧即 key）→ 立刻按 [KEY_TAIL_SAMPLES] 计尾部；
+         *  · 非关键字 → 一直往下读，直到遇到 key 才开始计尾部。
+         * 读循环那边另有 3 秒墙钟保险丝与异常元素毒丸，不会重演解析死循环。
+         */
+        private var trimToFirstKey = false
+
+        /** 首个关键帧之前丢掉了多少个非关键样本（仅诊断用） */
+        private var skippedBeforeKey = 0
+
+        /**
+         * 前导非关键帧的个数上限：超过就放弃等待。
+         *
+         * 如果片段里根本没有 IDR（Cues 落在极端位置、或片段切得太靠后），
+         * 无限等下去会把整个片段读完 —— 那正是昨天 97 秒空转的形态。
+         * 240 个 ≈ 10 秒（24fps），超过就认定「这里等不到」。
+         */
+        private var maxLeadingSkips = 300
+
+        /**
+         * 前导非关键帧的**备份**：仅在等不到任何 IDR 时兜底使用。
+         *
+         * 片段的 Cues 切点理论上一定对着关键帧（Matroska 规范要求 CuePoint
+         * 指向的关键帧簇），但真实片源里存在 Cues 偏移算错、或切点被截断在
+         * GOP 中间的情况。那种片段里可能 240 个样本全是 B/P 帧：此时
+         *  `picked` 为空 → 上层判「没解出视频样本」→ 该集永远出不了图。
+         * 保底策略：把这些非关键帧也留一份，等不到 IDR 时交给解码器
+         * 「从第一个可解帧硬解」（部分解码器能靠 B 帧参考链的后向补帧出图）。
+         */
+        private val leadingFallback = ArrayList<VideoSample>()
+
+        /** [leadingFallback] 的字节数 */
+        private var leadingFallbackBytes = 0L
+
+        /**
+         * 本轨是否已被判定「不要再收数据」（超长元素 / 字节超限）。
+         *
+         * 由 [sampleData] 自己置位，用于后续回调的短路 —— 不依赖 Collector.abort，
+         * 因为那个标志在一次 `extractor.read` 内部不会重新检查，
+         * 而超长元素恰恰会在这**一次 read 内部**连刷上万次回调。
+         */
+        private var aborted = false
+
+        /** 已「看到」的视频样本总数（含被跳过的前导帧，仅诊断用） */
+        private var seenSamples = 0
+
+        /** 其中标记为关键帧的个数 */
+        private var seenKeys = 0
+
+        /** 首个关键帧的下标；-1 表示整段都没遇到 */
+        private var firstKeyIndex = -1
+
+        /** 关键帧分布诊断（供解析结束后一次性日志） */
+        fun keyStats(): Triple<Int, Int, Int> = Triple(seenSamples, seenKeys, firstKeyIndex)
+
+        /** 已收样本的累计字节数：见 [MAX_SAMPLE_BYTES] 的说明 */
+        private var pickedBytes = 0L
+
+        /**
+         * 片段级 [MediaFormat]，首次收样本时构建、之后复用。
+         *
+         * 它只承载 mime / 宽高 / csd 这些**容器级**参数，与具体帧无关，
+         * 所以没必要每帧重建（那会制造上千个短命对象，把 GC 拖进 100% CPU）。
+         */
+        private var sharedFormat: android.media.MediaFormat? = null
+
         /** 已经收下的样本（供 Collector 汇总） */
         fun picked(): List<VideoSample> = picked
+
+        /** 前导非关键帧备份（等不到 IDR 时用它兜底硬解） */
+        fun leadingFallbackSamples(): List<VideoSample> = leadingFallback
 
         /** 让这个收集器最多收多少个样本（默认 1 = 只收第一个关键帧，保持旧行为） */
         fun limitSamples(n: Int) {
             maxSamples = n.coerceAtLeast(1)
+        }
+
+        /**
+         * 打开「等到关键帧再收尾部」模式（见 [trimToFirstKey]）。
+         * 须在 extractor 第一次 read 之前调用（与 [limitSamples] 同理）。
+         */
+        fun waitForKeyThenTail() {
+            trimToFirstKey = true
         }
 
         fun sample(): VideoSample? {
@@ -562,11 +972,11 @@ internal object MkvClipDecoder {
             // （真机报 NAME_NOT_FOUND）。按 HEVC 解主体即可拿到画面。
             if (mime == "video/dolby-vision") mime = "video/hevc"
             if (buffer.size() <= 0) {
-                diag("  buffer 空，未收到样本")
+                diag?.invoke("  buffer 空，未收到样本")
                 return null
             }
             val width = f.width.takeIf { it > 0 } ?: run {
-                diag("  format 无宽高 ${f.width}x${f.height}")
+                diag?.invoke("  format 无宽高 ${f.width}x${f.height}")
                 return null
             }
             val height = f.height.takeIf { it > 0 } ?: return null
@@ -583,7 +993,7 @@ internal object MkvClipDecoder {
 
         override fun format(format: Format) {
             this.format = format
-            diag("  format回调 type=$type ${format.sampleMimeType} ${format.width}x${format.height} csd=${format.initializationData.size}")
+            diag?.invoke("  format回调 type=$type ${format.sampleMimeType} ${format.width}x${format.height} csd=${format.initializationData.size}")
         }
 
         override fun sampleData(
@@ -592,11 +1002,55 @@ internal object MkvClipDecoder {
             allowEndOfInput: Boolean,
             sampleDataPart: Int,
         ): Int {
-            if (buffer.size() == 0) diag("  sampleData part=$sampleDataPart len=$length")
-            val chunk = ByteArray(minOf(length, 256 * 1024))
+            // **超长回调诊断 + 防爆闸**（2026-12-10 真机）。
+            //
+            // 线程栈实锤：mkv-clip-decoder 曾烧 CPU 97 秒全耗在
+            // `MatroskaExtractor.read → sampleData` 里，metadata 不再回调 ——
+            // extractor 卡在一个尺寸异常的 binary 元素上，每次回调都要求
+            // 巨量数据，读满还嫌不够，反复循环。这里把单次回调长度直接
+            // 打进日志定位真相，并给样本 buffer 加字节上限：
+            // 超限后**照常消费数据流**（推进 extractor 的流位置，不能短路），
+            // 但不再写入 buffer —— metadata 回调时 collected=0 自然不会收。
+            if (length > 4 * 1024 * 1024) {
+                // **只报第一次**（2026-12-10 真机）：这个回调会被同一个异常元素
+                // 连续触发成千上万次（实测刷屏 30 条/秒、length 每次 +1），
+                // 无条件打日志等于自己给自己造 logd 背压，解码线程又被日志拖死。
+                aborted = true
+                onAbort("超长 sampleData 回调 $length 字节 type=$type buffer=${buffer.size()}")
+            }
+            // **abort 后一切数据都只消费不保存**（2026-12-10 真机）。
+            //
+            // 超长回调触发 abort 后，extractor 还会继续从同一个异常元素里
+            // 一个字节一个字节地要数据（实测 length 从 11.5M 每次 +1 递增）。
+            // 若这里不短路，每次都要真的读一遍 64KB 循环 —— 几万次下来
+            // 就是几十秒 CPU，外层看门狗照样判超时。
+            // 现在：不写 buffer、只按请求长度把流"吃掉"（让 extractor 能推进），
+            // 并且用一个硬上限把单次读取的字节数卡住，避免被拖住。
+            val giveUp = aborted || (type == androidx.media3.common.C.TRACK_TYPE_VIDEO &&
+                buffer.size() >= MAX_SAMPLE_BYTES)
+            if (giveUp) {
+                // abort 时最多吃掉 2MB 就放弃：让 extractor 有一次推进的机会，
+                // 同时保证单次回调不会因为 length=11MB 而白读十几秒。
+                val cap = if (aborted) minOf(length, 2 * 1024 * 1024) else length
+                var total = 0
+                while (total < cap) {
+                    val want = minOf(chunk.size, cap - total)
+                    val n = input.read(chunk, 0, want)
+                    if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) {
+                        if (allowEndOfInput) break
+                        return androidx.media3.common.C.RESULT_END_OF_INPUT
+                    }
+                    total += n
+                }
+                // 返回请求长度（而不是实际吃掉的长度）：告诉 extractor「这段我处理了」，
+                // 让它继续往下解析；返回短长度会让它认为流提前结束。
+                return length
+            }
+            if (buffer.size() == 0) diag?.invoke("  sampleData part=$sampleDataPart len=$length")
             var total = 0
             while (total < length) {
-                val n = input.read(chunk, 0, minOf(chunk.size, length - total))
+                val want = minOf(chunk.size, length - total)
+                val n = input.read(chunk, 0, want)
                 if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) {
                     if (allowEndOfInput) break
                     return androidx.media3.common.C.RESULT_END_OF_INPUT
@@ -628,10 +1082,56 @@ internal object MkvClipDecoder {
             collected = buffer.size()
             keyFrame = flags and androidx.media3.common.C.BUFFER_FLAG_KEY_FRAME != 0
             sampleTimeUs = timeUs
-            diag("  metadata type=$type size=$size collected=$collected key=$keyFrame t=$timeUs")
+            // 关键帧分布统计（只统计视频轨；总条数很少，不会背压 logd）
+            if (type == androidx.media3.common.C.TRACK_TYPE_VIDEO && collected > 0 && size > 0) {
+                seenSamples++
+                if (keyFrame) {
+                    seenKeys++
+                    if (firstKeyIndex < 0) firstKeyIndex = seenSamples - 1
+                }
+            }
+            diag?.invoke("  metadata type=$type size=$size collected=$collected key=$keyFrame t=$timeUs")
             if (collected > 0 && size > 0) {
                 // 收下这一帧（只收视频轨；音频轨 maxSamples 恒为 1 且 type 不匹配）
-                if (type == androidx.media3.common.C.TRACK_TYPE_VIDEO && picked.size < maxSamples) {
+                //
+                // **两道闸门**（2026-12-10 真机修复 GC 风暴）：
+                //  · 个数上限 `maxSamples`（360）
+                //  · **字节上限** `MAX_SAMPLE_BYTES`（16MB）
+                //
+                // 只有个数上限时，x265 1080p Blu-ray 一帧 300~500KB，360 帧就是
+                // 100MB+ 的 ByteArray 常驻堆。真机上 `HeapTaskDaemon` 跑到 100% CPU、
+                // sticky/non sticky GC 每 8~30ms 交替，解码线程被
+                // `WaitForGcToComplete blocked Alloc` 卡住 27ms/次 —— 这就是
+                // 「片子越重、生图越多，整机越卡」的根因。字节闸门一加，堆就稳了。
+                // **关键帧优先闸门**（2026-12-10）：打开 trimToFirstKey 时，
+                // 首个关键帧之前不进 [picked]（这些帧单独存在时解不出画面，
+                // 且会白占字节额度把后面的关键帧挤掉）。
+                // 但要留一份到 [leadingFallback]：万一整段都没有 IDR，
+                // 至少还有帧可试，不至于直接判死。
+                val leading = trimToFirstKey && picked.isEmpty() && !keyFrame
+                if (leading) {
+                    skippedBeforeKey++
+                    // **跳过太多就立刻放弃解析**（2026-12-10 真机）。
+                    //
+                    // 不能只靠循环末尾的 giveUpWaiting：extractor 还要继续往下读
+                    // 才会回到循环，而后面正是那个 11.5MB 的异常元素
+                    // （真机实测：跳过若干帧后就撞上它，日志每秒刷几十条）。
+                    // 这里当场置 aborted 让 sampleData 短路并触发 onReady，
+                    // 循环下一次检查就退出；把备份转正的操作由循环末尾统一做。
+                    if (skippedBeforeKey >= maxLeadingSkips) {
+                        aborted = true
+                        diag?.invoke("  前导 $skippedBeforeKey 个样本仍无关键帧，立即停止解析")
+                        buffer.reset()
+                        onReady()
+                        return
+                    }
+                }
+                val keepThis = !leading
+                if (type == androidx.media3.common.C.TRACK_TYPE_VIDEO &&
+                    keepThis &&
+                    picked.size < maxSamples &&
+                    pickedBytes + collected <= MAX_SAMPLE_BYTES
+                ) {
                     val f = format
                     if (f != null) {
                         var mime = f.sampleMimeType ?: "video/avc"
@@ -639,19 +1139,62 @@ internal object MkvClipDecoder {
                         val w = f.width.takeIf { it > 0 } ?: 0
                         val h = f.height.takeIf { it > 0 } ?: 0
                         if (w > 0 && h > 0) {
-                            val mf = MediaFormat.createVideoFormat(mime, w, h)
-                            f.initializationData.forEachIndexed { i, bytes ->
-                                if (i < 3) mf.setByteBuffer("csd-$i", ByteBuffer.wrap(bytes))
+                            // MediaFormat **每个片段只建一次**：它承载的是容器级参数
+                            // （mime/宽高/csd），与具体哪一帧无关。原来每帧都
+                            // `createVideoFormat` + 三段 `ByteBuffer.wrap`，
+                            // 360 帧就是上千个短命对象，纯粹给 GC 添压力。
+                            val mf = sharedFormat ?: MediaFormat.createVideoFormat(mime, w, h).also { one ->
+                                f.initializationData.forEachIndexed { i, bytes ->
+                                    if (i < 3) one.setByteBuffer("csd-$i", ByteBuffer.wrap(bytes))
+                                }
+                                sharedFormat = one
                             }
-                            picked.add(
-                                VideoSample(mf, buffer.toByteArray(), keyFrame, timeUs),
-                            )
+                            val payload = buffer.toByteArray()
+                            val sample = VideoSample(mf, payload, keyFrame, timeUs)
+                            if (leading) {
+                                // 前导非关键帧：备份留底（有上限，别把 4K 全存下来）
+                                if (leadingFallbackBytes + payload.size <= LEADING_FALLBACK_BYTES) {
+                                    leadingFallback.add(sample)
+                                    leadingFallbackBytes += payload.size
+                                }
+                            } else {
+                                pickedBytes += payload.size
+                                picked.add(sample)
+                            }
                         }
                     }
                 }
                 buffer.reset()
-                // 收满才放行；否则继续往下读（连续解码需要连续样本）
-                if (picked.size >= maxSamples) onReady()
+                // 收满（个数或字节）就放行；否则继续往下读（连续解码需要连续样本）
+                val full = picked.size >= maxSamples || pickedBytes >= MAX_SAMPLE_BYTES
+                // trimToFirstKey：关键帧之后够 [KEY_TAIL_SAMPLES] 个就提前收工 ——
+                // 后面再读就是在碰「尺寸异常的 binary 元素」（昨天 97 秒空转的坑）。
+                // picked 的第一个元素必然是关键帧（前导非关键帧在 keepThis 里被跳过了），
+                // 所以这里只需判断「已收到首个关键帧且尾部够了」。
+                val tailEnough = trimToFirstKey && picked.isNotEmpty() &&
+                    picked.size >= keyTailSamples
+                // 前导跳过太多 → 这个片段等不到 IDR。**不判死**：把备份的非关键帧
+                // 转正，交给解码器硬解（部分解码器能从 P/B 帧链里补出画面）。
+                val giveUpWaiting = trimToFirstKey && picked.isEmpty() &&
+                    skippedBeforeKey >= maxLeadingSkips
+                if (giveUpWaiting) {
+                    diag?.invoke(
+                        "  前导 $skippedBeforeKey 个样本仍无关键帧，" +
+                            "改用备份 ${leadingFallback.size} 帧硬解",
+                    )
+                    picked.addAll(leadingFallback)
+                    pickedBytes += leadingFallbackBytes
+                    leadingFallback.clear()
+                    leadingFallbackBytes = 0L
+                }
+                if (full || tailEnough || giveUpWaiting) {
+                    if (tailEnough && !full) {
+                        diag?.invoke(
+                            "  关键帧后收满 $keyTailSamples 个，提前停止（跳过前导 $skippedBeforeKey 个非关键帧）",
+                        )
+                    }
+                    onReady()
+                }
             }
         }
     }
@@ -672,7 +1215,7 @@ internal object MkvClipDecoder {
         }
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(sample.data.size, 1 shl 20))
 
-        diag(
+        diag?.invoke(
             "  配置 ${format.getInteger(MediaFormat.KEY_WIDTH)}x${format.getInteger(MediaFormat.KEY_HEIGHT)} " +
                 "csd=" + (0 until 3).count { format.containsKey("csd-$it") } + "段",
         )
@@ -680,17 +1223,17 @@ internal object MkvClipDecoder {
         // 4K 软解一帧要几十秒，表现出来就是 configure/start 之后再也不返回。
         // 注意：不要用 MediaCodecList 枚举硬件解码器 —— MIUI 上那次构造会阻塞
         // （实测整条抽帧链在它上面卡满 7 秒），createDecoderByType 走同一套选择逻辑。
-        diag("  创建解码器 $mime")
+        diag?.invoke("  创建解码器 $mime")
         val codec = MediaCodec.createDecoderByType(mime)
         try {
             val tCfg = System.currentTimeMillis()
             codec.configure(format, null, null, 0)
-            diag("  configure ${System.currentTimeMillis() - tCfg}ms")
+            diag?.invoke("  configure ${System.currentTimeMillis() - tCfg}ms")
             codec.start()
-            diag("  start ${System.currentTimeMillis() - tCfg}ms")
+            diag?.invoke("  start ${System.currentTimeMillis() - tCfg}ms")
             val inIndex = codec.dequeueInputBuffer(10_000L)
             if (inIndex < 0) {
-                diag("  拿不到输入缓冲")
+                diag?.invoke("  拿不到输入缓冲")
                 return null
             }
             codec.getInputBuffer(inIndex)?.apply {
@@ -711,7 +1254,7 @@ internal object MkvClipDecoder {
                     if (image != null) return yuvToBitmap(image, maxWidth)
                 }
             }
-            diag("  3 秒内没有输出帧")
+            diag?.invoke("  3 秒内没有输出帧")
             Log.d(TAG, "3 秒内没有输出帧")
             return null
         } finally {
@@ -736,7 +1279,7 @@ internal object MkvClipDecoder {
      * 4K 帧有 830 万像素，逐像素转换再缩放要几百毫秒；缩略图只要 512 宽，
      * 直接按步长取样，工作量降到原来的 1/50。
      */
-    private fun yuvToBitmap(image: Image, maxWidth: Int): Bitmap? {
+    internal fun yuvToBitmap(image: Image, maxWidth: Int): Bitmap? {
         val w = image.width
         val h = image.height
         if (w <= 0 || h <= 0) return null

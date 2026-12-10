@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.util.LruCache
 import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.SmbMediaDataSource
 import com.yaoahos.mypureplayer.data.SmbServer
@@ -91,6 +92,19 @@ object Thumbnails {
      */
     private const val MAX_QUIET_RETRIES = 6
 
+    /**
+     * 快重试用完后，还能再慢重试多少次。
+     *
+     * 慢档间隔 30s 起、封顶 2 分钟，8 次大约覆盖 10 分钟 —— 足够跨过「NAS 临时
+     * 慢 / Wi-Fi 抖动 / 同时有别的片子占带宽」这类短时故障，但也不至于对
+     * 真的取不出画面的文件无限重试（那种通常会走 `recordFailure` 的另一条路）。
+     *
+     * 之所以要这一档：原来 6 次快重试（合计约 31 秒）用完就彻底不再尝试，
+     * 而 5GB 的 x265 片源在 31 秒里连六次超时是很常见的 —— 表现就是
+     * 「生成几个图之后不再新增」。
+     */
+    private const val MAX_SLOW_RETRIES = 8
+
     /** 网络抽帧并发数。与 [remoteSemaphore] 一致；等待预算按它估算要排几批 */
     /**
      * 多帧解码的取帧进度档位。片段内按时间比例挑点，律在片头 logo 与正片之间。
@@ -111,11 +125,14 @@ object Thumbnails {
     /**
      * 远程抽帧的并发路数。
      *
-     * **从 4 降到 2**（2026-12-06）：多帧补救路径要连续解一段片段的 4K HEVC
-     * （实测一集 275 个样本、单张 4.7 秒），4 路并行会把大核全占满，
-     * 界面滚动就只剩小核可用 —— 用户体感就是「上下滑动视频列表很卡」。
-     * 缩略图晚几秒出来可以接受，列表卡顿不能接受，所以这里让出算力给 UI。
-     * 网络读带宽也顺带受益（原来 4 路同时在 NAS 上随机读）。
+     * **2026-12-10 定为 2**（真机 K20 Pro 线程栈实锤）：4 路并发时每路都在
+     * 解 4K HEVC——`getFrameAtTime` 一张 4K ARGB Bitmap 就是 29.5MB，外加
+     * 解码器内部一帧 YUV，瞬时堆分配过百 MB，`HeapTaskDaemon` 跑满 CPU
+     * （`kill -3` trace：utm=12398），其它线程全部卡死在 `WaitForGcToComplete`
+     * —— 解码线程在样本收集中死等 GC 7 秒，整条多帧补救链路「再也不新增」。
+     * 取帧已改走 `getScaledFrameAtTime` 直接输出小图（见 [scaledFrameAt]），
+     * 但 4K 解码本身仍然重：2 路是「每张都能跑完」与「整屏出图速度」的平衡点。
+     * 顺带让出算力给 UI（多帧连续解码很吃大核），网络读带宽也受益。
      */
     private const val REMOTE_THUMB_CONCURRENCY = 2
 
@@ -123,11 +140,27 @@ object Thumbnails {
     private const val NO_THUMB_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
     /**
+     * 本地判死标记的「救助窗口」：进目录时，只清理这个时间内落下的本地标记。
+     *
+     * 本地失败绝大多数是「刚录完 / 刚拷进来，媒体库还没出图」，几秒到几分钟内就会补上，
+     * 这类必须能自愈。而一个已经判死半小时以上的本地文件，多半是解码器真不支持，
+     * 每次进目录都重抽只是白白占 IO —— 交给 [NO_THUMB_TTL_MS] 一周后再试即可。
+     */
+    private const val LOCAL_RESCUE_WINDOW_MS = 10L * 60 * 1000
+
+    /**
      * 判死标记的代次。抽帧策略发生实质变化时加一代，让旧的 `.nothumb3` 全部作废。
      * d1：2026-12 换成「Cues 定位 + Media3 解复用」链路
      * d2：2026-12 本地改为「系统图 → 自行抽帧」两条都试，且数据源 content:// 与路径互为兜底
+     * d3：2026-12 修 4K x265 长 GOP —— 片段 12s→24s（跨完整 GOP）、
+     *     等首个关键帧再收尾部、解码/解析预算重新对齐、堆预算动态夹取。
+     *     **这一代必须加**：d2 时期 4K 剧集（怪奇物语、生活与命运等）连续失败，
+     *     已经落盘了大量 `.nothumb3`，有效期一周 —— 不换代的话代码修好了，
+     *     这些视频在接下来一周里仍然只剩图标，用户会以为「根本没修」。
+     * d4：2026-12 MP4 改走本地头部片段（moov 在头时不再造 GB 级稀疏文件）
+     * d5：MMR 在本地片段上也超时，改成 MediaExtractor + MediaCodec 直接解首个关键帧
      */
-    private const val DEAD_MARK_EPOCH = "d2"
+    private const val DEAD_MARK_EPOCH = "d5"
 
     /**
      * `server == null` 时的叫醒次数上限。
@@ -164,6 +197,12 @@ object Thumbnails {
     private const val EBML_INFO = 0x1549A966L
     private const val EBML_TRACKS = 0x1654AE6BL
     private const val EBML_DURATION = 0x4489L
+    // 视频轨的显示宽高：TrackEntry → Video → PixelWidth(0xB0) / PixelHeight(0xBA)。
+    // 详情页在「缓存里没有、也没播过」时靠这几个 ID 现读一次文件头。
+    private const val EBML_TRACK_ENTRY = 0xAEL
+    private const val EBML_VIDEO = 0xE0L
+    private const val EBML_PIXEL_WIDTH = 0xB0L
+    private const val EBML_PIXEL_HEIGHT = 0xBAL
     // SeekHead（0x114D9B74）是 Segment 的第一个子元素，里面每个 Seek（0x4DBB）
     // 用 SeekID（0x53AB，值是目标元素 ID 的原始字节）+ SeekPosition（0x53AC，
     // 相对 Segment 数据起点的绝对偏移）直接给出 Cues 元素的位置。
@@ -427,16 +466,53 @@ object Thumbnails {
     fun cancelPendingThumbs() {
         prefetchJob?.cancel()
         prefetchJob = null
-        inflight.values.forEach { runCatching { it.cancel() } }
+        // **取消之外还要中断**（2026-12-10）。
+        //
+        // `Deferred.cancel()` 只让协程「不再等结果」，里面阻塞的 SMB 读照旧在跑，
+        // 句柄与许可都被继续占着。连进几个目录后这些僵尸读越积越多，
+        // `remoteSemaphore` 名义上只有 2，实际有十几个线程在读、全都堵在
+        // 句柄锁上 —— 这正是「生几个图后不再新增」和「SMB 连接卡死」的来源。
+        //
+        // 这里在取消后把每个任务正在执行的线程打断，阻塞读才会真正退出。
+        inflight.values.forEach {
+            runCatching { interruptWorkerOf(it) }
+            runCatching { it.cancel() }
+        }
         inflight.clear()
     }
 
     /**
-     * 页面转场期间暂停**新生成**本地缩略图。
+     * 打断某个 inflight 任务正在使用的线程。
+     *
+     * 线程句柄按 **url key** 记在 [WORKERS] 里（见 `extractOutcome` 的注册处）。
+     */
+    private fun interruptWorkerOf(task: kotlinx.coroutines.Deferred<*>) {
+        // Deferred 上没有反查 key 的接口，这里按「所有登记过的 worker」逐一检查：
+        // 数量上限就是并发抽帧数（几个），成本可忽略，胜在可靠。
+        WORKERS.forEach { (k, t) ->
+            if (t.isAlive) {
+                Log.d(TAG, "取消抽帧，中断执行线程 $k")
+                t.interrupt()
+            }
+        }
+    }
+
+    /** 正在执行抽帧的线程：key → Thread（取消时用来中断阻塞读） */
+    private val WORKERS = java.util.concurrent.ConcurrentHashMap<String, Thread>()
+
+    /**
+     * 页面转场期间暂停**新生成**缩略图（本地与网络都挡）。
      *
      * 首次进视频多的文件夹（Camera 一百多条）时，首屏十几张卡会在同一帧里
      * 各自取系统缩略图 + 分配位图 + JPEG 落盘 + 触发重组，主线程实测掉 33 帧
      * （约 275ms），正好压在页面滑入动画上，表现就是「进入卡一下」。
+     *
+     * **网络条目也必须挡**（2026-12-09 真机修复）：原来这里只对本地生效
+     * （`loadSlow` 里写的是 `if (!remote && localPaused)`），于是进一个网络大目录时
+     * 首屏二十多张卡一边做转场动画、一边各自发起「读 4MB 片段 + 4K 解码」——
+     * 实测连进三个剧集目录，帧时间 50 分位从 13ms 恶化到 **73~200ms**、
+     * 卡顿率 **31~38%**、90 分位到 **850ms**。网络抽帧的单张开销远大于本地系统图，
+     * 压在转场上的代价也大得多，所以它比本地更需要让路。
      *
      * 但暂停的语义必须是「不许现生成」，不能连磁盘缓存也一起挡 —— 之前实现成
      * [load] 开头直接返回 null，导致**每次**进文件夹（哪怕图早就落盘了）都要先
@@ -445,15 +521,15 @@ object Thumbnails {
      * 缓存命中的解码照常立即返回（十几 ms，转场期间完成，卡片一出现就有图）。
      */
     @Volatile
-    private var localPaused = false
+    private var generationPaused = false
 
     fun pauseLocalThumbs() {
-        localPaused = true
+        generationPaused = true
     }
 
     fun resumeLocalThumbs() {
-        if (!localPaused) return
-        localPaused = false
+        if (!generationPaused) return
+        generationPaused = false
         // 叫醒转场期间拿到 null、正在等版本号重试的卡片
         _thumbVersion.value = _thumbVersion.value + 1
     }
@@ -468,6 +544,46 @@ object Thumbnails {
     val thumbVersion: kotlinx.coroutines.flow.StateFlow<Int> = _thumbVersion
 
     /**
+     * 逐帧诊断日志开关，**默认关闭**。
+     *
+     * 打开后 `MkvClipDecoder` 会把每个样本的 `sampleData` / `metadata` 都打出来，
+     * 360 个样本 × 2 条 = 720 条，并逐条落盘到 `probe.log`。
+     * 这只在定位「某部片子为什么取不到画面」时才有价值 —— 常开会让
+     * `HeapTaskDaemon` 跑到 100% CPU、解码线程被自己的日志拖到超时。
+     *
+     * 需要排查时：把 `adb shell setprop log.tag.MPPdebug 1` 或直接改这个初值后重装。
+     *
+     * **setprop 通道现在真的实现了**（2026-12-10）：以前这里只是注释里写了、
+     * 代码根本没人读，导致每次排查都得改代码重装一个包。现在开机读一次
+     * `log.tag.MPPdebug`（`System.getProperty("log.tag.MPPdebug")` 拿不到系统属性，
+     * 必须走 `getprop`），命中 `1`/`true` 就自动打开。
+     */
+    @Volatile
+    var diagEnabled: Boolean = false
+
+    /** 读一次系统属性决定是否开诊断（在首次抽帧前调用，结果写进 [diagEnabled]） */
+    private fun refreshDiagFlag() {
+        runCatching {
+            val p = ProcessBuilder("getprop", "log.tag.MPPdebug")
+                .redirectErrorStream(true)
+                .start()
+            val out = p.inputStream.bufferedReader().use { it.readText() }.trim()
+            p.waitFor()
+            // 双向：setprop 清掉后要能关回去，否则排查完还得重装一次包
+            diagEnabled = out == "1" || out.equals("true", true)
+        }
+    }
+
+    /** 攒批写 `probe.log`：逐条 appendText 是 720 次 open/write/close，只用于诊断模式 */
+    private fun appendProbeLog(context: Context, line: String) {
+        runCatching {
+            synchronized(this) {
+                File(cacheDir(context), "probe.log").appendText("$line\n")
+            }
+        }
+    }
+
+    /**
      * 按条目定向的缩略图版本号。
      *
      * [thumbVersion] 是全局广播：早先每一张图落盘都 +1，把这一屏所有还没图的卡片
@@ -478,6 +594,13 @@ object Thumbnails {
      */
     private val itemVersions = ConcurrentHashMap<String, kotlinx.coroutines.flow.MutableStateFlow<Int>>()
 
+    /**
+     * 这一张图的「定向版本号」：卡片订阅它，只在这张图有结果时被唤醒。
+     *
+     * 与全局的 [thumbVersion] 分工：全局版本用于「清缓存、暂停恢复」这类影响所有卡片的
+     * 事件；单张图完成/失败只递增自己这一份，避免一屏二十张卡互相唤醒（那是早先
+     * 「生图越多越卡」的根源）。
+     */
     fun itemVersion(item: VideoItem): kotlinx.coroutines.flow.StateFlow<Int> =
         itemVersions.computeIfAbsent(keyOf(item)) { kotlinx.coroutines.flow.MutableStateFlow(0) }
 
@@ -495,8 +618,27 @@ object Thumbnails {
     /**
      * 抽帧放在独立作用域里：列表滚动导致 Compose 协程取消时，SMB 抽帧不会跟着中断，
      * 同一个视频也不会被反复请求；结果出来后统一写磁盘缓存。
+     *
+     * **并发必须有硬上限**（2026-12-09 真机修复「生图多了整机卡」）。
+     *
+     * 原来直接用 `Dispatchers.IO`：它的默认上限是 64 个线程，且**来者不拒**——
+     * 真机实测连进三个大剧集目录后，进程线程从 44 暴涨到 118，其中
+     * `DefaultDispatch` 占 **71 个**。这 71 条线程同时做 SMB 读与 4K 解码：
+     *
+     *  · 把大核全部占满，主线程只能挤小核 → 帧时间 13ms 恶化到 **73ms**（50 分位）、
+     *    90 分位 **850ms**、卡顿率 **37.76%**；
+     *  · 每个任务还要各持一份位图与容器缓冲，内存跟着涨；
+     *  · 系统侧的 `media.codec` 也被多路解码请求压住，**连桌面都掉帧**——
+     *    用户描述的就是「整机都卡」，而不只是应用内。
+     *
+     * 缩略图是**后台的、可等的**工作：晚几秒出图没人抱怨，卡住 UI 一定会被投诉。
+     * 所以这里固定 8 路：足够把一屏 28 张在十几秒内推完（每张 SMB 读 4MB + 解码），
+     * 又给 UI 与播放留出余量。真正的读并发仍由 `remoteSemaphore`(2) 与
+     * `localSemaphore`(4) 收窄，这里只是防止**线程创建本身**失控。
      */
-    private val workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val workScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(4),
+    )
     private val inflight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
     /** 正在跑的预热任务：换目录时先取消旧的，避免两条预热链同时抢连接 */
@@ -520,6 +662,19 @@ object Thumbnails {
      * 十几秒的带宽；因此只在探针失败后试一次，试过就记下来，不再重复烧流量。
      */
     private val deepFallbackUsed = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 已经试过「MP4 重排片段」的条目。
+     *
+     * 重排要顺序读 16MB mdat + 4MB 尾部 moov，代价不小；而它在某些片源上
+     * （stco 改写后仍解不出）本来就不成立。限制为每条目一次，避免滚动时反复读。
+     * 清缩略图 / 重进目录时随 [resetRetriesFor] 一起清空。
+     */
+    private val mp4ClipTried = ConcurrentHashMap.newKeySet<String>()
+    /** 稀疏片段每部片子只生成一次；失败后不再每屏重读 24MB。 */
+    private val mp4SparseTried = ConcurrentHashMap.newKeySet<String>()
+    /** 建片段时顺手读到的宽高，交给硬解器兜底 stsd 里写成 0 的片源。 */
+    private val mp4SparseSize = ConcurrentHashMap<String, Pair<Int, Int>>()
 
     /**
      * 「这条视频所有取帧路径都失败过」的短时冷却：itemId → 解冻时间戳。
@@ -610,6 +765,690 @@ object Thumbnails {
     }
 
     /**
+     * 详情页专用：拿到这个条目的分辨率，拿不到返回 null（界面显示「未知」）。
+     *
+     * 与 [probeLocalSize] 的分工：
+     *  · 那个服务于「转场方向」，只在**本地**做文件读取，网络一律走缓存
+     *    （为一次方向判定去连服务器不划算），所以网络条目常常拿不到宽高；
+     *  · 这个是用户在详情页主动发起的，愿意等一次小读，于是网络也真的去读。
+     *
+     * 顺序：条目自带 → 内存/磁盘缓存 → 现读（本地读文件头 / 网络读远端 256KB）。
+     * 读到的结果都会 [rememberSize] 落盘，下次直接命中。
+     *
+     * 属于 IO 操作，调用方必须在 IO 线程上执行。
+     */
+    suspend fun probeSize(context: Context, item: VideoItem): Pair<Int, Int>? {
+        cachedSize(context, item)?.let { return it }
+        return when (item.source) {
+            MediaSource.LOCAL -> withContext(Dispatchers.IO) { probeLocalSize(context, item) }
+            MediaSource.SMB -> probeRemoteSize(context, item)
+            MediaSource.STREAM -> null
+        }
+    }
+
+    /**
+     * 读远端文件的容器头部，解析视频宽高。
+     *
+     * 只读 256KB：MKV 的 Tracks、MP4 的 moov 都在这个范围内（faststart 片源）。
+     * 读不到（moov 在文件尾、或 SMB 抖动）就返回 null —— 详情页显示「未知」
+     * 也比转圈半天强，用户可以播一次让播放器自己补。
+     */
+    /**
+     * MP4 片段：把「文件头部（含 ftyp+moov+前若干 MB 的 mdat）」拼成一个本地小文件。
+     *
+     * 为什么必须这么做（2026-12-10 真机，K20 Pro）：
+     * MP4 的 `moov` 索引在文件前部（faststart）时，MMR 走 `SmbMediaDataSource`
+     * 仍要「读头 → 跳首个关键帧 → 再回跳」，每次未命中触发一次 SMB 随机读；
+     * 真机上 38 秒都跑不完（日志整批 `数据源抽帧超时 38000ms`），一集封面都出不来。
+     * 而同一个目录在平板上 28/28 全部成功 —— 差别只在 SMB 随机读的延迟。
+     *
+     * 解法与 MKV 片段一致：**只读一段连续数据**（一次顺序读，不跳），
+     * 拼成本地文件交给 MMR。因为 moov 在 mdat 之前，原文件的
+     * `stco/co64` 里的 chunk 偏移在拼接后**依然指向正确位置**
+     * （头部字节数与顺序都没变），无需改写索引 —— 这是它比 MKV 片段更简单的地方。
+     *
+     * 只取 [MP4_CLIP_BYTES] 的 mdat 前缀：覆盖片头十几秒画面足够抽封面；
+     * 超出范围的 chunk 我们不会去取（只取片头第一个关键帧附近）。
+     *
+     * @return 本地片段文件；头部里找不到 moov（非 faststart）时返回 null
+     *         （那种必须读尾部，交给原来的数据源路径，不做高风险索引改写）。
+     */
+    private data class MoovBox(val type: String, val start: Int, val end: Int)
+
+    /**
+     * 精简 moov：缩略图只需要视频轨，删掉音频/字幕/提示轨可砍掉大部分 sample table。
+     *
+     * K20 Pro 2026-12-10 实测：目标 1080p WEB-DL 的 moov 5.17MB，其中视频轨
+     * 1.29MB（94,295 samples / 94,295 chunks）、音频轨 3.05MB（约 14 万 samples）。
+     * MMR 的 setDataSource 要完整解析所有轨道的表，卡死超过 60 秒；MediaExtractor
+     * 的硬解兜底也在创建解码器前超时 20 秒。裁掉非视频轨后索引降到约 1.3MB。
+     */
+    private fun trimMoovKeepVideo(moov: ByteArray): ByteArray {
+        fun spans(data: ByteArray, from: Int, to: Int): List<MoovBox> {
+            val out = mutableListOf<MoovBox>()
+            var p = from
+            while (p + 8 <= to) {
+                var size = readInt32(data, p).toLong() and 0xffffffffL
+                val type = String(data.copyOfRange(p + 4, minOf(p + 8, to)), Charsets.US_ASCII)
+                var head = 8
+                if (size == 1L) {
+                    if (p + 16 > to) break
+                    size = readInt64(data, p + 4)
+                    head = 16
+                } else if (size == 0L) size = (to - p).toLong()
+                if (size < head || p + size > to) break
+                out.add(MoovBox(type, p, (p + size).toInt()))
+                p += size.toInt()
+            }
+            return out
+        }
+        // moov 自身的前 8 字节是 size+type，子 box 从 8 开始（之前从 0 解析，
+        // 把整个 moov 当成一个 box，trak 一个都没识别出来，精简从未触发）。
+        val children = spans(moov, 8, moov.size)
+        val kept = mutableListOf<ByteArray>()
+        for (b in children) {
+            if (b.type == "trak") {
+                val hdlr = indexOfAscii(moov, "hdlr", b.start)
+                val handler = if (hdlr >= 0 && hdlr + 16 <= b.end) {
+                    String(moov.copyOfRange(hdlr + 12, hdlr + 16), Charsets.US_ASCII)
+                } else ""
+                if (handler != "vide") continue
+            }
+            kept.add(moov.copyOfRange(b.start, b.end))
+        }
+        if (kept.isEmpty() || kept.size == children.size) return moov
+        val out = ByteArray(8 + kept.sumOf { it.size })
+        writeInt32(out, 0, out.size)
+        "moov".toByteArray(Charsets.US_ASCII).copyInto(out, 4)
+        var p = 8
+        kept.forEach { it.copyInto(out, p); p += it.size }
+        return out
+    }
+
+    private suspend fun buildMp4Clip(
+        context: Context,
+        item: VideoItem,
+        server: SmbServer,
+        /** true = 只接受 moov 在头部的 faststart，非 faststart 直接放弃（不改写索引） */
+        fastStartOnly: Boolean = false,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val total = item.sizeBytes.takeIf { it > 0L } ?: run {
+                Log.w("MPPthumb", "MP4 片段跳过：无文件大小 ${item.fileName}")
+                return@runCatching null
+            }
+            // 头部按 8MB 读：ftyp + moov 一定在这个范围（真机这批就是 256KB 内命中）
+            val headLen = minOf(total, MP4_HEAD_BYTES.toLong()).toInt()
+            val head = SmbClient.readRange(server, item.uri, 0L, headLen) ?: run {
+                Log.w("MPPthumb", "MP4 片段跳过：读头 ${headLen / 1024}KB 失败 ${item.fileName}")
+                return@runCatching null
+            }
+            // **moov 在尾部**（非 faststart）时，用「尾部 moov + 头部 mdat 前缀」
+            // 重排成 moov 在前的新文件，并改写 stco/co64 偏移。
+            //
+            // 真机事实：这批 1080p WEB-DL 的 mp4 头部 8MB 里没有 moov（日志确认），
+            // 而 MMR 直读远程数据源要跳到 1GB 文件的末尾找索引，K20 上 38 秒跑不完。
+            // 重排后片段结构是标准的 faststart mp4，MMR 只读本地文件即可。
+            val moovAt = indexOfAscii(head, "moov", 0)
+            if (moovAt < 0) {
+                if (fastStartOnly) {
+                    Log.w("MPPthumb", "MP4 片段跳过：非 faststart ${item.fileName}")
+                    return@runCatching null
+                }
+                return@runCatching buildTailMoovClip(context, item, server, head)
+            }
+            // 大 moov 精简（K20 Pro 真机关键修复）：moov 超过 512KB 时，
+            // 音频轨往往占了十几万条 sample table，MMR setDataSource 会卡死超过
+            // 60 秒。裁成仅视频轨后交给 assembleMp4，它会同步改写 stco 偏移、
+            // 回填 avc1 宽高，避免"索引对了却一帧都不出"。
+            val moovStart = moovAt - 4
+            if (moovStart >= 0) {
+                val rawSize = readInt32(head, moovStart).toLong() and 0xffffffffL
+                val moovSize = if (rawSize == 1L) readInt64(head, moovStart + 4) else rawSize
+                if (moovSize in (512 * 1024L)..head.size.toLong() &&
+                    moovStart + moovSize <= head.size
+                ) {
+                    val raw = head.copyOfRange(moovStart, (moovStart + moovSize).toInt())
+                    val trimmed = trimMoovKeepVideo(raw)
+                    if (trimmed.size < raw.size * 3 / 4) {
+                        Log.w(
+                            "MPPthumb",
+                            "moov 精简 ${raw.size / 1024}KB → ${trimmed.size / 1024}KB ${item.fileName}",
+                        )
+                        return@runCatching assembleMp4(context, item, server, head, trimmed)
+                    }
+                }
+            }
+            // 数据段：接着头部往后读一段（顺序，不跳读）
+            val bodyStart = head.size.toLong()
+            val bodyLen = minOf(MP4_CLIP_BYTES.toLong(), (total - bodyStart).coerceAtLeast(0L)).toInt()
+            if (bodyLen <= 0) return@runCatching null
+            val body = SmbClient.readRange(server, item.uri, bodyStart, bodyLen)
+                ?: return@runCatching null
+            val file = File(cacheDir(context), "clip-${keyOf(item)}.mp4")
+            file.parentFile?.mkdirs()
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.setLength(0L)
+                raf.seek(0L)
+                raf.write(head)
+                raf.write(body)
+            }
+            Log.w(
+                "MPPthumb",
+                "MP4 片段 ${file.length() / 1024}KB（头${head.size / 1024}KB+段${body.size / 1024}KB）" +
+                    " ${item.fileName}",
+            )
+            file
+        }.getOrNull()
+    }
+
+    /**
+     * moov 在文件尾部时的 MP4 片段：重排为 `ftyp + moov + mdat前缀` 并改写 chunk 偏移。
+     *
+     * 结构变换：
+     *   原文件： [ftyp][mdat ...大段... ][moov]
+     *   片段：  [ftyp][moov][mdat 前缀 N MB]
+     *
+     * stco/co64 里记的是「chunk 相对文件起点的绝对偏移」。重排后 mdat 前缀的起点
+     * 从原来的 `oldMdatStart` 变成 `newMdatStart`，所以每个落在片段范围内的偏移
+     * 都要减去 `(oldMdatStart - newMdatStart)`；越界的项保持原值（我们只取片头帧，
+     * 用不到它们，但值不能改成负数，否则可能让解析器误判）。
+     *
+     * 这一步是「让 MMR 只读本地文件」的唯一可行做法：直接给远程数据源时，
+     * 它必须跳到文件末尾读 moov，K20 上 38 秒都跑不完（真机实测）。
+     */
+    private suspend fun buildTailMoovClip(
+        context: Context,
+        item: VideoItem,
+        server: SmbServer,
+        head: ByteArray,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val total = item.sizeBytes.takeIf { it > 0L } ?: return@runCatching null
+            // 尾部按 4MB 读：moov 一般 < 2MB（1080p 电影级别的索引也就几百 KB）
+            val tailLen = minOf(total, MP4_TAIL_BYTES.toLong()).toInt()
+            val tailStart = total - tailLen
+            val tail = SmbClient.readRange(server, item.uri, tailStart, tailLen)
+                ?: return@runCatching null
+            val moovOff = indexOfAscii(tail, "moov", 0)
+            if (moovOff < 4) {
+                Log.w("MPPthumb", "MP4 尾部 ${tailLen / 1024}KB 也没找到 moov：${item.fileName}")
+                return@runCatching null
+            }
+            // box 头：4 字节 size + "moov"。size==1 表示 64 位长度（紧随 8 字节 largesize）
+            var moovStart = moovOff - 4
+            var moovSize = readInt32(tail, moovStart).toLong()
+            if (moovSize == 1L) {
+                moovSize = readInt64(tail, moovStart + 4)
+                if (moovSize <= 0L) return@runCatching null
+            }
+            if (moovSize < 8L || moovStart + moovSize > tail.size) {
+                // moov 跨出尾部读取范围：再往前多读一段重试一次
+                val extra = (moovSize - (tail.size - moovStart)).coerceAtLeast(0L)
+                val more = SmbClient.readRange(
+                    server, item.uri, (tailStart - extra).coerceAtLeast(0L), extra.toInt(),
+                ) ?: return@runCatching null
+                val merged = ByteArray(more.size + tail.size)
+                more.copyInto(merged, 0)
+                tail.copyInto(merged, more.size)
+                val moovBytes = merged.copyOfRange(more.size + moovStart, more.size + moovStart + moovSize.toInt())
+                return@runCatching assembleMp4(context, item, server, head, moovBytes)
+            }
+            val moovBytes = tail.copyOfRange(moovStart, moovStart + moovSize.toInt())
+            assembleMp4(context, item, server, head, moovBytes)
+        }.getOrNull()
+    }
+
+    /** 由「原文件头部 + moov」拼出 faststart 片段，并修正 stco/co64 偏移 */
+    private suspend fun assembleMp4(
+        context: Context,
+        item: VideoItem,
+        server: SmbServer,
+        head: ByteArray,
+        moov: ByteArray,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val total = item.sizeBytes
+            // ftyp 段：原文件最前面的 ftyp box。
+            //
+            // **必须带上**：MP4 规范要求 ftyp 是第一个 box，没有它部分
+            // MediaExtractor 实现会直接判定「不是 MP4」而不解析（真机表现：
+            // 重排片段 18MB、MMR 10 秒跑完，但 `取帧无画面`，一帧都解不出）。
+            // 找不到时按常见配置造一个最小可用的（isom + mp41）。
+            val ftyp = indexOfAscii(head, "ftyp", 0)
+            val ftypEnd = if (ftyp >= 4) {
+                val size = readInt32(head, ftyp - 4)
+                if (size in 8..head.size) ftyp - 4 + size else 0
+            } else 0
+            Log.d(
+                TAG,
+                "MP4 重排：ftyp@${ftyp} size=${if (ftyp >= 4) readInt32(head, ftyp - 4) else 0} " +
+                    "end=$ftypEnd ${item.fileName}",
+            )
+            val mdatOff = indexOfAscii(head, "mdat", ftypEnd)
+            if (mdatOff < 4) {
+                Log.w("MPPthumb", "MP4 头部找不到 mdat：${item.fileName}")
+                return@runCatching null
+            }
+            val oldMdatStart = (mdatOff - 4).toLong()
+            // 原 mdat 大小（可能远大于我们取的前缀）
+            var oldMdatSize = readInt32(head, mdatOff - 4).toLong()
+            if (oldMdatSize == 1L) oldMdatSize = readInt64(head, mdatOff)
+            val dataOff = if (oldMdatSize == 1L) 16L else 8L
+            val bodyStart = oldMdatStart + dataOff
+            val bodyLen = minOf(
+                MP4_CLIP_BYTES.toLong(),
+                (total - bodyStart).coerceAtLeast(0L),
+            ).toInt()
+            if (bodyLen <= 0) return@runCatching null
+            val body = SmbClient.readRange(server, item.uri, bodyStart, bodyLen)
+                ?: return@runCatching null
+
+            // 新文件里 mdat 的数据起点 = ftyp(实际写入长度) + moov + 8 字节 box 头
+            val ftypLen = if (ftypEnd > 0) ftypEnd else FTYP_FALLBACK.size
+            val newMdatData = ftypLen.toLong() + moov.size + 8L
+            // stco 里记的是「相对文件起点的绝对偏移」：
+            // 原数据起点 bodyStart → 新数据起点 newMdatData，差值就是整体平移量
+            val delta = bodyStart - newMdatData
+            // 只修正落在我们取到的这段数据范围内的项（越界的项保持原值：
+            // 它们指向没取到的数据，我们只抽片头帧，不会用到）
+            rewriteChunkOffsets(moov, bodyStart, bodyStart + bodyLen, delta)
+            // **把 tkhd 的宽高回填到 avc1/hvc1**（2026-12-10，离线核对发现的关键 bug）。
+            //
+            // 真机这批 1080p WEB-DL 的 mp4 里，`stsd/avc1` 的 width/height 是 **0**，
+            // 只有 `tkhd` 里写着 1920×1080（用 Python 解析重排后的片段确认：
+            // `avc1 width,height = 0 0`、`tkhd width=1920 height=1080`）。
+            // MMR 建解码器时读的是 stsd 里的尺寸，拿到 0 就直接放弃 ——
+            // 表现是「片段 18MB、索引全对、MMR 10 秒跑完但一帧都不出」。
+            // 回填后与常规片源完全一致。
+            fillSampleEntrySize(moov)
+
+            val file = File(cacheDir(context), "clip-${keyOf(item)}.mp4")
+            file.parentFile?.mkdirs()
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.setLength(0L)
+                raf.seek(0L)
+                if (ftypEnd > 0) {
+                    raf.write(head, 0, ftypEnd)
+                } else {
+                    // 兜底 ftyp：majorBrand=isom，compatible=isom/iso2/mp41。
+                    // 24 字节，与常见 MP4 的 ftyp 等价（不含品牌特有约束）。
+                    raf.write(FTYP_FALLBACK)
+                }
+                // **moov 必须写在这里**（曾经漏掉：结果文件只有 ftyp+mdat，
+                // MMR 找不到索引 → 10 秒后判「取帧无画面」，且日志里的
+                // moov 大小是内存字节数，看起来「都正常」，极难发现）。
+                raf.write(moov)
+                // 新 mdat 头（32 位长度足够，前缀只有十几 MB）
+                val mdatHdr = ByteArray(8)
+                writeInt32(mdatHdr, 0, body.size + 8)
+                mdatHdr[4] = 'm'.code.toByte(); mdatHdr[5] = 'd'.code.toByte()
+                mdatHdr[6] = 'a'.code.toByte(); mdatHdr[7] = 't'.code.toByte()
+                raf.write(mdatHdr)
+                raf.write(body)
+            }
+            Log.w(
+                "MPPthumb",
+                "MP4 重排片段 ${file.length() / 1024}KB（ftyp${ftypEnd / 1024}KB" +
+                    "+moov${moov.size / 1024}KB+mdat${body.size / 1024}KB）${item.fileName}",
+            )
+            file
+        }.getOrNull()
+    }
+
+    /**
+     * MP4 的**稀疏本地片段**：保留原文件的全部偏移，只把真正会读到的两段写进本地文件。
+     *
+     * 为什么不重排 moov（[assembleMp4]）：重排要改 stco/co64，一旦改错就会把 mdhd
+     * 等相邻 box 写坏；真机上重排片段 11 个全部「结构正确但取帧无画面」。
+     * 稀疏文件不移动任何字节：
+     *
+     *   - `setLength(原文件大小)` 得到一个同尺寸文件（空洞不占空间）；
+     *   - 顺序读片头 24MB 写在 0 偏移处；
+     *   - 顺序读尾部 4MB，找到 moov 后写在**原偏移**处。
+     *
+     * 于是 MMR 读本地文件：moov 在原来的尾部偏移、stco 指向的片头样本在原来的
+     * 片头偏移，两边都是真实数据，不需要改写任何索引。尾部 moov 里的
+     * `avc1 width/height = 0` 仍是这批 WEB-DL 的坑，就地回填后不变更盒大小。
+     *
+     * 代价是每部片子一次性读约 28MB（成功出图后缓存，不会重复）；
+     * 换来的是不再让 MMR 在 SMB 上做两次远距离随机读、不再 18 秒超时。
+     */
+    private suspend fun buildSparseMp4Clip(
+        context: Context,
+        item: VideoItem,
+        server: SmbServer,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val total = item.sizeBytes.takeIf { it > 0L }
+                ?: return@runCatching null
+            val headLen = minOf(total, MP4_SPARSE_HEAD_BYTES.toLong()).toInt()
+            val head = SmbClient.readRange(server, item.uri, 0L, headLen)
+                ?: return@runCatching null
+            runCatching { readMp4PixelSize(head) }.getOrNull()?.let {
+                mp4SparseSize[keyOf(item)] = it
+            }
+
+            var moovBytes: ByteArray? = null
+            var moovAbs = -1L
+            var moovInHead = false
+            val headMoov = indexOfAscii(head, "moov", 0)
+            if (headMoov >= 4) {
+                val start = headMoov - 4
+                var size = readInt32(head, start).toLong()
+                if (size == 1L) size = readInt64(head, start + 4)
+                if (size in 8..(head.size - start).toLong()) {
+                    moovBytes = head.copyOfRange(start, start + size.toInt())
+                    moovAbs = start.toLong()
+                    moovInHead = true
+                }
+            }
+            if (moovBytes == null) {
+                val tailLen = minOf(total, MP4_TAIL_BYTES.toLong()).toInt()
+                val tailStart = total - tailLen
+                val tail = SmbClient.readRange(server, item.uri, tailStart, tailLen)
+                    ?: return@runCatching null
+                val at = indexOfAscii(tail, "moov", 0)
+                if (at < 4) {
+                    Log.w("MPPthumb", "MP4 稀疏片段：尾部也没找到 moov ${item.fileName}")
+                    return@runCatching null
+                }
+                val start = at - 4
+                var size = readInt32(tail, start).toLong()
+                if (size == 1L) size = readInt64(tail, start + 4)
+                if (size < 8L) return@runCatching null
+                moovAbs = tailStart + start
+                if (start + size <= tail.size) {
+                    moovBytes = tail.copyOfRange(start, start + size.toInt())
+                } else {
+                    // moov 跨出尾部窗口：往前补读缺口，拼回完整 box
+                    val extra = (start + size - tail.size).toLong()
+                    val moreStart = (tailStart - extra).coerceAtLeast(0L)
+                    val moreLen = (tailStart - moreStart).toInt()
+                    val more = if (moreLen > 0) {
+                        SmbClient.readRange(server, item.uri, moreStart, moreLen)
+                            ?: return@runCatching null
+                    } else byteArrayOf()
+                    val merged = ByteArray(more.size + tail.size)
+                    more.copyInto(merged, 0)
+                    tail.copyInto(merged, more.size)
+                    moovAbs = moreStart + start
+                    moovBytes = merged.copyOfRange(
+                        more.size + start,
+                        more.size + start + size.toInt(),
+                    )
+                }
+            }
+            val patched = moovBytes?.copyOf() ?: return@runCatching null
+            // 就地回填宽高：stsd 里的 0 会让 MMR 直接放弃建解码器。
+            fillSampleEntrySize(patched)
+            if (moovInHead) patched.copyInto(head, moovAbs.toInt())
+
+            val file = File(cacheDir(context), "sparse-${keyOf(item)}.mp4")
+            file.parentFile?.mkdirs()
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.setLength(0L)
+                // moov 就在片头时**不要**造 GB 级空洞文件：真机实测 MMR 会挂在
+                // 3GB 文件的取帧上（8 秒仍无结果）；直接从头部截一段就行。
+                if (!moovInHead) raf.setLength(total)
+                raf.seek(0L)
+                raf.write(head)
+                if (!moovInHead) {
+                    raf.seek(moovAbs)
+                    raf.write(patched)
+                }
+            }
+            Log.w(
+                "MPPthumb",
+                "MP4 ${if (moovInHead) "头部片段" else "稀疏片段"} " +
+                    "${head.size / 1024}KB 片头 + ${patched.size / 1024}KB moov@$moovAbs" +
+                    " / 原长 ${total / (1024 * 1024)}MB ${item.fileName}",
+            )
+            file
+        }.getOrNull()
+    }
+
+    /**
+     * 把 `tkhd` 的宽高回填到视频 SampleEntry（`avc1` / `hvc1` / `hev1` / `av01` / `vp09`）。
+     *
+     * 有些 WEB-DL 压制出来的 mp4 只在 `tkhd` 写显示尺寸，`stsd` 里的
+     * VisualSampleEntry 宽高是 0。MediaExtractor/MMR 建解码器时读 stsd 尺寸，
+     * 拿到 0 就判定无效、直接放弃解析（本机实测：重排片段结构完全正确、
+     * stco 偏移全部落在 mdat 内、stss 首帧就是关键帧，但仍「取帧无画面」）。
+     *
+     * VisualSampleEntry 布局（相对 box 起点）：
+     *   box header(8) reserved(6) dataRefIndex(2) preDefined(2) reserved(2)
+     *   preDefined[3](12) → 然后是 width(2) height(2)
+     */
+    private fun fillSampleEntrySize(moov: ByteArray) {
+        // **必须从 stsd 里找**：直接 `indexOfAscii("avc1")` 会在 ftyp 的品牌串
+        // （`mp41` 之类的组合）或其它 box 的字节里撞到假匹配 —— 离线核对时
+        // 就是这样读到 `avc1 box size=1769172786`（垃圾值），误判成「宽高全是 0」。
+        val stsd = indexOfAscii(moov, "stsd", 0)
+        if (stsd < 0) return
+        for (tag in listOf("avc1", "hvc1", "hev1", "av01", "vp09", "mp4v")) {
+            val at = indexOfAscii(moov, tag, stsd)
+            if (at < 4) continue
+            val boxAt = at - 4
+            val boxSize = readInt32(moov, boxAt)
+            if (boxSize !in 16..moov.size) continue
+            val whAt = boxAt + 8 + 6 + 2 + 2 + 2 + 12
+            if (whAt + 4 > boxAt + boxSize) continue
+            val w = readInt16(moov, whAt)
+            val h = readInt16(moov, whAt + 2)
+            if (w > 0 && h > 0) continue // 已经是正常值，不动
+            val size = nearestTkhdSize(moov, boxAt)
+            if (size != null) {
+                writeInt16(moov, whAt, size.first)
+                writeInt16(moov, whAt + 2, size.second)
+                Log.w("MPPthumb", "回填 $tag 尺寸 ${size.first}x${size.second}")
+            }
+        }
+    }
+
+    /** 找 [beforeAt] 之前最近的 tkhd，读出它的显示宽高（16.16 定点，取高 16 位） */
+    private fun nearestTkhdSize(moov: ByteArray, beforeAt: Int): Pair<Int, Int>? {
+        var best = -1
+        var from = 0
+        var guard = 0
+        while (guard++ < 16) {
+            val at = indexOfAscii(moov, "tkhd", from)
+            if (at < 0 || at >= beforeAt) break
+            best = at
+            from = at + 4
+        }
+        if (best < 4) return null
+        val ver = moov[best + 4].toInt() and 0xFF
+        val off = best + 4 + 4 +
+            if (ver == 1) 8 + 8 + 4 + 4 + 8 else 4 + 4 + 4 + 4 + 4
+        val whAt = off + 8 + 2 + 2 + 2 + 2 + 36
+        if (whAt + 8 > moov.size) return null
+        val w = readInt32(moov, whAt) shr 16
+        val h = readInt32(moov, whAt + 4) shr 16
+        return if (w > 0 && h > 0) w to h else null
+    }
+
+    private fun readInt16(buf: ByteArray, at: Int): Int {
+        if (at + 2 > buf.size) return 0
+        return ((buf[at].toInt() and 0xFF) shl 8) or (buf[at + 1].toInt() and 0xFF)
+    }
+
+    private fun writeInt16(buf: ByteArray, at: Int, value: Int) {
+        if (at + 2 > buf.size) return
+        buf[at] = (value shr 8).toByte()
+        buf[at + 1] = value.toByte()
+    }
+
+    /**
+     * 把 moov 里落在 [from, to) 范围内的 stco/co64 项整体平移 [delta]。
+     *
+     * **只改一次性命中的第一个** box，且严格按 boxSize 校验后**整段**改完再退出 ——
+     * 早先版本用「改完继续找下一个 stco」，`from2 = boxAt + boxSize` 一旦因为
+     * boxSize 是坏值而落在 moov 中间，后面的 `indexOfAscii` 就会在其它 box
+     * （mdhd 的 timescale 字段里恰好含 "stco" 字节序列的情况）上再"找到"一个
+     * 假 stco，把 mdhd 的 timescale/duration 整段写坏 ——
+     * 离线核对确认：重排后的片段 `mdhd timescale=251524800`（正常应为 90000），
+     * 于是 MMR 按错误时间轴取帧，一帧都不出。
+     */
+    private fun rewriteChunkOffsets(moov: ByteArray, from: Long, to: Long, delta: Long) {
+        for (tag in listOf("stco", "co64")) {
+            var from2 = 0
+            var guard = 0
+            while (guard++ < 8) {
+                val at = indexOfAscii(moov, tag, from2)
+                if (at < 4) break
+                val boxAt = at - 4
+                val boxSize = readInt32(moov, boxAt)
+                // 严格校验：boxSize 必须覆盖到「计数 + 全部条目」的末尾，
+                // 且不能越过整个 moov
+                val is64 = tag == "co64"
+                val countAt = at + 8
+                if (countAt + 4 > moov.size) break
+                val count = readInt32(moov, countAt)
+                val entryAt = countAt + 4
+                val entrySize = if (is64) 8 else 4
+                val needEnd = entryAt + count.toLong() * entrySize
+                if (count < 0 || needEnd > moov.size || boxSize !in 16..moov.size ||
+                    boxAt + boxSize < needEnd
+                ) {
+                    // 不像一个真实的 stco/co64（可能是别的 box 里的字节巧合）：
+                    // 跳过，且**不要**用 boxSize 推进（那个值本身不可信）
+                    from2 = at + 4
+                    continue
+                }
+                for (i in 0 until count) {
+                    val p = entryAt + i * entrySize
+                    if (p + entrySize > moov.size) break
+                    val v = if (is64) readInt64(moov, p) else readInt32(moov, p).toLong()
+                    if (v in from until to) {
+                        val nv = v - delta
+                        if (nv >= 0) {
+                            if (is64) writeInt64(moov, p, nv) else writeInt32(moov, p, nv.toInt())
+                        }
+                    }
+                }
+                // 这一个 box 已经完整处理完，继续找同一 moov 里的下一个（每个 trak 一个）
+                from2 = boxAt + boxSize
+            }
+        }
+    }
+
+    private fun readInt64(buf: ByteArray, at: Int): Long {
+        if (at + 8 > buf.size) return 0L
+        var v = 0L
+        for (i in 0 until 8) v = (v shl 8) or (buf[at + i].toLong() and 0xFF)
+        return v
+    }
+
+    private fun writeInt32(buf: ByteArray, at: Int, value: Int) {
+        if (at + 4 > buf.size) return
+        buf[at] = (value shr 24).toByte()
+        buf[at + 1] = (value shr 16).toByte()
+        buf[at + 2] = (value shr 8).toByte()
+        buf[at + 3] = value.toByte()
+    }
+
+    private fun writeInt64(buf: ByteArray, at: Int, value: Long) {
+        if (at + 8 > buf.size) return
+        for (i in 0 until 8) buf[at + i] = (value shr (56 - i * 8)).toByte()
+    }
+
+    /** 兜底 ftyp box（原文件头部找不到 ftyp 时用）：isom / iso2 / mp41 三品牌 */
+    private val FTYP_FALLBACK = byteArrayOf(
+        0x00, 0x00, 0x00, 0x18, // size = 24
+        'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+        0x69, 0x73, 0x6F, 0x6D, // major_brand = "isom"
+        0x00, 0x00, 0x02, 0x00, // minor_version = 512
+        0x69, 0x73, 0x6F, 0x6D, // "isom"
+        0x69, 0x73, 0x6F, 0x32, // "iso2"
+        0x6D, 0x70, 0x34, 0x31, // "mp41"
+    )
+
+    /** MP4 尾部读取量：覆盖 moov（1080p 索引通常 < 2MB） */
+    private const val MP4_TAIL_BYTES = 4 * 1024 * 1024
+
+    /** MP4 片段头部读取量：ftyp + moov + 可选的 mdat 起始覆盖 */
+    private const val MP4_HEAD_BYTES = 8 * 1024 * 1024
+
+    /** MP4 片段数据段长度：覆盖片头十几秒画面 */
+    private const val MP4_CLIP_BYTES = 16 * 1024 * 1024
+
+    /**
+     * 稀疏片段的片头读取量（24MB）。
+     *
+     * 1080p WEB-DL 约 1~2MB/s，24MB 覆盖前 12~24 秒；取帧点在 3~13 秒，
+     * 全部落在真实写入的区间内。文件本身按原大小 setLength，空洞不占磁盘。
+     */
+    private const val MP4_SPARSE_HEAD_BYTES = 24 * 1024 * 1024
+
+    private suspend fun probeRemoteSize(
+        context: Context,
+        item: VideoItem,
+    ): Pair<Int, Int>? {
+        // 服务器上下文从全局容器取：详情页只需要一个条目，没必要把 ServerRepo
+        // 沿着六七层 UI 调用链传下来（那些页面本来也都在用它）。
+        val srv = runCatching { Graph.servers.byId(item.serverId) }.getOrNull() ?: return null
+        val ext = Formats.extensionOf(item.fileName).lowercase()
+        val ebml = ext == "mkv" || ext == "webm"
+        val mp4 = ext == "mp4" || ext == "mov" || ext == "m4v"
+        if (!ebml && !mp4) return null
+        val head = withContext(Dispatchers.IO) {
+            SmbClient.readRange(srv, item.uri, 0L, 256 * 1024)
+        } ?: return null
+        val size = when {
+            ebml -> readMkvPixelSize(head)
+            else -> readMp4PixelSize(head)
+        } ?: return null
+        rememberSize(context, item, size.first, size.second)
+        return size
+    }
+
+    /**
+     * 从 MP4 / MOV 的字节里读 `tkhd` 里的显示宽高。
+     *
+     * tkhd 的 width/height 是「最后 8 个字节」，按 16.16 定点数存
+     * （前 2 字节整数部分、后 2 字节小数部分）。box 长度要跳过 version 差异：
+     *   v0：version/flags(4) creation(4) mod(4) trackId(4) reserved(4) duration(4)
+     *   v1：version/flags(4) creation(8) mod(8) trackId(4) reserved(4) duration(8)
+     * 之后是 reserved(8) layer(2) altGroup(2) volume(2) reserved(2) matrix(36)，
+     * 再往后 8 字节就是 width/height。
+     */
+    private fun readMp4PixelSize(bytes: ByteArray): Pair<Int, Int>? {
+        var from = 0
+        var guard = 0
+        while (guard++ < 8) {
+            val tkhd = indexOfAscii(bytes, "tkhd", from)
+            if (tkhd < 0) return null
+            val d = tkhd + 4
+            if (d + 4 > bytes.size) return null
+            val version = bytes[d].toInt() and 0xFF
+            // version/flags 之后到 width 之间的固定长度
+            val toSize = if (version == 1) 4 + 8 + 8 + 4 + 4 + 8 + 8 + 2 + 2 + 2 + 2 + 36 else
+                4 + 4 + 4 + 4 + 4 + 4 + 8 + 2 + 2 + 2 + 2 + 36
+            val at = d + toSize
+            if (at + 8 <= bytes.size) {
+                val wRaw = readInt32(bytes, at)
+                val hRaw = readInt32(bytes, at + 4)
+                // 16.16 定点：取高 16 位就是像素数
+                val w = wRaw shr 16
+                val h = hRaw shr 16
+                // tkhd 里非视频轨（音频/字幕）宽高是 0，跳过继续找下一个
+                if (w > 0 && h > 0 && w <= 32768 && h <= 32768) return w to h
+            }
+            from = tkhd + 4
+        }
+        return null
+    }
+
+    private fun readInt32(buf: ByteArray, at: Int): Int {
+        if (at + 4 > buf.size) return 0
+        return ((buf[at].toInt() and 0xFF) shl 24) or
+            ((buf[at + 1].toInt() and 0xFF) shl 16) or
+            ((buf[at + 2].toInt() and 0xFF) shl 8) or
+            (buf[at + 3].toInt() and 0xFF)
+    }
+
+    /**
      * 进入播放页之前，把本地视频的宽高补齐。
      *
      * 为什么要这一步：方向必须在**进页面之前**就定好，否则转场已经按上一条的比例跑完，
@@ -667,6 +1506,17 @@ object Thumbnails {
      * 用户第一次进目录时网络抖动/超时被判死，之后再进同一个文件夹也不会重试 ——
      * 表现就是「第一次没生成，以后永远没有缩略图」。进目录时把这一批的判定清掉，
      * 每进一次最多重跑一次，失败也不会滚雪球（并发与超时仍受原策略约束）。
+     *
+     * **本地条目也要救**（2026-12-09 补齐）。此前这里只有 `SMB` 才清理，本地被
+     * `continue` 跳过 —— 而本地恰恰是最容易「第一次没图」的一类：
+     *
+     *  - 刚录完 / 刚从电脑拷进来的文件，媒体库还没来得及给它出图，首轮必然失败；
+     *  - 失败两次就落 `.nothumb3`，有效期一周，期间进多少次目录都只剩图标。
+     *
+     * 但本地不能像网络一样无条件清：本地文件不会「网络抖动」，失败多意味着文件本身
+     * 有问题（解码器不支持、权限不足）。每次进目录都全量重抽一批坏文件，会把 IO 占满。
+     * 所以只救「**刚失败不久**」的那批 —— 也就是「媒体库还没准备好」这个真实场景；
+     * 已经判死超过 [LOCAL_RESCUE_WINDOW_MS] 的仍然保留，避免无意义的重扫。
      */
     fun allowRetry(context: Context, items: Collection<VideoItem>) {
         var cleared = false
@@ -676,8 +1526,21 @@ object Thumbnails {
         //     一次 stat + 一次系统调用，上百条就是上百次 syscall）。
         // 现在：每条只算一次 key，并**先判存在再删**；只有真的删掉了才算 cleared。
         items.forEach { item ->
-            if (item.source != MediaSource.SMB) return@forEach
             val key = keyOf(item)
+            if (item.source == MediaSource.LOCAL) {
+                // 只救「近期失败」的：标记越新，越可能是媒体库尚未出图或一次偶发解码失败。
+                val mark = File(cacheDir(context), "$key.nothumb3")
+                if (!mark.exists()) return@forEach
+                val age = System.currentTimeMillis() - mark.lastModified()
+                if (age > LOCAL_RESCUE_WINDOW_MS) return@forEach
+                if (runCatching { mark.delete() }.getOrDefault(false)) {
+                    unsupported.remove(item.id)
+                    failCounts.remove(key)
+                    retryCounts.remove(key)
+                    cleared = true
+                }
+                return@forEach
+            }
             var had = false
             if (unsupported.remove(item.id)) had = true
             if (failCounts.remove(key) != null) had = true
@@ -934,6 +1797,24 @@ object Thumbnails {
         if (items.isEmpty()) return
         val app = context.applicationContext
         prefetchJob?.cancel()
+        // **进目录即重置这批条目的重试额度**（2026-12-10）。
+        //
+        // `retryCounts` 原来只在「抽帧成功」或「用户手动清缓存」时清零，
+        // 于是上一轮浏览里耗掉的额度会一直留着：某个片子在上次因为 NAS 慢而
+        // 六次超时，这次进目录额度已经是满的，`scheduleQuietRetry` 立刻判定
+        // 「已达上限」不再叫醒 —— 用户感受就是「这个片子以前有过图，
+        // 现在再看就永远空着」。而目录本身已经换了内容、网络条件也可能变了。
+        //
+        // 语义上「重新进目录」就是「重新开始一轮」，额度应当归零。
+        // 只清这一批实际可见的条目，不动别的目录的记录。
+        for (item in items) {
+            val k = keyOf(item)
+            retryCounts.remove(k)
+            // **冷却不在这里解除**：`thumbCooldownUntil` 是「本轮全路径都失败」的
+            // 保护（10 分钟），它防的是「反复重试把 NAS 打爆」。用户重进目录不等于
+            // 故障已恢复，贸然解除会让刚失败的片子立刻再压一轮。
+            // 冷却自己的到期唤醒逻辑仍在（见 `load` 开头），到点会自然重试。
+        }
         prefetchJob = workScope.launch {
             // **时长先干**：进目录的第一件事，不是等缩略图。
             //
@@ -963,9 +1844,17 @@ object Thumbnails {
                 // 许可被可见卡片占着：这一张先跳过，不排队、不等待
                 if (!remoteSemaphore.tryAcquire()) continue
                 try {
-                    val frame = withTimeoutOrNull(15_000L) {
-                        runCatching { extract(app, item, server) }.getOrNull()
-                    }
+                    // 与 `extractOutcome` 同样的「超时 + 中断」处理（2026-12-10）。
+                    //
+                    // 这里的 `withTimeoutOrNull` 原来只让协程不再等，`extract` 里
+                    // 阻塞的 SMB 读照旧跑在 IO 线程上；许可虽然 finally 还回去了，
+                    // 但那条读还占着句柄锁，后续请求全在 `tryLock` 上排队 ——
+                    // 预热链于是变成「越跑越慢、最后完全不新增」。加看守线程才真正打断。
+                    val frame = withExtractTimeout(
+                        timeoutMs = 15_000L,
+                        label = item.fileName,
+                        registerKey = item.uri,
+                    ) { extract(app, item, server) }
                     if (frame != null) {
                         memory.put(key, frame)
                         primeArtwork(app, item, frame)
@@ -1014,7 +1903,25 @@ object Thumbnails {
             val maxWidth = if (remote) MAX_WIDTH_REMOTE else MAX_WIDTH_LOCAL
             memory.get(key)?.let { return@withContext it }
             thumbCooldownUntil[item.id]?.let { until ->
-                if (System.currentTimeMillis() < until) return@withContext null
+                if (System.currentTimeMillis() < until) {
+                    // **不能静默返回**（2026-12-09 修复）。
+                    //
+                    // 冷却由「网络抽帧全路径失败」设置（10 分钟），命中时原来直接 return null，
+                    // 既不叫醒卡片也不排重试。而卡片拿到 null 后是在
+                    // `while (bitmap == null) { 等版本号变化 }` 里等 —— 冷却期内没有任何
+                    // 抽帧在跑，版本号不会动，卡片就静默挂到冷却结束，用户看到的就是
+                    // 「这个视频第一次没生成，以后一直没有图」。
+                    //
+                    // 现在排一次「到冷却结束」的定向唤醒：到点让这张卡重新 load，
+                    // 冷却已过期、正常进入抽帧。只叫醒这一张，不影响整屏。
+                    workScope.launch {
+                        kotlinx.coroutines.delay((until - System.currentTimeMillis()).coerceIn(0L, 10L * 60 * 1000))
+                        bumpItem(item)
+                    }
+                    return@withContext null
+                } else {
+                    thumbCooldownUntil.remove(item.id)
+                }
             }
             loadSlow(appContext, item, server, key, remote, maxWidth)
         }
@@ -1144,13 +2051,17 @@ object Thumbnails {
         // ------------------------------------------------------------------
         // 以下是「必须现生成」的冷路径：取系统缩略图、向 NAS 抽帧、压缩落盘。
         //
-        // 转场期间（[localPaused]）先不做这些，让滑入动画只用组合与位图绘制，
+        // 转场期间（[generationPaused]）先不做这些，让滑入动画只用组合与位图绘制，
         // 避免十几张卡同时分配/压缩把帧率压下去；转场结束后 resumeLocalThumbs()
         // 会自增版本号，没有图的卡片自行重试。
         // 缓存命中已在上面直接返回，所以「第二次以后进同一个文件夹」不受这里影响。
+        //
+        // **网络条目同样挡在这里**（2026-12-09）：网络抽帧单张要读 4MB 再做 4K 解码，
+        // 比本地系统图重一个量级。原来只挡本地，进网络大目录时二十多张卡一边转场
+        // 一边生图，实测卡顿率 31~38%、90 分位 850ms。理由详见 [generationPaused]。
         // ------------------------------------------------------------------
-        if (!remote && localPaused) {
-            Log.d(TAG, "转场中，暂缓生成本地缩略图 ${item.title}")
+        if (generationPaused) {
+            Log.d(TAG, "转场中，暂缓生成缩略图 ${item.title} src=${item.source}")
             return null
         }
 
@@ -1345,12 +2256,16 @@ object Thumbnails {
                 } else if (outcome != null) {
                     // 真的跑完却没画面：连续两次才判「取不出画面」
                     recordFailure(context.applicationContext, item)
-                    // 关键：失败后也要叫醒等待中的卡片。卡片的 4s 预算超时后会进入
-                    // while(bitmap==null) 等 thumbVersion，而 thumbVersion 原来只在
-                    // 「抽帧成功」时自增 —— 一批视频全超时（大文件 10bit x265 在弱 Wi-Fi
-                    // 下 smbj 15s 超时）时没有任何事件唤醒它们，整屏就永久停在占位图标，
-                    // 这正是「沉默的荣耀 / Long.Vacation 出图不全」的真正原因。
-                    // 走 scheduleQuietRetry（带次数上限 + 退避），不会无限重试。
+                    // 关键：失败后也要叫醒等待中的卡片。卡片的预算超时后会进入
+                    // 「等版本号」的状态，而全局版本原来只在成功时自增 —— 一批视频
+                    // 全超时（大文件 10bit x265 在弱 Wi-Fi 下 smbj 超时）时没有任何
+                    // 事件唤醒它们，整屏就永久停在占位图标。
+                    //
+                    // **重试要换档**（2026-12-09）：同一档位重试必然抽到同一张图。
+                    // 片头广告卡/黑场被落盘判据拦下后，如果原地重试，下一轮还是同一张，
+                    // 永远出不来 —— 这正是「第一次没生成，以后再也没有」的另一条链路。
+                    // 每次重试往后换一档时间点（30s × 档位），几轮下来就能跨过片头。
+                    advanceVariant(key)
                     scheduleQuietRetry(context.applicationContext, item)
                 } else {
                     // 超时：这一轮不算数，下次滚到再试
@@ -1400,9 +2315,23 @@ object Thumbnails {
     }
 
     /**
-     * 抽帧结果包装：用来区分「抽帧跑完但确实取不到画面」和「抽帧被内部超时打断」。
-     * 后者只是这一轮没等到，绝不能落成「该视频永远没有缩略图」的标记。
+     * 抽帧超时的**中断看守**。
+     *
+     * 为什么需要它：`withTimeoutOrNull` 只让协程「不再等」，打不断里面阻塞的 SMB 读。
+     * 而超时是在**同一个线程**上恢复的，没法在那个线程上「自己打断自己」。
+     * 所以用一个独立调度线程，到点直接 `Thread.interrupt()` 真正把阻塞读拽出来。
+     *
+     * 单线程足够：每个任务只做一次 `interrupt()`，没有 IO、没有等待。
+     * 绝不能放进 `Dispatchers.IO` —— 那里的线程正被卡住的读占着。
      */
+    private object InterruptGuard {
+        val SCHED: java.util.concurrent.ScheduledThreadPoolExecutor by lazy {
+            java.util.concurrent.ScheduledThreadPoolExecutor(1, { r ->
+                Thread(r, "thumb-interruptor").apply { isDaemon = true }
+            }).apply { removeOnCancelPolicy = true }
+        }
+    }
+
     private class Outcome(val frame: Bitmap?)
 
     /**
@@ -1422,16 +2351,117 @@ object Thumbnails {
         // 表现就是「越往后越没有缩略图」，而且一次能空掉六七张。
         val permit = if (remote) remoteSemaphore else localSemaphore
         return permit.withPermit {
-            withTimeoutOrNull(if (remote) 30_000L else 10_000L) {
+            // **必须 runInterruptible，不能只 withTimeoutOrNull**（2026-12-10 关键修复）。
+            //
+            // `withTimeoutOrNull` 只是「不再等这个协程」，它**打不断**里面阻塞的
+            // SMB 读：协程被取消后 `withPermit` 的 finally 立刻把许可还回去，
+            // 可线程还卡在 `reader.read()` 上（smbj 的 soTimeout 是 60 秒）。
+            //
+            // 于是许可数字看着完全正常（`remoteSemaphore=2`），实际却有 N 个线程
+            // 都在读、都堵在同一把 `synchronized(handle.lock)` 上 —— 抽帧队列越跑
+            // 越堵，表现就是「生几个图之后不再新增」，最后把连接池拖死、连目录都
+            // 打不开（用户必须退出重进才恢复）。
+            //
+            // `runInterruptible` 打不断 suspend 函数（它要求 block 是普通 lambda），
+            // 所以统一走 [withExtractTimeout]：限时 + 到点由独立线程中断执行线程。
+            // **网络 30 → 45 秒**（2026-12-10 全链路复查）。
+            //
+            // 这条链的最坏耗时现在是：
+            //   ① 读片段（4~80MB，爬坡 + 机械盘寻道，看门狗上限 20 秒）
+            //   ② 解复用收集样本（墙钟保险丝 3 秒）
+            //   ③ 多帧解码（runOnLooperThread 等 16 秒）
+            // 三项相加能到 39 秒，而原来是 30 秒 —— 也就是说「读得慢一点」
+            // 叠加「解码慢一点」必被这一层砍掉，前面的修复全白做。
+            // **45 → 60 秒**：MP4 走完整数据源这最后一条兜底路径最多 38 秒等待，
+            // 加上前置的 sidecar 探测、时长读取与收尾，45 秒会被频繁顶掉。
+            // 60 秒只在「其余所有路径都没出图」时才会走满，常见场景仍是几百毫秒。
+            return withExtractTimeout(
+                timeoutMs = if (remote) 60_000L else 10_000L,
+                label = item.fileName,
+                registerKey = if (remote) item.uri else null,
+            ) { Outcome(extract(context, item, server)) }
+        }
+    }
+
+    /**
+     * 限时执行 [block]，**超时后真正中断执行线程**。
+     *
+     * ## 为什么不能用裸 `withTimeoutOrNull`
+     *
+     * `withTimeoutOrNull` 只让协程「不再等」，它**打不断**里面阻塞的 SMB 读
+     * （smbj 的 soTimeout 是 60 秒）。协程被取消后 `withPermit` 的 finally
+     * 立刻把许可还回去，可线程还卡在 `reader.read()` 上、句柄锁还没放。
+     *
+     * 于是许可数字看着完全正常，实际却有 N 个线程都在读、都堵在同一把句柄锁上 ——
+     * 抽帧队列越跑越堵（「生几个图之后不再新增」），最终把连接池拖死
+     * （「SMB 卡死、进不去共享、退出刷新才恢复」）。
+     *
+     * ## 为什么中断要交给独立线程
+     *
+     * `withTimeoutOrNull` 超时是在**同一个线程**上恢复执行的，所以在 finally 里
+     * 「自己打断自己」既判不出来也没意义。必须由 [InterruptGuard] 的看守线程去中断。
+     *
+     * @param label 日志用的文件名
+     * @param registerKey 非空则登记进 [WORKERS]，供 `cancelPendingThumbs()` 主动打断
+     */
+    private suspend fun <T> withExtractTimeout(
+        timeoutMs: Long,
+        label: String,
+        registerKey: String? = null,
+        block: suspend () -> T,
+    ): T? {
+        val workerThread = java.util.concurrent.atomic.AtomicReference<Thread>()
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val guard = InterruptGuard.SCHED.schedule({
+            if (!done.get()) {
+                workerThread.get()?.let {
+                    Log.w(TAG, "抽帧超时，中断执行线程 $label")
+                    it.interrupt()
+                }
+            }
+        }, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        try {
+            return withTimeoutOrNull(timeoutMs) {
+                val me = Thread.currentThread()
+                workerThread.set(me)
+                if (registerKey != null) WORKERS[registerKey] = me
                 try {
-                    Outcome(extract(context, item, server))
+                    block()
                 } catch (io: java.io.IOException) {
-                    // 网络抖动 / 会话超时：这一轮不算数，交给自动重试
-                    Log.d(TAG, "网络异常，本轮不计失败：${io.message}")
+                    // 网络抖动 / 会话超时 / 句柄被看门狗回收：这一轮不算数，交给自动重试
+                    Log.d(TAG, "网络异常，本轮不计失败：$label ${io.message}")
+                    null
+                } catch (ie: InterruptedException) {
+                    // 被看守线程中断：不计失败，下次滚到再试。
+                    // 清掉中断位，免得污染线程池里排着的下一个任务。
+                    Thread.interrupted()
+                    Log.d(TAG, "抽帧被中断，本轮不计失败：$label")
                     null
                 }
             }
+        } finally {
+            done.set(true)
+            guard.cancel(false)
+            if (registerKey != null) WORKERS.remove(registerKey)
+            // 即使正常完成也要清中断位：防止看守线程在取消的边界上刚好打断
+            Thread.interrupted()
         }
+    }
+
+    /**
+     * 自动换到下一档取帧时间点。
+     *
+     * 用于「抽到的是黑场/广告卡」这种**可救**的失败：同一档时间点再取还是同一张，
+     * 必须换档才会换到正片。与用户手动「重置缩略图」共用同一套档位（0..5 循环），
+     * 所以自动换档走完一轮也会回到自动档，不会永久偏移。
+     *
+     * 换档后要清掉内存里的「已判死」结论，否则下一轮 load 会在入口就被挡住。
+     */
+    private fun advanceVariant(key: String) {
+        variants[key] = ((variants[key] ?: 0) + 1) % VARIANT_COUNT
+        // 只换内存里的档位。失败计数与判死标记由调用方决定是否清理 ——
+        // 这里不能顺手清，否则「文件真的取不出画面」也会被无限重试。
+        Log.d(TAG, "自动换档至 ${variants[key]}")
     }
 
     /** 真正抽帧：SMB 只读片头一小段，其余交给 MediaMetadataRetriever */
@@ -1452,7 +2482,32 @@ object Thumbnails {
                 try {
                     when (item.source) {
                         MediaSource.SMB -> {
-                            val srv = server ?: return@run null
+                            // **server 没传进来时按 uri 兜底解析**（2026-12-10 真机）。
+                            //
+                            // 真机日志里有一半条目 `失败 0ms`：卡的就是这一句
+                            // `server ?: return null`。原因是卡片侧用
+                            // `forSmbItemWithin(serverId, uri, folderKey)` 做归属校验，
+                            // 而历史/列表里存在 folderKey 或 serverId 与当前配置对不上的
+                            // 旧快照 —— 校验返回 null，抽帧就 0 毫秒判死，连一次读都不发。
+                            // 用户看到的是「有些目录一张图都没有」，且重进目录也没用。
+                            //
+                            // 这里退一步：只要 uri 本身能解析出 host+share，就按它连。
+                            // 归属校验的目的是拦「网络位置已被移除」的条目，而那种情况下
+                            // uri 里的 host 也已经不存在了 —— [forSmbItem] 同样会返回 null，
+                            // 拦截语义不变，但能让「配置只是改过目录」的条目恢复正常。
+                            val srv: SmbServer = server
+                                ?: Graph.servers.forSmbItem(item.serverId, item.uri)
+                                ?: return@run run {
+                                    // 归属解析失败时留一条明确日志：这种情况以前是
+                                    // `server ?: return null` 静默返回，日志只留一个
+                                    // 「失败 0ms」，根本看不出是「服务器没匹配上」。
+                                    Log.w(
+                                        "MPPthumb",
+                                        "服务器未匹配（serverId=${item.serverId} " +
+                                            "uri=${item.uri.take(60)}）${item.title}",
+                                    )
+                                    null
+                                }
                             val tDs = System.currentTimeMillis()
                             // 按容器分策略，两条路各打各的强项：
                             //
@@ -1470,9 +2525,21 @@ object Thumbnails {
                             // 演职员表/白闪黑场（对照 MX 的剧情画面取法）。自动档与手动换图档
                             // 都走 Cues —— 手动档只是把目标点往后推 30s×档位。
                             val cue = if (ebml) {
-                                runCatching {
+                                // **IOException 必须放行**（2026-12-10）。
+                                // `findCueNear` 内部要靠 `readRange` 读 Cues，而
+                                // `readRange` 现在把「建连失败/读超时」抛成 IOException
+                                // （见那边的说明）。这里是整条链路上最容易把
+                                // IOException 吞回 null 的地方 —— 一旦吞了，上层
+                                // `extractOutcome` 就收不到 IO 异常、会把这一轮
+                                // 当成「真的没画面」，连续两次就判死该文件，
+                                // 缩略图永久不再生成。所以只吞「解析类」异常。
+                                try {
                                     findCueNear(srv, item.uri, item.sizeBytes, cuesTargetMs(item, variant))
-                                }.getOrNull()
+                                } catch (io: java.io.IOException) {
+                                    throw io
+                                } catch (t: Throwable) {
+                                    null
+                                }
                             } else {
                                 null
                             }
@@ -1501,13 +2568,35 @@ object Thumbnails {
                                         "elapsed=${System.currentTimeMillis() - tDs}ms",
                                 )
                                 if (clip != null) {
-                                    MkvClipDecoder.diag = { line ->
-                                        Log.w("MPPclip", line)
-                                        runCatching {
-                                            synchronized(this@Thumbnails) {
-                                                File(cacheDir(context), "probe.log").appendText("$line\n")
-                                            }
+                                    // **诊断回调必须默认关闭**（2026-12-10 真机修复）。
+                                    //
+                                    // 原来无条件 `Log.w` + **每条都 appendText 写磁盘**：
+                                    // `TrackCollector` 对每个样本会打 `sampleData` 与
+                                    // `metadata` 两条，360 个样本就是 **720 条**，每条都
+                                    // 做一次完整的 open/write/close。
+                                    //
+                                    // 真机后果（我在平板上实测复现）：
+                                    //  · `HeapTaskDaemon` **96~100% CPU**，sticky/non sticky GC
+                                    //    每 8~30ms 交替触发，堆被撑到 143MB（其中 96MB 空闲），
+                                    //    `WaitForGcToComplete blocked Alloc` 单次 27~35ms；
+                                    //  · 解码线程被自己的日志 + 磁盘写入拖到 7 秒超时，
+                                    //    日志里反复出现「解码线程超时未返回 / 多帧补救无画面」；
+                                    //  · 主线程抢不到 CPU，用户看到的就是「生图后整机卡，
+                                    //    必须重启」。
+                                    //
+                                    // 现在默认只保留**结果级**日志（成功/失败/耗时各一条），
+                                    // 逐帧明细仅在 `Thumbnails.diagEnabled` 打开时才输出。
+                                    // setprop 通道（见 diagEnabled 注释）：每次进到这个
+                                    // 分支都读一次，开销是一次 getprop 进程（~5ms），
+                                    // 只在「真的要抽帧」时发生，不影响滚动。
+                                    refreshDiagFlag()
+                                    if (diagEnabled) {
+                                        MkvClipDecoder.diag = { line ->
+                                            Log.w("MPPclip", line)
+                                            appendProbeLog(context, line)
                                         }
+                                    } else {
+                                        MkvClipDecoder.diag = null
                                     }
                                     try {
                                         // **多帧连续解码：改为「取帧器判废之后的补救」**（2026-12-06 修正）。
@@ -1526,13 +2615,46 @@ object Thumbnails {
                                         // 这样快的路径不受影响，慢的补救只在必要时发生。
                                         suspend fun tryMultiFrame(): android.graphics.Bitmap? {
                                             if (!clipDecodeAllowed()) return null
-                                            return withTimeoutOrNull(12_000L) {
+                                            // **熔断器只记解码器自身的健康度**（2026-12-10 真机修正）。
+                                            //
+                                            // 原来这里没有任何记账：成败都静默。而记账点错挂在
+                                            // retrieveViaSource（MMR 走网络数据源，7s 预算）的失败上 ——
+                                            // 代码注释自己写着「4K H.265 实测 7 秒只走到 1.3MB」，
+                                            // 也就是说 4K 文件的 viaSource **注定超时**，三次就把
+                                            // 熔断器点着，随后 2 分钟里真正的 MediaCodec 补救
+                                            // 全在 clipDecodeAllowed() 处被跳过；冷却一过又是
+                                            // 三次 viaSource 超时……恶性循环，解码器从头到尾
+                                            // 没得到过一次机会（真机日志证实：整轮测试
+                                            // 「多帧补救无画面」全部与「片段取帧无画面」同毫秒
+                                            // 出现，即补救 0ms 就被熔断跳过了）。
+                                            //
+                                            // 现在把口径修正为：
+                                            //   · 出帧（哪怕画面被判废）→ 解码器健康，清零连败；
+                                            //   · 真跑了但 12s 一帧不出 / 抛异常 → 记一次连败；
+                                            //   · 被熔断跳过 → 不记账（避免冷却自我延续）。
+                                            // **12 → 20 秒**（2026-12-10 修预算错配）。
+                                            // 里面的解析要先读到第一个关键帧（12MB 片段、
+                                            // 4K x265 大 GOP 时前导可能上百帧），再解码 5.5 秒，
+                                            // 12 秒只够解析、解码必然被砍 —— 真机日志里
+                                            // 「多帧补救无画面 14000ms」全部顶在 14 秒附近。
+                                            val bmp = withTimeoutOrNull(20_000L) {
                                                 withContext(Dispatchers.IO) {
-                                                    MkvClipDecoder.decodeClipBest(
-                                                        clip.file, maxWidth, MULTI_FRAME_FRACTIONS,
-                                                    ) { bmp -> frameScore(bmp) }
+                                                    runCatching {
+                                                        MkvClipDecoder.decodeClipBest(
+                                                            clip.file, maxWidth, MULTI_FRAME_FRACTIONS,
+                                                        ) { b -> frameScore(b) }
+                                                    }.getOrElse { t ->
+                                                        if (t is kotlinx.coroutines.CancellationException) throw t
+                                                        Log.w(
+                                                            "MPPthumb",
+                                                            "片段直解异常 ${t.javaClass.simpleName}: ${t.message}",
+                                                        )
+                                                        null
+                                                    }
                                                 }
                                             }
+                                            if (bmp != null) noteClipDecodeSuccess() else noteClipDecodeFailure()
+                                            return bmp
                                         }
 
 
@@ -1622,9 +2744,17 @@ object Thumbnails {
                                     "MPPthumb",
                                     "解码器定位失败 ${System.currentTimeMillis() - tDs}ms",
                                 )
-                                // 失败要记账：否则 clipDecodeFailStreak 永远 0、冷却永远不触发，
-                                // 连续取不到帧的片源（蓝光 DoVi 的 .m2ts）会反复白跑 2 秒。
-                                noteClipDecodeFailure()
+                                // **这里不能再记熔断**（2026-12-10 真机修正）。
+                                //
+                                // 「解码器定位」这条路是 retrieveViaSource —— MMR 挂在
+                                // SmbMediaDataSource 上，7s 预算对 4K 片源注定超时
+                                // （见上面快路径注释：「4K H.265 实测 7 秒只走到 1.3MB」）。
+                                // 它的失败与 MediaCodec 健康无关，却曾把熔断计数喂满，
+                                // 于是真正能出图的 MediaCodec 多帧补救（tryMultiFrame）
+                                // 被永久挡在 clipDecodeAllowed() 后面 —— 真机日志证据：
+                                // 「多帧补救无画面」每次都与「片段取帧无画面」同毫秒出现，
+                                // 即补救 0ms 就被熔断跳过，整轮测试解码器一次都没跑过。
+                                // 熔断记账已移到 tryMultiFrame 内部，只看解码器自己的产出。
                                 Log.d(TAG, "Cues 命中但取帧失败，回退探针 ${item.title}")
                             }
 
@@ -1712,9 +2842,163 @@ object Thumbnails {
                                     }
                                 }
                             }
-                            // 非 EBML（MP4/MOV），或结构没解析出来（扩展名不实）：
-                            // 交给 MediaDataSource 让解码器自己定位 moov，容器无关。
-                            val viaSource = retrieveViaSource(context, item, srv, maxWidth, variant = variant)
+                            // **MP4 本地头部片段 + 硬解**（诊断开关，默认关闭）。
+                            //
+                            // 指定文件 S01E05 只有 1080p，但仍 18 秒超时、取帧 0 字节：
+                            // 头部 8MB 没有 moov，MMR 要跳到 3GB 文件尾部读索引再跳回，
+                            // 回环 HTTP 也没有收到任何请求（解码器在 setDataSource 阶段
+                            // 就挂住）。稀疏片段不改变任何偏移，只把片头 24MB 与尾部
+                            // moov 写到本地同尺寸文件，MMR 全程只读本地磁盘。
+                            // 每个文件只试一次，避免失败后在整屏卡片上反复烧流量。
+                            val mp4Container = container == "mp4" || container == "m4v" ||
+                                container == "mov"
+                            // 默认关闭：K20 真机上 MediaCodec 创建本身会阻塞 20 秒以上
+                            // （播放链路当时也停在缓冲），启用只会让浏览更慢。等设备
+                            // 编解码服务恢复、或换一台机器验证通过后再默认打开。
+                            val tryMp4Head = runCatching {
+                                ProcessBuilder("getprop", "log.tag.MPPtryhead")
+                                    .start().inputStream.bufferedReader()
+                                    .use { it.readText() }.trim() == "1"
+                            }.getOrDefault(false)
+                            val sparse = if (tryMp4Head && mp4Container &&
+                                mp4SparseTried.add(item.id)
+                            ) {
+                                buildSparseMp4Clip(context, item, srv)
+                            } else null
+                            if (sparse != null) {
+                                try {
+                                    // 这批 WEB-DL 在 MMR 上必然挂住（本地 24MB 片段也
+                                    // 超过 8 秒），直接走 MediaExtractor + MediaCodec。
+                                    val size = mp4SparseSize[keyOf(item)]
+                                    val local = Mp4ClipDecoder.decodeFirstFrame(
+                                        sparse, maxWidth,
+                                        fallbackWidth = size?.first ?: 0,
+                                        fallbackHeight = size?.second ?: 0,
+                                    )
+                                    val ok = local?.takeIf { !isUnusableFrame(it) }
+                                    if (ok != null) {
+                                        Log.w(
+                                            "MPPthumb",
+                                            "MP4 稀疏片段取帧成功 " +
+                                                "${System.currentTimeMillis() - tDs}ms ${item.title}",
+                                        )
+                                        return@run ok
+                                    }
+                                    if (local != null) runCatching { local.recycle() }
+                                    Log.w(
+                                        "MPPthumb",
+                                        "MP4 稀疏片段取帧无画面 ${System.currentTimeMillis() - tDs}ms",
+                                    )
+                                } finally {
+                                    if (!runCatching {
+                                            ProcessBuilder("getprop", "log.tag.MPPkeepclip")
+                                                .start().inputStream.bufferedReader()
+                                                .use { it.readText() }.trim() == "1"
+                                        }.getOrDefault(false)
+                                    ) {
+                                        runCatching { sparse.delete() }
+                                    }
+                                }
+                            }
+                            // **MP4 本地片段 + MMR**（2026-12-10 定案：faststart 默认启用）。
+                            //
+                            // 静态解析这批 WEB-DL 的决定性事实（NAS 上直接读文件确证）：
+                            //  · 全部是 **faststart**：ftyp@0(32B) + moov@32(4.6~5.4MB) + mdat；
+                            //  · 视频 stco 首偏移 = 5008403，正好是 moov 之后的 mdat 数据起点，
+                            //    **拼接后偏移完全不变**，无需改写 stco/co64/mdhd；
+                            //  · 首关键帧是第 31 个样本，16MB mdat 前缀覆盖开场多个关键帧。
+                            // 所以之前「跳到 3GB 尾部读索引导致挂住」的判断是错的 —— moov 本就在头部。
+                            //
+                            // 之前失败走的是 buildSparseMp4Clip + Mp4ClipDecoder（MediaCodec 硬解）
+                            // 那条弯路：K20 上 MediaCodec.createByCodecName 阻塞 20 秒以上。
+                            // 正确路径是 buildMp4Clip（头 moov + 连续 mdat 前缀，不改偏移）
+                            // 交给 **MediaMetadataRetriever 读本地文件** —— 全程零网络随机读、
+                            // 零索引改写、零解码器手工创建。离线生成 24MB 片段校验：
+                            // ftyp+moov+mdat 结构合法，前 2000 chunk 有 791 个落在片段内。
+                            //
+                            // 只对 faststart 生效；buildMp4Clip 在 moov 不在头时会转
+                            // buildTailMoovClip（改写偏移的高风险路径），那种仍由诊断开关
+                            // MPPtrymp4clip 控制，默认不启用。
+                            val allowTailMoov = runCatching {
+                                ProcessBuilder("getprop", "log.tag.MPPtrymp4clip")
+                                    .start().inputStream.bufferedReader()
+                                    .use { it.readText() }.trim() == "1"
+                            }.getOrDefault(false)
+                            val wantMp4Clip = mp4Container && mp4ClipTried.add(item.id)
+                            // 默认只要 faststart（安全路径，零索引改写）；尾部 moov 的
+                            // 重排路径仅诊断开关打开时尝试。
+                            val mp4Clip = if (wantMp4Clip) {
+                                buildMp4Clip(context, item, srv, fastStartOnly = !allowTailMoov)
+                            } else null
+                            if (mp4Clip != null) {
+                                try {
+                                    // **必须走「片头绝对秒数」分支，不能用 nearStart 比例**。
+                                    //
+                                    // faststart 片段只截了 mdat 前 16MB（约十几秒），但 moov
+                                    // 里的 mvhd/mdhd 仍是**整片 41 分钟**时长。nearStart=true
+                                    // 会按这个时长算 40%/55%/70% → 16/22/28 分钟，全部落在
+                                    // 24MB 片段之外，MMR 取帧必然 null —— 这正是之前
+                                    // 「片段生成成功却取帧无画面」的真凶（MKV 探针会归零时长，
+                                    // MP4 片段不改 moov，所以只有它中招）。
+                                    //
+                                    // 传 cueTimeUs=0 + nearStart=false 命中 4808 分支，
+                                    // 用 0/2/5/10 秒绝对时间点：全部落在片段数据内，且这批
+                                    // WEB-DL 关键帧密集（2948 个 / 41 分钟 ≈ 每 0.8 秒一个），
+                                    // 每个点都能落到 IDR。
+                                    val local = retrieveFromLocalFile(
+                                        context, mp4Clip, item, maxWidth,
+                                        nearStart = false,
+                                        cueTimeUs = 0L,
+                                        // 2026-12-10 K20 Pro 真机：8s 时整批
+                                        // `片头抽帧超时 9xxxms`，24MB faststart 片段的
+                                        // moov 有 4.78MB sample table，4 个 probe 各要
+                                        // 一次 seek+解码，8s 根本不够。放宽到 22s：
+                                        // 仍在卡片 30s 预算附近，超时的卡片先显示图标，
+                                        // 后台跑完会落盘并广播 thumbVersion 补图。
+                                        //
+                                        // K20 Pro 二次真机：22s 仍整批超时，且新增的
+                                        // setDataSource 计时日志一条都没输出 —— 卡点
+                                        // 是 MMR 的 native 绑定本身（24MB 片段里 moov
+                                        // 有 4.78MB sample table）。先放宽到 60s 验证
+                                        // 是「慢但可出」还是「永久卡死」。
+                                        timeoutMs = 60_000L,
+                                        trustDuration = false,
+                                    )
+                                    val ok = local?.takeIf { !isUnusableFrame(it) }
+                                    if (ok != null) {
+                                        Log.w(
+                                            "MPPthumb",
+                                            "MP4 片段取帧成功 " +
+                                                "${System.currentTimeMillis() - tDs}ms ${item.title}",
+                                        )
+                                        return@run ok
+                                    }
+                                    if (local != null) runCatching { local.recycle() }
+                                    Log.w(
+                                        "MPPthumb",
+                                        "MP4 片段取帧无画面 ${System.currentTimeMillis() - tDs}ms",
+                                    )
+                                } finally {
+                                    // 保留片段以便离线核对（`setprop log.tag.MPPkeepclip 1`）。
+                                    // 排查「片段生成成功但 MMR 解不出」时，必须拿到真实文件
+                                             // 用外部工具看 moov/stco/ftyp 到底哪里不对；
+                                    // 默认仍然删掉，不占用户空间。
+                                    if (!runCatching {
+                                            ProcessBuilder("getprop", "log.tag.MPPkeepclip")
+                                                .start().inputStream.bufferedReader()
+                                                .use { it.readText() }.trim() == "1"
+                                        }.getOrDefault(false)
+                                    ) {
+                                        runCatching { mp4Clip.delete() }
+                                    }
+                                }
+                            }
+                            // 兜底：直接给数据源（片段都取不出时才有意义）
+                            val shallowUs = (30_000L + 30_000L * variant.coerceAtLeast(0)) * 1_000L
+                            val viaSource = retrieveViaSource(
+                                context, item, srv, maxWidth,
+                                variant = variant, cueTimeUs = shallowUs,
+                            )
                             if (viaSource != null) {
                                 Log.d(
                                     TAG,
@@ -1727,6 +3011,22 @@ object Thumbnails {
                                 "MPPthumb",
                                 "失败 ${System.currentTimeMillis() - tDs}ms ($container) ${item.title}",
                             )
+                            // **出图失败时顺手补一次分辨率**（2026-12-10）。
+                            //
+                            // 走这条失败路径的恰恰是 4K x265 这类重片源，而它们的
+                            // 宽高在整个抽帧链路里从来没被写进缓存 —— 抽帧路径只在
+                            // MMR 真的 setDataSource 成功后才 rememberSize，而这里正是
+                            // 「全都失败」。于是用户点开详情，分辨率永远显示「未知」，
+                            // 偏偏这类片源用户最想知道它是不是 4K。
+                            // 现读一次 256KB 头部（比再试一遍解码便宜得多）。
+                            runCatching {
+                                probeRemoteSize(context, item)?.let { size ->
+                                    Log.d(
+                                        TAG,
+                                        "失败后补到分辨率 ${size.first}x${size.second} ${item.title}",
+                                    )
+                                }
+                            }
                             // 所有路径都没出图：冷却 10 分钟，别每次进目录都重烧一遍
                             thumbCooldownUntil[item.id] =
                                 System.currentTimeMillis() + THUMB_COOLDOWN_MS
@@ -2139,7 +3439,18 @@ object Thumbnails {
             // 12 秒：多覆盖 4 秒，能越过更多片头 logo。
             // 实测 1917 的 UNIVERSAAL/DREAMWORKS 片头长达 25 秒（25 秒处才是桥的镜头），
             // 那种片头无论读多少都得靠运气 —— 但 12 秒比 8 秒能多跨过一批短 logo。
-            val wantSeconds = 12.0
+            // **12 → 24 秒**（2026-12-10 真机，4K x265 长 GOP）。
+            //
+            // 真机数据（怪奇物语 S01/S04，2160p Blu-ray x265 10bit）：
+            //   片段 14.5MB 只覆盖 5089ms，而该片源的 GOP 长达 11.5 秒
+            //   （诊断：扫过 275 个视频样本，其中关键帧仅 1 个，下标 155）。
+            //   也就是说一个片段只装得下**半个 GOP** —— 如果这半个 GOP 恰好是
+            //   黑场/转场，片段里根本没有可用画面，多帧解码的 4 个候选全部得分 -1
+            //   （真机日志：「候选 pts=7841000us 得分=-1 ... 采用最高分 -1」）。
+            // 24 秒能跨过两个以上 GOP，即使第一个 GOP 是黑场，后面的也有画面。
+            // 代价是片段大约翻倍（4K 高码率下约 25~40MB），仍远小于原来的 40MB 上限，
+            // 且这条路径本来就是「别的路都失败」才会走到的兜底。
+            val wantSeconds = 24.0
             val bytesPerSecond = run {
                 val durMs = knownDurations[item.id] ?: 0L
                 if (durMs > 0L) (total.toDouble() / (durMs / 1000.0)) else 0.0
@@ -2150,9 +3461,20 @@ object Thumbnails {
                 // 时长未知（还没播过、也没补过信息）：退回原来的固定值
                 8L * 1024 * 1024
             }
-            // 夹在 [4MB, 40MB]：下限保证 1080p 也能越过片头，
+            // 夹在 [4MB, 上限]：下限保证 1080p 也能越过片头，
             // 上限防止 8K 高码率文件一次读掉几百 MB 拖垮首屏。
-            var bodyLen = wantBytes.coerceIn(4L * 1024 * 1024, 40L * 1024 * 1024)
+            //
+            // **40 → 动态上限**（2026-12-10，全链路复查）：
+            // wantSeconds 提到 24 秒后，4K 片源按 2.9MB/s 算需要约 70MB；
+            // 但把上限写死 80MB 是危险的 —— REMOTE_THUMB_CONCURRENCY=2 时
+            // 两路并发各自持有一个 80MB 的 ByteArray，再加解码样本（48MB）
+            // 与帧缓冲，瞬时能到 260MB 以上，在 256MB 堆的机器上必然 GC 风暴。
+            // 所以上限改成「按堆的 1/8」：256MB 堆 → 32MB，512MB → 64MB。
+            // 4K 片源在 256MB 设备上片段退回约 11 秒，靠 [KEY_TAIL_SAMPLES]
+            // 与换档补救；大堆设备才拿到完整的 24 秒。宁可慢一点，不能把堆打爆。
+            val maxBodyBytes = (Runtime.getRuntime().maxMemory() / 8)
+                .coerceIn(24L * 1024 * 1024, 80L * 1024 * 1024)
+            var bodyLen = wantBytes.coerceIn(4L * 1024 * 1024, maxBodyBytes)
                 .coerceAtMost(total - bodyStart)
             if (headLen <= 0 || bodyLen <= 0) return@runCatching null
 
@@ -2344,7 +3666,18 @@ object Thumbnails {
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "探针异常 ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+        }.onFailure { t ->
+            // **IOException 必须放行**（2026-12-10，与 `findCueNear` 同一处修复）。
+            //
+            // 上面两处 `SmbClient.readRange` 现在会把「建连失败 / 读超时 / 句柄被
+            // 看门狗强制回收」抛成 IOException，让 `extractOutcome` 把这一轮记成
+            // 「不计失败」。如果这里再用 getOrNull 吞掉，那些本来只是「这次网络
+            // 不走运」的文件就会被上层当成「确实没有画面」，连续两次后落
+            // `.nothumb3` 永久判死 —— 用户看到的就是「生成几张之后不再新增」。
+            // 解析类异常（格式怪、越界）仍然吞掉，那才是真「取不出画面」。
+            if (t is java.io.IOException) throw t
+            Log.w(TAG, "探针异常 ${t.javaClass.simpleName}: ${t.message}")
+        }.getOrNull()
     }
 
     private class EbmlHead(
@@ -2472,6 +3805,84 @@ object Thumbnails {
         val ms = (duration * scaleNs / 1_000_000.0).toLong()
         // 超过 12 小时的值必然是坏数据，宁可当作没读到
         return if (ms in 1..(1000L * 60 * 60 * 12)) ms else 0L
+    }
+
+    /**
+     * 从 MKV 头部字节里读视频轨的显示宽高（`TrackEntry → PixelWidth / PixelHeight`）。
+     *
+     * 只扫 Tracks 元素：Video 子元素里 `0xB0` 是 PixelWidth、`0xBA` 是 PixelHeight
+     * （都是 uint，常见 2~4 字节）。找不到就返回 null，交给别的来源兜底。
+     *
+     * 为什么需要它：网络视频在「只浏览、没播放过、抽帧也没走到 MMR」时，
+     * `.wh` 缓存从来没被写过，详情页只能显示「未知」。用户点开详情就愿意等
+     * 一次小读，读 256KB 头部足够覆盖 Tracks（它一定在 Cues 之前）。
+     */
+    private fun readMkvPixelSize(head: ByteArray): Pair<Int, Int>? {
+        var p = 0
+        var guard = 0
+        while (p in 0 until head.size && guard++ < 64) {
+            val id = readVint(head, p, true) ?: break
+            val sz = readVint(head, p + id.second, false) ?: break
+            if (sz.first < 0L) break
+            val dataStart = p + id.second + sz.second
+            if (id.first == EBML_SEGMENT) {
+                if (dataStart <= p) break
+                p = dataStart
+                continue
+            }
+            val len = sz.first.toInt()
+            if (len < 0 || dataStart + len > head.size) break
+            if (id.first == EBML_TRACKS) {
+                return scanMkvVideoSize(head, dataStart, dataStart + len)
+            }
+            p = dataStart + len
+        }
+        return null
+    }
+
+    /** 在 Tracks 的数据区里找第一个视频 TrackEntry 的 PixelWidth/Height */
+    private fun scanMkvVideoSize(buf: ByteArray, start: Int, end: Int): Pair<Int, Int>? {
+        var q = start
+        var guard = 0
+        while (q < end && guard++ < 64) {
+            val cid = readVint(buf, q, true) ?: break
+            val csz = readVint(buf, q + cid.second, false) ?: break
+            if (csz.first < 0L) break
+            val vs = q + cid.second + csz.second
+            val vl = csz.first.toInt()
+            if (vl < 0 || vs + vl > buf.size) break
+            if (cid.first == EBML_TRACK_ENTRY) {
+                scanMkvVideoSize(buf, vs, minOf(vs + vl, buf.size))?.let { return it }
+            }
+            if (cid.first == EBML_VIDEO) {
+                var w = 0
+                var h = 0
+                var r = vs
+                var g2 = 0
+                while (r < vs + vl && g2++ < 32) {
+                    val eid = readVint(buf, r, true) ?: break
+                    val esz = readVint(buf, r + eid.second, false) ?: break
+                    if (esz.first < 0L) break
+                    val es = r + eid.second + esz.second
+                    val el = esz.first.toInt()
+                    if (el < 1 || es + el > buf.size) break
+                    if (eid.first == EBML_PIXEL_WIDTH && el in 1..4) {
+                        var v = 0
+                        for (i in 0 until el) v = (v shl 8) or (buf[es + i].toInt() and 0xFF)
+                        w = v
+                    }
+                    if (eid.first == EBML_PIXEL_HEIGHT && el in 1..4) {
+                        var v = 0
+                        for (i in 0 until el) v = (v shl 8) or (buf[es + i].toInt() and 0xFF)
+                        h = v
+                    }
+                    r = es + el
+                }
+                if (w > 0 && h > 0) return w to h
+            }
+            q = vs + vl
+        }
+        return null
     }
 
     /**
@@ -3214,28 +4625,113 @@ object Thumbnails {
         trustDuration: Boolean = true,
     ): Bitmap? = withContext(Dispatchers.IO) {
         val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
-        val worker = Thread({
+        // **串行化 + 线程复用**（2026-12-10 真机修复）。
+        //
+        // 原来每次调用都 `Thread { ... }.start()`，超时后 `join(timeoutMs)` 返回、
+        // 判断 `isAlive` 就放弃 —— 但线程本身还活着，`MediaMetadataRetriever`
+        // 也还在解 x265。片子越大、抽帧越多，这种「放弃的线程」累积得越多：
+        // 真机实测进一个 5.2G/集的目录后进程线程 47→107、`DefaultDispatch` 63 个，
+        // 叠加 `HeapTaskDaemon` 96~100% CPU 的 GC 风暴，就是用户说的
+        // 「生图后整机卡，必须重启」。
+        //
+        // 现在所有片头抽帧都在**同一个** `thumb-head` 线程上排队：
+        //  · 泄漏上限固定为 1 个线程 + 1 个 retriever；
+        //  · 同一时刻只解一路，不再把大核占满；
+        //  · 排队带来的延迟由卡片自己的等待预算吸收（超时先显示图标，
+        //    后台解完照样落盘，下次命中）。
+        val task = java.util.concurrent.FutureTask<Bitmap?>({
             val retriever = MediaMetadataRetriever()
             try {
+                val tSet = System.currentTimeMillis()
                 retriever.setDataSource(file.absolutePath)
-                holder.set(
-                    frameFrom(
-                        context, retriever, item, maxWidth, nearStart,
-                        extraDepth = extraDepth, cueTimeUs = cueTimeUs,
-                        trustDuration = trustDuration,
-                    ),
+                Log.w(
+                    "MPPclip",
+                    "setDataSource ${System.currentTimeMillis() - tSet}ms " +
+                        "${file.length() / 1024}KB ${file.name}",
                 )
+                val tFrame = System.currentTimeMillis()
+                val bmp = frameFrom(
+                    context, retriever, item, maxWidth, nearStart,
+                    extraDepth = extraDepth, cueTimeUs = cueTimeUs,
+                    trustDuration = trustDuration,
+                )
+                Log.w(
+                    "MPPclip",
+                    "frameFrom ${System.currentTimeMillis() - tFrame}ms " +
+                        "result=${bmp != null} ${file.name}",
+                )
+                bmp
             } catch (t: Throwable) {
                 Log.d(TAG, "片头抽帧异常：${t.javaClass.simpleName} ${t.message}")
+                null
             } finally {
                 runCatching { retriever.release() }
             }
-        }, "thumb-head")
-        worker.isDaemon = true
-        worker.start()
-        runCatching { worker.join(timeoutMs) }
-        if (worker.isAlive) Log.w(TAG, "片头抽帧超时，放弃：${item.fileName}")
-        holder.get()
+        })
+        try {
+            headThread.execute(task)
+        } catch (rej: java.util.concurrent.RejectedExecutionException) {
+            // 队列满（AbortPolicy 抛出）：立刻返回，别让卡片白等一轮等待预算
+            Log.d(TAG, "片头抽帧队列已满，本轮跳过：${item.fileName}")
+            task.cancel(false)
+            return@withContext null
+        }
+        return@withContext runCatching {
+            task.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrElse { err ->
+            // 超时/异常：放弃这一轮结果；任务本身会在后台跑完，不占新线程。
+            when (err) {
+                is java.util.concurrent.TimeoutException -> {
+                    Log.w(TAG, "片头抽帧超时，放弃：${item.fileName}")
+                    task.cancel(false)
+                }
+                is java.util.concurrent.ExecutionException ->
+                    Log.d(TAG, "片头抽帧失败：${item.fileName} ${err.cause?.javaClass?.simpleName}")
+                else -> Log.d(TAG, "片头抽帧失败：${item.fileName} ${err.javaClass.simpleName}")
+            }
+            null
+        }
+    }
+
+    /**
+     * 片头抽帧专用线程（唯一一个）。
+     *
+     * 见 [retrieveFromLocalFile] 的说明：一次只解一路，避免线程与解码器无上限累积。
+     */
+    /**
+     * 网络数据源抽帧（[retrieveViaSource]）专用的线程池。
+     *
+     * 与 [headThread] 分开的理由见该方法的注释：单线程池会让第二个任务
+     * 在队列里就把等待预算耗光。2 路即可覆盖 `REMOTE_THUMB_CONCURRENCY=2`，
+     * 又不会因为线程无限增长而泄漏（上限固定）。
+     */
+    private val dsThread: java.util.concurrent.ThreadPoolExecutor by lazy {
+        java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue(4),
+            { r -> Thread(r, "thumb-ds").apply { isDaemon = true } },
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+
+    private val headThread: java.util.concurrent.ThreadPoolExecutor by lazy {
+        java.util.concurrent.ThreadPoolExecutor(
+            // 2026-12-10 K20 Pro 真机：1 线程时 REMOTE_THUMB_CONCURRENCY=2 的
+            // 第二个任务在队列里就把 8s 等待预算耗光 —— 日志里 E01/E07、
+            // E03/E05、E02/E08 成对同时「片头抽帧超时 9xxxms」，后者根本
+            // 没开始执行。改为 2 路（与网络并发一致），泄漏上限仍固定为 2。
+            2, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+            // 队列要有限：2 路并发时一屏几十张若全排进来，等待预算仍会被
+            // 排队吃光。队列满就让调用方直接拿到 RejectedExecutionException，
+            // 本轮按无图处理，卡片等下一次滚到再请求（inflight 已去重）。
+            java.util.concurrent.ArrayBlockingQueue(8),
+            { r -> Thread(r, "thumb-head").apply { isDaemon = true } },
+        ).apply {
+            // **必须抛异常，不能静默丢**（`DiscardPolicy` 会让 `execute` 正常返回、
+            // 任务永远不会跑，调用方的 `task.get` 只能干等到超时，白占一个等待预算）。
+            // `AbortPolicy` 让调用方立刻知道「排不进去」，按无图处理即可。
+            rejectedExecutionHandler = java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+        }
     }
 
     /**
@@ -3252,17 +4748,59 @@ object Thumbnails {
         item: VideoItem,
         server: SmbServer,
         maxWidth: Int,
-        timeoutMs: Long = 7_000L,
+        // **7 → 18 秒**（2026-12-10 真机，K20 Pro 实测）。
+        //
+        // 这条路径是 MP4/MOV 的**唯一**出路：moov 索引常在文件尾部，
+        // 解码器必须先跳到 1GB 文件的末尾读索引、再跳回来取帧，两次远距离
+        // 随机读。7 秒时真机日志整批都是
+        // `数据源抽帧超时 7000ms，放弃本轮`（一集都出不来）。
+        // **18 → 38 秒**（2026-12-10 真机二次校准）。
+        //
+        // 18 秒时日志里 `数据源读取` 一条都没有 —— 说明任务根本没跑完，
+        // 是「等不到」而不是「跑失败」。MP4 走本机回环 HTTP 时，MMR 要先拉 moov、
+        // 再定位首个关键帧，1GB 的片子在 SMB 上确实要几十秒。
+        // 38 秒仍在卡片 45 秒预算内（留 7 秒给收尾）。
+        // 2026-12-10 K20 Pro 真机复核：此值当时仍是 18s，日志整批
+        // `数据源抽帧超时 18000ms`；按上面已校准的结论改为 38s。
+        timeoutMs: Long = 38_000L,
         variant: Int = 0,
         cueTimeUs: Long = -1L,
     ): Bitmap? = withContext(Dispatchers.IO) {
         val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
         val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
         val ds = SmbMediaDataSource(server, item.uri)
-        val worker = Thread({
+        // **先建好句柄再交给 MMR**（见 SmbMediaDataSource.prepare 的说明）：
+        // 建连放在这里，readAt 里就不会有「等全局预览锁 / 等别的文件连完」
+        // 这种长耗时操作，也就不会把 MMR 的多线程读挡死。
+        runCatching { ds.prepare() }
+        // **不再每次 new Thread**（2026-12-10 全链路复查，与片头路径同源的泄漏）。
+        //
+        // 原来这里 `Thread({...}, "thumb-ds").start()` + `join(timeoutMs)`：
+        // 超时后只 close 数据源，线程若卡在 MMR 的 native 调用里就永久存活，
+        // 连同一个 SmbMediaDataSource、一份 SMB 句柄一起泄漏。
+        // 一屏几十张卡连续超时，就是几十个永不退出的线程 —— 与
+        // [retrieveFromLocalFile] 之前那版一模一样的问题，那边已经改成
+        // 单线程池串行复用，这里照着做，泄漏上限固定为 1。
+        // **优先走本机回环 HTTP**（2026-12-10 真机，MP4 在 SMB 数据源上必超时）。
+        //
+        // SmbMediaDataSource 的每次 readAt 都要过 SMB 句柄锁 + 1MB 预读窗口，
+        // 解码器读 moov 时是「跳着读」的：尾部索引几十次小读、再回跳取帧，
+        // 每次都触发新窗口 —— 18 秒都不够（真机整批 18000ms 超时）。
+        // LocalStreamServer 把同一文件转成支持 Range 的 HTTP 流，走本机回环，
+        // 重试/预读交给系统，实测能显著缩短（HTTP 层不用每次建 SMB 窗口）。
+        // 万一服务起不来（端口占用等）再退回原来的数据源，行为不会变差。
+        val loopbackUrl = runCatching {
+            com.yaoahos.mypureplayer.playback.LocalStreamServer.urlForSmb(context, item, server)
+        }.getOrNull()
+        val task = java.util.concurrent.FutureTask<Unit>({
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(ds)
+                var bound = false
+                if (loopbackUrl != null) {
+                    bound = runCatching { retriever.setDataSource(loopbackUrl) }.isSuccess
+                    if (!bound) Log.d(TAG, "回环地址绑定失败，退回 SMB 数据源")
+                }
+                if (!bound) retriever.setDataSource(ds)
                 holder.set(
                     frameFrom(
                         context,
@@ -3282,17 +4820,67 @@ object Thumbnails {
                 runCatching { retriever.release() }
                 runCatching { ds.close() }
             }
-        }, "thumb-ds")
-        worker.isDaemon = true
-        worker.start()
-        runCatching { worker.join(timeoutMs) }
-        if (worker.isAlive) {
-            Log.w(TAG, "数据源抽帧超时 ${timeoutMs}ms，放弃：${item.fileName}")
-            // close 后 readAt 直接返回 EOF，把还卡在网络读上的线程放出来
+        })
+        // **不能用 headThread**（2026-12-10 真机回归修正）。
+        //
+        // headThread 是单线程池（队列 8）：把这条路径也塞进去之后，第二个任务
+        // 在队列里干等前面那个跑完，而 `task.get(18s)` 的等待是**从提交时刻**算的
+        // —— 队列里排 18 秒就已经超时了，任务压根没开始执行。
+        // 真机表现：一屏 28 集全部「失败 18001ms」，`数据源读取` 日志一条都没有。
+        //
+        // 这里给它独立的小池（2 路），既保留「泄漏上限固定」的好处
+        // （不再每张卡 new Thread），又不与片头路径互相排队。
+        try {
+            dsThread.execute(task)
+        } catch (rej: java.util.concurrent.RejectedExecutionException) {
+            Log.d(TAG, "数据源抽帧队列已满，本轮跳过：${item.fileName}")
+            runCatching { ds.close() }
+            return@withContext null
+        }
+        // 超时只影响本轮的等待，任务本身仍会在池里跑完并自己释放资源
+        runCatching { task.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        if (!task.isDone) {
+            Log.w(TAG, "数据源抽帧超时 ${timeoutMs}ms，放弃本轮：${item.fileName}")
+            // close 后 readAt 直接返回 EOF，把还卡在网络读上的那一路放出来
             runCatching { ds.close() }
         }
         Log.d(TAG, "数据源读取 ${ds.bytesRead / 1024}KB ${item.fileName}")
         holder.get() ?: (failure.get() as? java.io.IOException)?.let { throw it }
+    }
+
+    /**
+     * 按缩略图目标宽度取帧（2026-12-10 真机修复 GC 风暴）。
+     *
+     * `getFrameAtTime` 对 4K 片源返回**原尺寸** Bitmap：3840×1920 ARGB_8888 一张
+     * 29.5MB，外加解码器内部一帧 YUV（约 12MB）。多路并发各取各的帧，瞬时堆
+     * 分配过百 MB，`HeapTaskDaemon` 跑满 CPU，其它线程全部卡在
+     * `WaitForGcToComplete` —— 真机线程栈实锤（`kill -3` trace）：解码线程在
+     * `TrackCollector.sampleData` 分配数组时死等 GC 7 秒，表现就是「缩略图
+     * 不再新增」。`getScaledFrameAtTime`（API 27+）让解码输出直接落到目标
+     * 尺寸，单帧堆占用从 ~40MB 降到 <1MB；API 27 以下退回原调用。
+     */
+    private fun scaledFrameAt(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        option: Int,
+        maxWidth: Int,
+    ): Bitmap? {
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            // 旋转 90/270 的视频显示宽高互换
+            val srcW = if (rotation == 90 || rotation == 270) h else w
+            val srcH = if (rotation == 90 || rotation == 270) w else h
+            if (srcW > 0 && srcH > 0) {
+                val dstW = minOf(maxWidth, srcW).coerceAtLeast(1)
+                val dstH = (srcH.toLong() * dstW / srcW).toInt().coerceAtLeast(1)
+                return runCatching {
+                    retriever.getScaledFrameAtTime(timeUs, option, dstW, dstH)
+                }.getOrNull()
+            }
+        }
+        return runCatching { retriever.getFrameAtTime(timeUs, option) }.getOrNull()
     }
 
     /** 从已设置数据源的 Retriever 里挑一个合适的时间点取帧，并统一裁剪成 16:9 */
@@ -3336,10 +4924,14 @@ object Thumbnails {
             // 所以：片段模式一律按**段落时长比例**挑点，绝不用绝对秒数偏移。
             // 判定用 nearStart —— 调用方在片段归零成功时传 true（见 retrieveFromLocalFile
             // 的调用点），仅在"未归零"时才依赖 cueTimeUs 的绝对时间。
+            // K20 Pro 真机（2026-12-10）：这个分支的 4 个点里 0s 常是黑场/台标，
+            // 每次 probe 都要 seek+解码，顺序把 0s 放首位会白跑一趟。改为
+            // 2s/5s 优先（WEB-DL 关键帧约每 0.8 秒一个，稳定命中正片），
+            // 0s/10s 退为兜底，命中即 break，省掉 1~2 次昂贵 probe。
             cueTimeUs >= 0L && !nearStart -> longArrayOf(
-                cueTimeUs,
                 cueTimeUs + 2_000_000L,
                 cueTimeUs + 5_000_000L,
+                cueTimeUs,
                 cueTimeUs + 10_000_000L,
             )
             // 片段且带基准：从基准往后按比例铺开，全部夹在片段时长内
@@ -3431,9 +5023,16 @@ object Thumbnails {
         var fallback: Bitmap? = null
         var fallbackScore = Int.MIN_VALUE
         for (timeUs in times) {
+            val tProbe = System.currentTimeMillis()
             val frame = runCatching {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }.getOrNull() ?: continue
+                scaledFrameAt(retriever, timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxWidth)
+            }.getOrNull()
+            Log.w(
+                "MPPclip",
+                "probe ${timeUs / 1_000_000}s " +
+                    "${System.currentTimeMillis() - tProbe}ms ok=${frame != null}",
+            )
+            if (frame == null) continue
             val score = frameScore(frame)
             if (score >= 0) {
                 raw = frame
@@ -3447,7 +5046,7 @@ object Thumbnails {
                 frame.recycle()
             }
         }
-        if (raw == null) raw = fallback ?: runCatching { retriever.frameAtTime }.getOrNull()
+        if (raw == null) raw = fallback ?: runCatching { scaledFrameAt(retriever, 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxWidth) }.getOrNull()
         if (raw == null) {
             Log.w(TAG, "所有时间点取帧均失败")
             return null
@@ -3464,6 +5063,31 @@ object Thumbnails {
         } else {
             raw
         }
+
+        // **交出去之前，用与落盘一致的判据复核一遍**（2026-12-09 修复死循环）。
+        //
+        // 这里曾经直接 `return cropCover16x9(bitmap)`，把「评分不合格但作兜底保留」
+        // 的那张（`fallback`）也交出去。而 [load] / [prefetch] 在落盘前会用
+        // [isNearlyBlank] 复核，两者判据不同：
+        //
+        //   · `frameScore` 认为「黑底 + 白字片头卡」不该算黑场（用户看得懂），
+        //     但在所有候选都不合格时，它仍会把这张当 `fallback` **返回**；
+        //   · `isNearlyBlank` 按「均值 < 20」判它是空白，直接丢弃、不写盘。
+        //
+        // 结果是：每次进目录都抽到同一张（候选时间点固定）→ 每次都被丢弃 →
+        // 磁盘上永远没有这张图，用户看到的就是「第一次没生成，以后再也没有」。
+        // 现在在这里就拦住：判为空白就当作「这一轮没取到画面」返回 null，
+        // 上层会按失败/换档处理（`recordFailure` 累计、`scheduleQuietRetry` 退避重试、
+        // 用户点「重置缩略图」换下一档时间点），而不是把注定被丢的图反复交出去。
+        //
+        // 注意判的是**裁剪前**的完整画面：竖屏录屏的内容可能只在顶部，
+        // 裁完再判会把好好的录屏当成纯白条（2026-12-09 实测的第二个坑）。
+        if (isNearlyBlank(bitmap)) {
+            Log.w(TAG, "取到的帧判为空白，本轮按无画面处理")
+            runCatching { bitmap.recycle() }
+            return null
+        }
+
         return cropCover16x9(bitmap)
     }
 
@@ -3773,13 +5397,13 @@ object Thumbnails {
                 continue
             }
             frame = runCatching {
-                retriever.getFrameAtTime(timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                scaledFrameAt(retriever, timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxWidth)
             }.onFailure { diag("$kind frame ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
             if (frame == null) {
                 // 关键帧解不出来（10bit / 特殊封装）时，按最接近的时间点再解一次：
                 // 慢一些，但只在「本来就没有封面」的路径上跑。
                 frame = runCatching {
-                    retriever.getFrameAtTime(timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
+                    scaledFrameAt(retriever, timeUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST, maxWidth)
                 }.onFailure { diag("$kind closest ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
             }
             runCatching { retriever.release() }
@@ -3824,20 +5448,34 @@ object Thumbnails {
             ?: cachedDuration(context, item).takeIf { it > 0L }
             ?: 0L
         // 重置后把候选点整体后移，确保每次换到不同画面；上限片长一半，防止越界
-        val offset = if (variant > 0 && duration > 0L) {
-            minOf(30_000L * variant, duration / 2)
-        } else 0L
+        //
+        // **时长未知时不能用偏移**（2026-12-09 修正）：新录/新拷的本地文件常常还没
+        // 写进 `.dur`，`duration` 为 0，原来的 `if (variant > 0 && duration > 0L)`
+        // 会让 offset 恒为 0 —— 用户点「重置缩略图」每次都取同一批时间点，画面纹丝不动，
+        // 看着就像按钮坏了。这种情况改为「按档位递增固定的绝对时间点」：
+        //   variant 1 → 从 30s 起取，2 → 60s，…… 至少能换到不同位置。
+        val offset = when {
+            variant <= 0 -> 0L
+            duration > 0L -> minOf(30_000L * variant, duration / 2)
+            else -> 30_000L * variant
+        }
         val candidates = LinkedHashSet<Long>()
         if (duration > 0L) {
             candidates += (duration / 10).coerceIn(300L, minOf(10_000L, duration))
             candidates += (duration / 3).coerceAtLeast(0L)
             candidates += (duration * 2 / 3).coerceAtLeast(0L)
+        } else if (offset > 0L) {
+            // 时长未知 + 换图档：直接取档位对应的绝对秒数，并给前后各留一个邻近点
+            candidates += offset
+            candidates += offset + 5_000L
+            candidates += (offset - 5_000L).coerceAtLeast(0L)
         } else {
             candidates += 1_000L
             candidates += 5_000L
         }
         for (baseMs in candidates) {
-            val ms = (baseMs + offset).coerceAtMost(duration)
+            // 时长未知时不要 coerceAtMost(0) 把候选点压成 0
+            val ms = if (duration > 0L) (baseMs + offset).coerceAtMost(duration) else baseMs
             val frame = localFrameAt(context, item, ms * 1_000L, maxWidth, diag) ?: continue
             if (!isNearlyBlank(frame)) {
                 Log.i(TAG, "本地抽帧生成封面 位置=${ms}ms")
@@ -4324,15 +5962,34 @@ object Thumbnails {
         val local = item.source == MediaSource.LOCAL
         val key = keyOf(item)
         val n = (retryCounts[key] ?: 0) + 1
-        if (n > MAX_QUIET_RETRIES) {
-            Log.d(TAG, "缩略图重试已达上限，保持占位 ${item.title}")
+        // **超过快重试上限后不放弃，改成慢重试**（2026-12-10 关键修复）。
+        //
+        // 原来 `n > MAX_QUIET_RETRIES` 就直接 return，注释写的是「保持占位」——
+        // 于是额度用光后这张卡**再也不会被叫醒**，除非用户退出目录重进。
+        // 而 6 次快重试的退避加起来只有约 31 秒：
+        //   1.5 + 3 + 4.5 + 6 + 7.5 + 9 = 31.5s
+        // 对 5GB 的 x265 蓝光片源，31 秒里 NAS 稍慢、并发又有别的抢带宽，
+        // 六次全超时是很平常的事 —— 结果就是用户看到的
+        // **「生成几个图之后就不再新增了」**，而文件完全正常。
+        //
+        // 现在分两档：前 [MAX_QUIET_RETRIES] 次用短退避（快速补图），
+        // 之后继续用**长退避**（30 秒起、递增到 2 分钟）慢慢磨。
+        // 上界仍留（[MAX_SLOW_RETRIES]），避免真取不出画面的文件无限重试。
+        if (n > MAX_QUIET_RETRIES + MAX_SLOW_RETRIES) {
+            Log.d(TAG, "缩略图重试已达硬上限，保持占位 ${item.title}")
             return
         }
         retryCounts[key] = n
+        val delayMs = if (n <= MAX_QUIET_RETRIES) {
+            // 快档：一屏好几张同时失败时别一起顶上来，把带宽让给正在跑的那张
+            if (local) 3_000L * n else 1_500L * n
+        } else {
+            // 慢档：30 秒起，每轮 +30 秒，封顶 2 分钟
+            val step = n - MAX_QUIET_RETRIES
+            (30_000L * step).coerceAtMost(120_000L)
+        }
         workScope.launch {
-            // 退避：一屏好几张同时失败时别一起顶上来，把带宽让给正在跑的那张。
-            // 本地多半是在等媒体库出图，扫描不是毫秒级的，间隔取长一点。
-            kotlinx.coroutines.delay(if (local) 3_000L * n else 1_500L * n)
+            kotlinx.coroutines.delay(delayMs)
             if (unsupported.contains(item.id) || thumbMarkedDead(context, item)) return@launch
             bumpItem(item)
         }
@@ -4395,6 +6052,7 @@ object Thumbnails {
         retryCounts.clear()
         wakeCounts.clear()
         deepFallbackUsed.clear()
+        keyCache.clear()
         durationFailed.clear()
         durationInflight.clear()
         cuesAbsCache.clear()
@@ -4445,13 +6103,31 @@ object Thumbnails {
         _epoch.value += 1
     }
 
+    /**
+     * 缓存「条目 id + 变化标记 → 缓存 key」，避免主线程反复算 MD5。
+     *
+     * `MessageDigest.getInstance("MD5")` 每次都要新建引擎并做一次完整摘要，
+     * 再加上 `joinToString` 的 16 次字符串格式化 —— 单次约几十微秒。列表滚动时
+     * 每张卡每次重组都要调一到两次，一屏二十张、滚动每帧都在重算，属于「看不见
+     * 但一直在烧」的主线程开销。
+     *
+     * 条目本身的键只由「稳定路径 + 修改时间 + 大小」决定，这三样不变时结果必然相同，
+     * 所以按它们做缓存键是安全的。条目被重命名或文件被替换后键会变，缓存自然失效。
+     * 上限 [KEY_CACHE_LIMIT] 条，超出直接清空重来 —— 它是纯派生数据，清空无副作用。
+     */
+    private val keyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private const val KEY_CACHE_LIMIT = 2_000
+
     private fun keyOf(item: VideoItem): String {
         // SMB 用 smb:// 路径（本身稳定）；本地优先用真实文件路径。
         // 本地 id 是 MediaStore 的 content:// 行号，重新扫描、移动文件或清理媒体库后
         // 会变化 —— 行号一变，缩略图缓存与历史播放同时失效，用户看到的就是
         // 「过段时间记录既不能播、也没有图」。路径不随行号变化。
         val stable = item.localPath?.takeIf { it.isNotBlank() } ?: item.id
-        return keyOfStable(stable)
+        val memoKey = "$stable|${item.dateModified}|${item.sizeBytes}"
+        keyCache[memoKey]?.let { return it }
+        if (keyCache.size > KEY_CACHE_LIMIT) keyCache.clear()
+        return keyOfStable(stable).also { keyCache[memoKey] = it }
     }
 
     private fun keyOfStable(stable: String): String {
@@ -4615,5 +6291,11 @@ object Thumbnails {
         }
         failCounts.remove(from)?.let { failCounts[to] = it }
         retryCounts.remove(from)?.let { retryCounts[to] = it }
+        // key 缓存里凡是记着这条旧路径的都要丢掉：文件已经换了位置，旧映射会让
+        // 新路径的条目继续算回旧 key（它与 keyOfStable(toPath) 的结果对不上）。
+        if (keyCache.isNotEmpty()) {
+            val stalePrefix = "$fromPath|"
+            keyCache.keys.removeAll { it.startsWith(stalePrefix) }
+        }
     }
 }

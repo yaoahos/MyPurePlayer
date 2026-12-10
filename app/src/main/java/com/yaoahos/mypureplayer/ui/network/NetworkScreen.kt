@@ -180,6 +180,25 @@ fun NetworkScreen(navController: NavHostController) {
             navigationPending = false
         }
     }
+    // **闸门必须有兜底复位**（2026-12-09 修复「点共享位置没反应」）。
+    //
+    // 原来 `navigationPending` 的复位条件是 `!probingServer`，而 `probingServer`
+    // 只在预检协程正常跑完时才会被置 null。一旦 `SmbClient.list` 挂住（NAS 上该共享
+    // 已不存在、或网络半死时阻塞读不返回），两个标记会**同时永久为 true**，此后
+    // `openServer` 第 193 行 `if (navigationPending || probingServer) return` 会把
+    // 每一次点击都吞掉 —— 用户看到的就是「点这个共享位置完全没反应，只有切页正常」。
+    //
+    // 真机复现路径：点一个共享 → 该共享在 NAS 上已失效 → 预检阻塞 → 之后怎么点都无反应，
+    // 且连转圈都不出现（因为 `showServerSpinner` 也在同一个死锁里）。
+    // 这里加一个上限：超过 12 秒无论预检是否返回，都强制复位闸门，让用户能再次点击。
+    LaunchedEffect(navigationPending, probingServerId) {
+        if (!navigationPending && probingServerId == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(12_000L)
+        if (navigationPending || probingServerId != null) {
+            navigationPending = false
+            probingServerId = null
+        }
+    }
 
     /**
      * 打开共享。
@@ -207,9 +226,18 @@ fun NetworkScreen(navController: NavHostController) {
         }
         probingServerId = server.id
         scope.launch {
-            val probed = runCatching { SmbClient.list(server, server.rootPath) }
-            probingServerId = null
-            navigationPending = false
+            val probed = try {
+                // 预检本身要有上限：`SmbClient.list` 内部虽有 socket 超时，
+                // 但认证阶段在某些固件上会反复重试，整体可能远超单次读超时。
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    runCatching { SmbClient.list(server, server.rootPath) }
+                } ?: Result.failure(java.util.concurrent.TimeoutException("预检超时"))
+            } finally {
+                // **无条件复位**：无论正常、异常还是超时，闸门都必须放开，
+                // 否则后续点击会被永久吞掉（见上方 LaunchedEffect 的说明）。
+                probingServerId = null
+                navigationPending = false
+            }
             val failure = probed.exceptionOrNull()
             when {
                 failure != null -> Alerts.error(

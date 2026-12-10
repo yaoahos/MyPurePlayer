@@ -60,6 +60,7 @@ import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.IssueText
 import com.yaoahos.mypureplayer.data.PlayModes
 import com.yaoahos.mypureplayer.data.VaultRepo
 import com.yaoahos.mypureplayer.ui.Routes
@@ -540,7 +541,7 @@ fun SettingsScreen(navController: NavHostController) {
                         scope.launchUi {
                             Graph.vault.setMode(VaultRepo.MODE_ENCRYPT).fold(
                                 onSuccess = { Notice.success("已设为加密保存") },
-                                onFailure = { Notice.error(it.message ?: "切换失败") },
+                                onFailure = { Notice.error(IssueText.reason(it, "切换失败")) },
                             )
                         }
                     }
@@ -559,7 +560,7 @@ fun SettingsScreen(navController: NavHostController) {
                         scope.launchUi {
                             Graph.vault.setMode(VaultRepo.MODE_HIDDEN).fold(
                                 onSuccess = { Notice.success("已设为隐藏保存") },
-                                onFailure = { Notice.error(it.message ?: "切换失败") },
+                                onFailure = { Notice.error(IssueText.reason(it, "切换失败")) },
                             )
                         }
                     }

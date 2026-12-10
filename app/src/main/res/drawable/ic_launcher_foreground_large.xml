@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  应用图标前景（第 26 版）：立体蓝球 + 白色播放三角。
+
+  这一版是三方评审（品牌 / 图标设计 / 严格评审）后的收尾，四处：
+
+    ① 盘缘暗环降到 60%。旧版是整圈 36% 的等强度暗环，实测正上方被压暗
+      16.7 L*（62.5 → 45.8），球顶比球腰还暗，光照模型自相矛盾。
+      但整段删掉也不行：试过 0 / 40 / 60 / 80 / 100% 五档，0% 时边缘没有
+      收口，球读成「一张带渐变的圆片」。60% 是平衡点 ——
+      顶缘 L* 54.2、腰内 62.2、底缘 37.9，球顶只被压 5.6 L*，边缘仍收得住。
+
+    ② 亮心上移 38.6 → 36.6。旧亮芯的下半被三角上边（y≈40.5）切掉，
+      球最亮的地方只露出一条月牙；上移 2 单位后亮芯完整落在三角之上。
+
+    ③ 删除「壁内反光环」。4% 峰值被暗环埋住，任何尺寸都读不出来，
+      是纯装饰层；一并删掉第 25 版遗留的空 group（只剩一个 clip-path）。
+
+    ④ 投影保留 r=24 的软影，不外扩。
+
+  分层（同心于 54,54，盘半径 28.8）：
+    投影   radial r=24，y 压扁 0.25，0.4 起衰减
+    盘面   radial，亮心 (54,36.6)：#A6C0FF → #5F88FF → #3363F0 → #2350DC
+    接触边 0.72→1.0 的渐进暗环，末端 21%（第 25 版的 60%）
+    三角   严格等边，质心 (54,54)，边长 24，缩放 1.125
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 桌面专用版（2026-12-10 定稿）：圆的比例与原版一致（盘径 57.6），
+         软件内徽章继续用 ic_launcher_foreground.xml 原件，两者圆大小相同。
+         曾试过 1.12 倍放大（盘径 64.5），真机观感「圆太大」，已回退。
+
+         三角为严格等边三角形（边长 24、高 20.78），2026-12-10 二次调整：
+         桌面观感「三角偏小且偏左」，故缩放 1.125 → 1.26，并加 translateX=+1.2
+         做视觉补偿（尖头朝右时面积偏左，几何质心居中会读成偏左）。
+         补偿后质心 (55.2,54)，视觉重心落在球心 (54,54)。 -->
+    <group android:pivotX="54" android:pivotY="54"
+        android:scaleX="1.0" android:scaleY="1.0">
+
+    <!-- ① 投影：rx 24 < 盘半径 28.8，不出左右，只从下沿露出一条软影 -->
+    <group
+        android:pivotX="54.5"
+        android:pivotY="82"
+        android:scaleY="0.25">
+        <path android:pathData="M54.5,58 C67.75,58 78.5,68.75 78.5,82 C78.5,95.25 67.75,106 54.5,106 C41.25,106 30.5,95.25 30.5,82 C30.5,68.75 41.25,58 54.5,58 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="radial"
+                    android:centerX="54.5"
+                    android:centerY="82"
+                    android:gradientRadius="24">
+                    <item android:offset="0" android:color="#403C5C94" />
+                    <item android:offset="0.4" android:color="#2A3C5C94" />
+                    <item android:offset="1" android:color="#003C5C94" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- ② 盘面：亮心 (54,36.6)，10% 就到 #86A6FF，末端 #2350DC。
+         球感全靠这一层：亮芯到盘底跨 23 L*，中间单调下降，没有平台段。 -->
+    <path android:pathData="M54,25.2 C69.91,25.2 82.8,38.09 82.8,54 C82.8,69.91 69.91,82.8 54,82.8 C38.09,82.8 25.2,69.91 25.2,54 C25.2,38.09 38.09,25.2 54,25.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="36.6"
+                android:gradientRadius="34.6">
+                <item android:offset="0" android:color="#F7A6C0FF" />
+                <item android:offset="0.10" android:color="#F786A6FF" />
+                <item android:offset="0.28" android:color="#F75F88FF" />
+                <item android:offset="0.52" android:color="#F74776FB" />
+                <item android:offset="0.75" android:color="#F73363F0" />
+                <item android:offset="0.90" android:color="#F72A5AE6" />
+                <item android:offset="1" android:color="#F72350DC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- ②b 接触暗边：0.72→1.0 的渐进暗环，末端 21%。
+         只压最外 8 个单位、没有折点，作用是「收口」而不是描边：
+         球面渐变负责明暗，这一层负责让轮廓在浅底板上有个边。 -->
+    <group>
+        <clip-path android:pathData="M54,25.2 C69.91,25.2 82.8,38.09 82.8,54 C82.8,69.91 69.91,82.8 54,82.8 C38.09,82.8 25.2,69.91 25.2,54 C25.2,38.09 38.09,25.2 54,25.2 Z" />
+        <path android:pathData="M54,25.2 C69.91,25.2 82.8,38.09 82.8,54 C82.8,69.91 69.91,82.8 54,82.8 C38.09,82.8 25.2,69.91 25.2,54 C25.2,38.09 38.09,25.2 54,25.2 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="radial"
+                    android:centerX="54"
+                    android:centerY="54"
+                    android:gradientRadius="28.8">
+                    <item android:offset="0" android:color="#00000000" />
+                    <item android:offset="0.5" android:color="#00000000" />
+                    <item android:offset="0.72" android:color="#0616233F" />
+                    <item android:offset="0.87" android:color="#1016233F" />
+                    <item android:offset="0.95" android:color="#1E16233F" />
+                    <item android:offset="1" android:color="#3716233F" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- ③ 播放三角：严格等边（边长 24、高 20.78），缩放 1.26、translateX +1.2。
+         圆角半径缩放后 1.39；pivot 与球心同点，质心右移 1.2 补偿尖头形状
+         的视觉左偏，视觉重心回到球心。 -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1.26"
+        android:scaleY="1.26"
+        android:translateX="1.2">
+
+        <path
+            android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="47"
+                    android:startY="42"
+                    android:endX="68"
+                    android:endY="66">
+                    <item android:offset="0" android:color="#FFFFFFFF" />
+                    <item android:offset="0.45" android:color="#FFFAFCFF" />
+                    <item android:offset="1" android:color="#FFF1F6FF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- 三角内部的玻璃棱：左上亮、右下暗，clip 在三角内 -->
+        <group>
+            <clip-path android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z" />
+            <path android:pathData="M41,37h28v34h-28z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:type="linear"
+                        android:startX="47"
+                        android:startY="42"
+                        android:endX="68"
+                        android:endY="66">
+                        <item android:offset="0" android:color="#70FFFFFF" />
+                        <item android:offset="0.5" android:color="#14FFFFFF" />
+                        <item android:offset="1" android:color="#00FFFFFF" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+
+        <!-- 三角描边：0.45 宽、峰值 12% 白，只做边缘收口，不做发光 -->
+        <path
+            android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z"
+            android:strokeWidth="0.45"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round"
+            android:fillColor="#00000000">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="47"
+                    android:startY="41"
+                    android:endX="68"
+                    android:endY="67">
+                    <item android:offset="0" android:color="#1FFFFFFF" />
+                    <item android:offset="0.45" android:color="#10FFFFFF" />
+                    <item android:offset="1" android:color="#06FFFFFF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    </group>
+</vector>

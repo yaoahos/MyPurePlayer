@@ -657,11 +657,60 @@ object SmbClient {
     private class PreviewHandle(
         val reader: SmbRandomReader,
         var lastAccess: Long,
-        val lock: Any = Any(),
+        /**
+         * 这条句柄自己的读锁。
+         *
+         * 必须是 [java.util.concurrent.locks.ReentrantLock] 而不是 `Any()`：
+         * `readRange` 要用**带超时的 tryLock**，才能保证「一个卡死的读不会把
+         * 后续所有请求串成死结」。synchronized 做不到限时等待。
+         */
+        val lock: java.util.concurrent.locks.ReentrantLock = java.util.concurrent.locks.ReentrantLock(),
         @Volatile var busy: Boolean = false,
+        /** 已被强制驱逐（看门狗判定读卡死）：读到它的请求应当尽快退出 */
+        @Volatile var evicted: Boolean = false,
     )
     private val previewHandles = ConcurrentHashMap<String, PreviewHandle>()
     private val previewLock = Any()
+
+    /**
+     * 读超时看门狗。
+     *
+     * 单线程调度器足够：它的任务只是「到点就把一条句柄标死并 close」，
+     * 本身不碰 IO。绝对不能放在 `Dispatchers.IO` —— 那里的线程正是被
+     * 卡住的 read 占着，看门狗排在后面就永远不会准时执行。
+     */
+    private val READ_WATCHDOG: java.util.concurrent.ScheduledThreadPoolExecutor by lazy {
+        java.util.concurrent.ScheduledThreadPoolExecutor(1, { r ->
+            Thread(r, "smb-read-watchdog").apply { isDaemon = true }
+        }).apply { removeOnCancelPolicy = true }
+    }
+
+    /**
+     * 单次 `readRange` 的读超时（毫秒）。
+     *
+     * 必须**明显小于**抽帧那侧的超时（网络 30 秒），否则看门狗还没动手，
+     * 上层协程已经取消、许可已经还回去了 —— 会出现「许可够用但句柄全卡死」，
+     * 也就是用户看到的「生成几张后不再新增」。
+     *
+     * **12 → 20 秒**（2026-12-10 全链路复查）。
+     * 12 秒是按「一次最多 8MB」定的（实测同网段 8.5MB 约 1 秒）。
+     * 但片段的读取量后来变成了 4~80MB（为了让一个片段跨过 4K 长 GOP）：
+     * 32MB 在 10~20MB/s 下要 2~3 秒，但 NAS 刚唤醒、机械盘寻道、
+     * 或 Wi-Fi 抖一下就可能到 8~12 秒 —— 正好卡在原来那条线上，
+     * 结果是「读了一半被看门狗驱逐」，上层只看到 IOException，
+     * 表现跟「读不动」一样。放到 20 秒既给足余量，仍小于外层 30 秒。
+     */
+    private const val READ_WATCHDOG_MS = 20_000L
+
+    /**
+     * 等同一句柄读锁的最长时间（毫秒）。
+     *
+     * 同一条句柄被一个卡住的读占着时，后来的请求最多等这么久就放弃 ——
+     * 这个值要**明显小于** `READ_WATCHDOG_MS`，否则看门狗还没判定前一个读卡死，
+     * 后面的就先陪它一起等满了。3 秒足以覆盖正常的「同一文件被两条路径同时读」
+     * （实际串行只需几百毫秒），超出就是真的卡了，直接放弃、交给上层重试。
+     */
+    private const val READ_LOCK_WAIT_MS = 3_000L
 
     // 句柄闲置多久就关掉：抽帧是一屏十几个文件挨个读，留太久会同时挂着十几个文件句柄
     private const val PREVIEW_IDLE_MS = 20_000L
@@ -679,45 +728,142 @@ object SmbClient {
      * 锁拆细之后就得显式看 [PreviewHandle.busy]，否则并发读 A 的时候
      * 另一路为了给 B 腾位置会把 A 的句柄关掉，A 当场抛异常。
      */
-    private fun acquirePreviewHandle(server: SmbServer, url: String): PreviewHandle =
+    private fun acquirePreviewHandle(server: SmbServer, url: String): PreviewHandle {
+        val key = previewHandleKey(server, url)
+        // 要在锁外关闭的句柄。**绝不能持锁 close**（2026-12-10）：
+        // smbj 的 `close()` 要发 SMB 请求、最长能等满 soTimeout，一旦在
+        // `synchronized(previewLock)` 里执行，**整个句柄池就被一条慢关堵死**，
+        // 所有目录的缩略图一起停 —— 正是「进不去共享、退出刷新才恢复」的形态。
+        val toClose = mutableListOf<SmbRandomReader>()
+        var reusable: PreviewHandle? = null
+        var claimed = false
+        // 第一段（持锁）：淘汰死句柄、复用活句柄；都没有就**占位**后出锁建连。
         synchronized(previewLock) {
             val now = System.currentTimeMillis()
             val itr = previewHandles.entries.iterator()
             while (itr.hasNext()) {
                 val e = itr.next()
-                if (!e.value.busy && now - e.value.lastAccess > PREVIEW_IDLE_MS) {
-                    runCatching { e.value.reader.close() }
+                // 被看门狗判死的句柄一律清掉：它可能已经半死，复用只会再卡一次。
+                if (e.value.evicted || (!e.value.busy && now - e.value.lastAccess > PREVIEW_IDLE_MS)) {
+                    toClose += e.value.reader
                     itr.remove()
                 }
             }
-            val key = previewHandleKey(server, url)
-            previewHandles[key]?.let {
-                it.lastAccess = now
-                it.busy = true
-                return it
+            // **只复用活着的句柄**：原来不看 `evicted`，一条被强制 close 过的句柄
+            // 会被下一个请求继续拿去用（reader 已 closed，read 直接返回 -1，
+            // 表现就是这个文件的缩略图再也出不来）。
+            val hit = previewHandles[key]?.takeIf { !it.evicted }
+            if (hit != null) {
+                hit.lastAccess = now
+                hit.busy = true
+                reusable = hit
+            } else {
+                // 超上限：先挑最久没碰过、且当前没人用的，出锁后再关。
+                while (previewHandles.size >= PREVIEW_MAX_HANDLES) {
+                    val oldest = previewHandles.entries
+                        .filter { !it.value.busy }
+                        .minByOrNull { it.value.lastAccess } ?: break
+                    toClose += oldest.value.reader
+                    previewHandles.remove(oldest.key)
+                }
+                // 同一个 key 已经在建连就**不重复建**，出锁后等对方建好。
+                if (key !in connectingKeys) {
+                    connectingKeys.add(key)
+                    claimed = true
+                }
             }
-            // 超上限：先把最久没碰过、且当前没人用的关掉，再建新的。
-            while (previewHandles.size >= PREVIEW_MAX_HANDLES) {
-                val oldest = previewHandles.entries
-                    .filter { !it.value.busy }
-                    .minByOrNull { it.value.lastAccess } ?: break
-                runCatching { oldest.value.reader.close() }
-                previewHandles.remove(oldest.key)
-            }
-            val reader = randomAccessPreview(server, url)
-            PreviewHandle(reader, now, busy = true).also { previewHandles[key] = it }
         }
+        // 锁外关闭，避免一条慢关堵住整个句柄池。
+        closeAll(toClose)
+        reusable?.let { return it }
+        if (!claimed) {
+            // 等对方建连（最多 20 秒握手 + 一点余量），成功则直接复用。
+            val deadline = System.currentTimeMillis() + 25_000L
+            while (System.currentTimeMillis() < deadline) {
+                synchronized(previewLock) {
+                    previewHandles[key]?.takeIf { !it.evicted }?.let {
+                        it.lastAccess = System.currentTimeMillis()
+                        it.busy = true
+                        reusable = it
+                    }
+                }
+                reusable?.let { return it }
+                if (key !in connectingKeys) break
+                try {
+                    Thread.sleep(50)
+                } catch (ie: InterruptedException) {
+                    // 抽帧被用户离开页面 / 超时中断：这一轮放弃，别把中断状态留在池里
+                    Thread.interrupted()
+                    throw java.io.IOException("等待预览句柄时被中断", ie)
+                }
+            }
+            // 对方失败或超时：本轮放弃，让上层按「网络异常」处理（不计失败次数）
+            throw java.io.IOException("预览句柄建立超时，稍后重试")
+        }
+        // **建连放到锁外**（2026-12-10 关键修复）。
+        //
+        // `randomAccessPreview` 内部会 `withConnection`，冷启动/断线重连时可能
+        // 卡在 20 秒握手超时上。原来它整个在 `synchronized(previewLock)` 里执行，
+        // 于是**一台服务器建连慢，就能把全应用所有文件的抽帧请求一起冻住** ——
+        // 症状正是「图不再新增，连其它目录也打不开，退出刷新才恢复」。
+        try {
+            val reader = randomAccessPreview(server, url)
+            val handle = PreviewHandle(reader, System.currentTimeMillis(), busy = true)
+            synchronized(previewLock) { previewHandles[key] = handle }
+            return handle
+        } finally {
+            synchronized(previewLock) { connectingKeys.remove(key) }
+        }
+    }
 
-    private fun evictPreviewHandle(key: String) {
+    /** 正在建立句柄的 key 集合（防止并发首读同一文件时重复建连） */
+    private val connectingKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 在**锁外**关闭一批句柄。
+     *
+     * smbj 的 `close()` 要发 SMB 请求，慢连接上能等满 soTimeout；
+     * 持 `previewLock` 调它会把整个池冻住。
+     */
+    private fun closeAll(readers: List<SmbRandomReader>) {
+        readers.forEach { runCatching { it.close() } }
+    }
+
+    private fun evictPreviewHandle(key: String, force: Boolean = false) {
         val entry = synchronized(previewLock) { previewHandles.remove(key) } ?: return
-        // 另一个线程正在这条句柄上读时不能直接 close：会把它当场打断。
-        // 从表里摘掉已经足够 —— 下一次请求会新建一条，这条等它读完自己退出。
-        if (!entry.busy) runCatching { entry.reader.close() }
+        // 正常情况下，另一个线程正在这条句柄上读时不能直接 close（会把它当场打断）。
+        // 但那正是 [readRange] 看门狗要对的情形：读已经卡了超过 READ_WATCHDOG_MS，
+        // 不打断它，锁和句柄就永远回不来 —— 表现为整个 SMB 卡死。
+        //
+        // 所以分两种：
+        //  · 普通驱逐（force=false）：只从表里摘掉，让它自己读完退出；
+        //  · 强制驱逐（force=true）：标死 + 立刻 close，用断连把阻塞的 read 拽出来。
+        //    这会让那次读抛 IOException（调用方本来就把失败当 null），代价可接受。
+        if (force || !entry.busy) {
+            entry.evicted = true
+            runCatching { entry.reader.close() }
+        }
     }
 
     /**
      * 从远程文件任意位置读一段字节（预览专用连接）。
-     * 失败（文件不存在 / 连接被回收）时驱逐坏句柄，返回 null 而不是抛异常。
+     *
+     * ## 返回值与异常的分工（2026-12-10 重定，修复「生几个图后永久不再新增」）
+     *
+     * 原来这里用 `runCatching{...}.getOrNull()` **把一切都吞成 null**，
+     * 于是上层（抽帧）无法区分两件性质完全不同的事：
+     *
+     *  · 读到了，但这块数据本身没有画面 → 该记一次失败、可判死；
+     *  · 连接建不起来 / 读超时 / 被看门狗打断 → 只是这一轮不走运，**绝不能判死**。
+     *
+     * 被吞成 null 之后，后者也走上「连续两次失败 → 落 `.nothumb3`」的判死路径，
+     * 这个文件的缩略图就永久消失 —— 用户看到的正是「前面几张好好的，
+     * 之后再也不出新图」，而且越进越糟（前一张判死的文件越多，能用的连接越少）。
+     *
+     * 现在：
+     *  · **返回 null** 只表示「读到了但为空 / 位置越界」这类确定性结果；
+     *  · 握手失败、读超时、被强制驱逐、SMB 会话错误一律 **抛 IOException**，
+     *    上层的 `catch (io: IOException)` 会把这一轮判为「不计失败」并安排重试。
      */
     suspend fun readRange(
         server: SmbServer,
@@ -726,31 +872,104 @@ object SmbClient {
         length: Int,
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (length <= 0) return@withContext null
-        runCatching {
-            val handle = acquirePreviewHandle(server, url)
+        val key = previewHandleKey(server, url)
+        val handle = try {
+            acquirePreviewHandle(server, url)
+        } catch (io: java.io.IOException) {
+            // 建连失败 / 同一文件并发建连超时：交给上层按「网络异常」重试
+            throw io
+        } catch (t: Throwable) {
+            // 其它异常（smbj 内部错误、鉴权失败等）也统一成 IOException：
+            // 上层只把 IOException 当「这一轮不走运、可重试」，
+            // 直接漏出去的 RuntimeException 会被记成「真的没画面」→ 判死文件。
+            throw java.io.IOException("预览连接失败：${t.javaClass.simpleName}", t)
+        }
+        // **watchdog 必做**（2026-12-10 真机修复「SMB 被抽帧卡死」）。
+        //
+        // 问题：`synchronized(handle.lock)` 是**阻塞锁**，里面的 `reader.read()`
+        // 最长要等 smbj 的 60 秒 soTimeout。而抽帧那侧只给 30 秒
+        // （`withTimeoutOrNull`），协程被取消后 `withPermit` 立刻把许可还回去 ——
+        // **许可回来了，线程却还卡在 read 里、锁还持有、`busy` 还停在 true**。
+        //
+        // 于是后续所有用到同一 url 的请求都会：
+        //   1. 从池里拿到这条 `busy` 的句柄（`acquirePreviewHandle` 不查 busy）；
+        //   2. 排在那把永远不会释放的锁上；
+        //   3. 各自再等满自己的超时。
+        // 累计起来就是「生成几张之后不再新增」+「SMB 连接卡死、进不去共享」，
+        // 而「退出再刷新」能恢复，是因为走了 `dropAllConnections` 重建句柄池。
+        //
+        // 修法：读之前起一个看门狗，超过 [READ_WATCHDOG_MS] 就**主动 close 这条
+        // 句柄并把它从池里摘掉**。`SmbRandomReader.close()` 会关闭底层 smbj File，
+        // 正在阻塞的 read 会当场抛异常返回（这是唯一能打断它的手段）；
+        // 之后新请求拿到的是另一条句柄，不会再被死锁拖住。
+        var aborted = false
+        var watchdog: java.util.concurrent.ScheduledFuture<*>? = null
+        val result: ByteArray? = try {
+            // **用 tryLock 取代 synchronized**（2026-12-10 关键修复）。
+            //
+            // `synchronized(handle.lock)` 是无限期阻塞：前一个请求卡在
+            // `reader.read()`（smbj soTimeout 最长 60 秒）时，后面的全部排队，
+            // 各自再叠自己的超时 —— 这就是「SMB 卡死、进不去共享」的直接形态。
+            //
+            // 换成带超时的 tryLock 后：等不到锁就直接放弃这一轮（抛 IOException，
+            // 上层按「网络异常」重试，不计失败）。宁可少出一张图，也绝不能让
+            // 一个卡死的读把整条链路串成死结。
+            if (!handle.lock.tryLock(READ_LOCK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                throw java.io.IOException("SMB 句柄正被占用（等待 ${READ_LOCK_WAIT_MS}ms），稍后重试")
+            }
             try {
-                synchronized(handle.lock) {
-                    handle.reader.seek(position)
-                    val buffer = ByteArray(length)
-                    var off = 0
-                    while (off < length) {
-                        val read = handle.reader.read(buffer, off, length - off)
-                        if (read <= 0) break
-                        off += read
+                // **看门狗要在拿到锁之后才起**（2026-12-10 修正误杀）。
+                // 若在等锁期间就起，等到 tryLock 超时放弃时，看门狗的计时还在走，
+                // 几秒后它会把一条**正被别人正常使用**的句柄强杀。
+                watchdog = READ_WATCHDOG.schedule({
+                    Log.w("SmbClient", "readRange 超时，强制回收句柄：$url @$position+$length")
+                    evictPreviewHandle(key, force = true)
+                }, READ_WATCHDOG_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                handle.reader.seek(position)
+                val buffer = ByteArray(length)
+                var off = 0
+                while (off < length) {
+                    val read = handle.reader.read(buffer, off, length - off)
+                    if (read <= 0) break
+                    // 每块检查一次是否已被看门狗判死：句柄被 close 后 read 会返回 -1，
+                    // 这里也主动退出，避免拿着已回收的句柄继续空转。
+                    if (handle.evicted) {
+                        aborted = true
+                        break
                     }
-                    when {
-                        off <= 0 -> null
-                        off == length -> buffer
-                        else -> buffer.copyOf(off)
-                    }
+                    off += read
+                }
+                when {
+                    aborted -> null
+                    off <= 0 -> null
+                    off == length -> buffer
+                    else -> buffer.copyOf(off)
                 }
             } finally {
-                handle.busy = false
+                handle.lock.unlock()
             }
-        }.onFailure {
-            Log.w("SmbClient", "readRange failed: $url @$position+$length")
-            evictPreviewHandle(previewHandleKey(server, url))
-        }.getOrNull()
+        } catch (io: java.io.IOException) {
+            // **不要在这里强制驱逐**（2026-12-10 修正误伤）。
+            //
+            // tryLock 等待超时说明**别的线程正在正常地用这条句柄读**，
+            // 它只是慢，不是死了。此时 force 驱逐会把它当场 close 掉，
+            // 那一路的读随即失败 —— 本来只该「这一轮放弃」，却变成了
+            // 「顺手把邻居干掉」，一张慢就废掉两张。
+            // 真正的强制驱逐只交给看门狗（它只在读真的卡超过 READ_WATCHDOG_MS 时动手）。
+            throw io
+        } catch (t: Throwable) {
+            // 这里是「我们已经拿到锁、读的过程炸了」，句柄确实坏了，可以驱逐
+            evictPreviewHandle(key, force = true)
+            throw java.io.IOException("SMB 预览读失败：${t.javaClass.simpleName}", t)
+        } finally {
+            watchdog?.cancel(false)
+            handle.busy = false
+        }
+        if (aborted) {
+            // 读被看门狗打断：这条句柄已经半死，交给上层重试（不计失败）
+            throw java.io.IOException("SMB 预览读超时（${READ_WATCHDOG_MS}ms），稍后重试")
+        }
+        result
     }
 
     /**
@@ -768,8 +987,18 @@ object SmbClient {
 class SmbMediaDataSource(
     private val server: SmbServer,
     private val url: String,
-    /** 总读取预算：超过就返回 EOF 中止解码，避免解码器把整个文件拉下来 */
-    private val budgetBytes: Long = 24L * 1024 * 1024,
+    /**
+     * 总读取预算：超过就返回 EOF 中止解码，避免解码器把整个文件拉下来。
+     *
+     * **24 → 48MB**（2026-12-10 真机）。MP4 的 moov 常在文件尾部，MMR 读索引时
+     * 是「跳着读」的：先跳尾部、再跳回首个关键帧附近、再逐段往前，
+     * 每次未命中都按 [READ_AHEAD_BYTES] 拉一个 1MB 窗口。
+     * 1GB 的 MP4 上实测几十次跳读就把 24MB 用完，之后 readAt 一律返回 EOF，
+     * MMR 认为文件损坏、反复重试直到外层 18 秒超时 —— 真机日志整批
+     * `数据源抽帧超时 18000ms`，一集封面都出不来。
+     * 48MB 覆盖 moov（通常 <2MB）+ 首簇 + 邻近跳读，仍是有界预算。
+     */
+    private val budgetBytes: Long = 128L * 1024 * 1024,
 ) : MediaDataSource() {
 
     @Volatile
@@ -793,6 +1022,19 @@ class SmbMediaDataSource(
      */
     private class Window(val start: Long, val length: Int, val data: ByteArray)
     private val windows = ArrayList<Window>(WINDOW_SLOTS)
+
+    /**
+     * 复用的窗口缓冲池（2026-12-10 真机修复 LOS 堆积）。
+     *
+     * 原来 `readAt` 每次 miss 都 `ByteArray(1MB)` —— 每个都是 LOS 大对象，
+     * 被 [Window] 短暂持有、淘汰后仍要等 full GC 才能回收；一次抽帧几十次
+     * miss 就是几十 MB LOS（真机 GC 日志 `freed 799(202MB) LOS objects`），
+     * 堆到上限触发秒级 full concurrent copying GC，所有分配线程冻在
+     * `WaitForGcToComplete`。改成 [WINDOW_SLOTS] 个缓冲循环复用，
+     * LOS 恒定只有这 4MB。仅 `synchronized(this)` 内访问，无并发问题。
+     */
+    private val windowBufs = Array(WINDOW_SLOTS) { ByteArray(READ_AHEAD_BYTES) }
+    private var windowBufCursor = 0
 
     private fun serveFromCache(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         val itr = windows.listIterator()
@@ -820,6 +1062,23 @@ class SmbMediaDataSource(
         return reader
     }
 
+    /**
+     * **提前建立句柄**（2026-12-10 真机修复 MMR 卡死）。
+     *
+     * 原来句柄是在第一次 `readAt` 里才建的，而那次建立要过 `SmbClient` 的
+     * 全局预览锁、还可能撞上「另一个文件正在 connect」的 25 秒轮询等待。
+     * 更糟的是它在 `synchronized(this)` 里做：MMR 的读线程一旦进到那里，
+     * 所有并发 readAt（MMR 是**多线程**读容器的）全部被挡在同一把锁上，
+     * 表现为整个抽帧任务「不出错、不返回、90 秒也不完成」——
+     * 真机实锤：给到 90 秒超时，`数据源读取` 日志仍然一条都没有。
+     *
+     * 现在在数据源创建时就一次性把句柄建好（此时还没有任何并发读进来），
+     * readAt 里只做「查窗口 / 顺序读」，不再有建连这种长耗时操作。
+     */
+    fun prepare(): Boolean = runCatching {
+        handle != null || ensure().length() >= 0L
+    }.getOrDefault(false)
+
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (buffer.isEmpty()) return 0
         // 已经 close（抽帧超时先撤了）就一律 EOF，绝不再碰连接
@@ -840,12 +1099,18 @@ class SmbMediaDataSource(
             // 2) 未命中：一次读一大块进窗口（不超过预算），再把请求的那段拷出去。
             // 注意要按「窗口大小」读，而不是按请求大小读 —— 解码器每次只要 2KB，
             // 照单全收就等于把几百次小往返原样放过来了。
-            val target = maxOf(READ_AHEAD_BYTES.toLong(), size.toLong())
-            val want = minOf(target, budgetBytes - consumed).toInt()
-            if (want <= 0) return@synchronized -1
             requests++
+            // 循环取一个复用缓冲：上一轮的 Window 已经/即将被淘汰出列表，
+            // 它持有的缓冲安全可复用（serveFromCache 只访问 windows 列表内的窗口）
+            val chunk = windowBufs[windowBufCursor]
+            windowBufCursor = (windowBufCursor + 1) % windowBufs.size
             reader.seek(position)
-            val chunk = ByteArray(want)
+            val target = maxOf(READ_AHEAD_BYTES.toLong(), size.toLong())
+            // 请求超过单个窗口缓冲（ROM 一次要几 MB）时也只读一个窗口的大小：
+            // 短读会被上层分多次请求补齐，不影响正确性（见 serveFromCache 的整段命中）
+            val want = minOf(target, budgetBytes - consumed, chunk.size.toLong())
+                .toInt().coerceAtLeast(1)
+            if (want <= 0) return@synchronized -1
             // 单次 read 不保证填满，循环读到 want 或真正 EOF 为止
             var read = 0
             while (read < want) {

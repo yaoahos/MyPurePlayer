@@ -180,13 +180,15 @@ class CloudBackupWorker(
             BackupPrefs.markSync(context, result.at, "自动备份完成")
             Result.success()
         } catch (t: Throwable) {
-            val message = t.message ?: "自动备份失败"
-            // 只有「重试也没用」的才算真失败；超时、DNS、5xx 等交给 WorkManager 退避重试
-            val permanent = isPermanentBackupFailure(message)
+            // 判定要不要重试用**原始**异常（里面才有 5xx/超时的细节），
+            // 但写给用户看的那句要翻译（2026-12-09，同 UpdatePrompt 的修正）。
+            val raw = t.message.orEmpty()
+            val permanent = isPermanentBackupFailure(raw)
+            val shown = IssueText.reason(t, "自动备份失败")
             BackupPrefs.markSync(
                 context,
                 System.currentTimeMillis(),
-                if (permanent) message else "$message（将自动重试）",
+                if (permanent) shown else "$shown（将自动重试）",
             )
             if (permanent) Result.success() else Result.retry()
         }

@@ -338,15 +338,45 @@ fun SmbBrowserScreen(
 
     // 进入目录即恢复封面抽帧（播放网络视频时会临时暂停，把通道让给首帧）
     LaunchedEffect(Unit) { Thumbnails.resumeRemoteThumbs() }
+
+    // 转场期间暂停**现生成**缩略图（2026-12-09 新增，与本地页同一套）。
+    //
+    // 网络抽帧单张要读 4MB 片段再做 4K 解码，比本地系统图重一个量级。进一个大目录时
+    // 首屏二十多张卡若在滑入动画期间一起开工，实测卡顿率 31~38%、90 分位 850ms、
+    // 线程数从 44 涨到 118（`DefaultDispatcher` 独占 71 个）。
+    //
+    // 暂停的只是「现生成」：磁盘/内存命中的图照常立刻返回，卡片一出现就有图；
+    // 落位后 `resumeLocalThumbs` 自增版本号，没图的卡片自动补，不需要用户重进。
+    LaunchedEffect(path) {
+        Thumbnails.pauseLocalThumbs()
+        try {
+            kotlinx.coroutines.delay(320L)
+        } finally {
+            Thumbnails.resumeLocalThumbs()
+        }
+    }
+
     androidx.compose.runtime.DisposableEffect(Unit) {
         // 浏览期间保持 Wi-Fi 低延迟：否则 2.4G 省电会把每个 SMB 往返拖到 20ms 以上，
         // 列目录、抽帧、播放首帧全跟着慢（详见 WifiPerf 的说明）。
         com.yaoahos.mypureplayer.data.WifiPerf.acquire(context)
         onDispose {
-            // 离开页面：**取消本页还在排队的抽帧**，不要再广播唤醒。
-            // 原来这里调 resumeRemoteThumbs —— 既让旧目录任务继续跑，又触发一次
-            // 全屏重取风暴；连续进出多个目录后队列被旧任务堵死，重置缩略图排不进队。
-            Thumbnails.cancelPendingThumbs()
+            // 离开页面：**不再广播唤醒**，但也不取消已经排队的抽帧。
+            //
+            // 原来这里调 `cancelPendingThumbs()`，理由是「旧目录任务堵死队列，重置缩略图
+            // 排不进队」。真机实测（2026-12-09）证明代价远大于收益：
+            //
+            //  · `DisposableEffect(Unit)` 的 onDispose 不只在「退出目录」时触发 ——
+            //    点进播放页、切到历史/播放列表、页面转场重建，都会执行到这里；
+            //  · 那一刻整批抽帧任务被 cancel。它们往往已经读完 4.4MB 数据、正要解码，
+            //    取消后这一轮流量白费、结果不落盘；
+            //  · 用户回到列表看到的是「一屏 28 集只有 2 集有图，其余全是灰色图标」，
+            //    比取消之前更糟，而且再也不会自愈（任务已经没了）。
+            //
+            // 排队问题改用另一种方式解决：`inflight` 里已有任务时 `computeIfAbsent`
+            // 会复用、不会重复创建；并发由 `remoteSemaphore` 限住（2 路），旧任务最多
+            // 再跑几秒就结束。真出现「重置缩略图排不进队」，让它在后面等一会也比
+            // 「整屏永远没图」好。
             com.yaoahos.mypureplayer.data.WifiPerf.release()
         }
     }

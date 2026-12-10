@@ -626,10 +626,23 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                 // 先给「未知」，拿到结果再刷新这一行
                 // key 带 uri：后台迁移把历史里的本机中转地址改写成 smb:// 之后 id 不变、
                 // 地址变了，只按 id 记忆会继续拿旧地址去查分辨率（永远「未知」）。
+                // **缓存没有就当场读一次**（2026-12-10 修「分辨率永远未知」）。
+                //
+                // 原来这里只读 [Thumbnails.cachedSize]，而这份缓存的写入点只有两个：
+                //   ① 进播放页前的 [Thumbnails.probeLocalSize]；
+                //   ② 抽帧真正走到 `frameFrom` 时顺带的 rememberSize。
+                // 于是「只在列表里点开详情、没进过播放页」的视频，两条都没跑过，
+                // 分辨率必然显示「未知」—— 本地与网络都是这样。用户看到的就是
+                // 「为什么始终未知」，而他只是想知道一个宽高而已。
+                //
+                // 现在：缓存命中原样返回；没命中直接读一次文件头（本地读路径，
+                // 网络读几 KB 头部），顺手落盘，下次连这次读都省了。
+                // [probeLocalSize] 对本地会优先读文件而不是 MediaStore ——
+                // 部分 ROM 上 MediaStore 给的是「编码尺寸」没应用旋转，方向会反。
                 var size by remember(item.id, item.uri) { mutableStateOf<Pair<Int, Int>?>(null) }
                 LaunchedEffect(item.id, item.uri) {
                     size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        Thumbnails.cachedSize(context, item)
+                        Thumbnails.probeSize(context, item)
                     }
                 }
                 val dimension = size

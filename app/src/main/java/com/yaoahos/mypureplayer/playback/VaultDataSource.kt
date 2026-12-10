@@ -36,7 +36,8 @@ class VaultDataSource(private val file: File) : BaseDataSource(/* isNetwork = */
         val blockReader = try {
             Crypto.BlockReader(file, key)
         } catch (t: Throwable) {
-            throw IOException(t.message ?: "无法读取保险箱文件", t)
+            // 这句话最终会显示在播放页的错误态里，不能是 `AEADBadTagException: ...` 这种原文
+            throw IOException(com.yaoahos.mypureplayer.data.IssueText.reason(t, "无法读取保险箱文件"), t)
         }
         reader = blockReader
         position = dataSpec.position
@@ -57,8 +58,9 @@ class VaultDataSource(private val file: File) : BaseDataSource(/* isNetwork = */
         val read = try {
             reader?.read(position, buffer, offset, max) ?: -1
         } catch (t: Throwable) {
-            // GCM tag 不匹配会走到这里：内容被改过或密钥不对，播放器要能明确报错
-            throw IOException("解密失败：${t.message ?: "文件已损坏"}", t)
+            // GCM tag 不匹配会走到这里：内容被改过或密钥不对，播放器要能明确报错。
+            // 给用户的是一句中文结论，具体异常留在 cause 里供日志排查。
+            throw IOException("解密失败：文件已损坏或密钥不匹配", t)
         }
         if (read <= 0) return C.RESULT_END_OF_INPUT
         position += read

@@ -890,11 +890,11 @@ class TrashRepo(
                     throw cancel
                 } catch (t: Throwable) {
                     android.util.Log.e("TrashRepo", "恢复失败：${entry.fileName}", t)
-                    Result.failure(IllegalStateException(t.message ?: "恢复失败，请重试"))
+                    Result.failure(IllegalStateException(IssueText.reason(t, "恢复失败，请重试"), t))
                 }
                 result.fold(
                     onSuccess = { ok++ },
-                    onFailure = { failures += entry.fileName to (it.message ?: "恢复失败") },
+                    onFailure = { failures += entry.fileName to IssueText.reason(it, "恢复失败") },
                 )
             }
         }

@@ -98,6 +98,15 @@ fun rememberFlashClick(onClick: () -> Unit): () -> Unit {
 }
 
 /**
+ * 卡片最多为一个缩略图等几轮再放弃。
+ *
+ * 与后台的 `MAX_QUIET_RETRIES`（6）对齐：后台已经不再重试的图，前台没必要继续空转。
+ * 放弃后卡片保持图标，用户可长按「重置缩略图」明确重来 —— 那是一次真实意图，
+ * 应该有无限次机会；而自动重试不行，否则生图一多就会自我放大成卡顿。
+ */
+private const val MAX_CARD_THUMB_TRIES = 6
+
+/**
  * 视频缩略图：内存/磁盘缓存命中时秒开，未命中时先铺一层柔和渐变占位再替换，
  * 避免列表滚动时出现大片空白。
  */
@@ -156,10 +165,15 @@ fun VideoThumb(
         // 早先只有全局 thumbVersion：一张图完成就把整屏没图的卡片一起叫醒重取，
         // 20 张图就是近 200 次 load、抽帧任务反复重建，越生成越卡且图越出不来。
         // 现在定向通知把风暴削掉；仍保留错峰延迟，兜住全局事件同时到达的情况。
-        // 重试不能设次数上限：排在后面的卡片前几轮可能还没轮到抽帧。
+        //
+        // **重试必须有上限**（2026-12-09）：这里原来是 `while (bitmap == null)` 无限等，
+        // tries 只用来算退避、从不用于退出。生图任务多时，每张卡的失败都会换来一次
+        // 全局版本自增，全屏卡片一起重新 load，而 load 又会重复抽帧 —— 正反馈放大，
+        // 越滚越卡。上限与后台的 MAX_QUIET_RETRIES 对齐：后台已经放弃的图，卡片不必
+        // 再陪着空转；用户想重来可以手动「重置缩略图」，那是明确意图。
         val itemVersion = Thumbnails.itemVersion(item)
         var tries = 0
-        while (bitmap == null) {
+        while (bitmap == null && tries < MAX_CARD_THUMB_TRIES) {
             val seenGlobal = Thumbnails.thumbVersion.value
             val seenItem = itemVersion.value
             kotlinx.coroutines.flow.combine(Thumbnails.thumbVersion, itemVersion) { g, i -> g to i }

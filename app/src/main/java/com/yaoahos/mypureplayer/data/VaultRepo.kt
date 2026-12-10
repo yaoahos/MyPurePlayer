@@ -1236,7 +1236,7 @@ class VaultRepo(
             throw cancel
         } catch (t: Throwable) {
             android.util.Log.e("VaultRepo", "移出失败：${entry.fileName}", t)
-            Result.failure(IllegalStateException(t.message ?: "移出失败，请重试"))
+            Result.failure(IllegalStateException(IssueText.reason(t, "移出失败，请重试"), t))
         }
         if (restoredOut.isNotEmpty()) {
             // 文件已还原，历史写失败不该反向报错，更不能让异常逃到页面
