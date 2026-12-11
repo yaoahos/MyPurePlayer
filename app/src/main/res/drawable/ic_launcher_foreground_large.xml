@@ -38,7 +38,9 @@
          三角为严格等边三角形（边长 24、高 20.78），2026-12-10 二次调整：
          桌面观感「三角偏小且偏左」，故缩放 1.125 → 1.26，并加 translateX=+1.2
          做视觉补偿（尖头朝右时面积偏左，几何质心居中会读成偏左）。
-         补偿后质心 (55.2,54)，视觉重心落在球心 (54,54)。 -->
+         2026-12-11 三次调整：桌面观感「略偏右」，直接把三角**原图顶点的 x
+         整体左移 0.5**（fill / clip / stroke 三处同步，不是靠 group 位移或
+         裁剪偏移），渲染后质心由约 54.5 → 约 53.9，比球心 (54,54) 略左一点。 -->
     <group android:pivotX="54" android:pivotY="54"
         android:scaleX="1.0" android:scaleY="1.0">
 
@@ -106,8 +108,10 @@
     </group>
 
     <!-- ③ 播放三角：严格等边（边长 24、高 20.78），缩放 1.26、translateX +1.2。
-         圆角半径缩放后 1.39；pivot 与球心同点，质心右移 1.2 补偿尖头形状
-         的视觉左偏，视觉重心回到球心。 -->
+         圆角半径缩放后 1.39；pivot 与球心同点。2026-12-11：观感略偏右，
+         直接改顶点原图——三顶点整体左移 0.5：
+         旧 (47.07,42.95)/(66.21,54)/(47.07,65.05) → 新 (46.57,42.95)/(65.71,54)/(46.57,65.05)。
+         三处 path（填充/裁剪/描边）+ 渐变坐标同步；translateX 保持 1.2 不动。 -->
     <group
         android:pivotX="54"
         android:pivotY="54"
@@ -116,13 +120,13 @@
         android:translateX="1.2">
 
         <path
-            android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z">
+            android:pathData="M48.22,42.95 L65.71,53.05 A1.10,1.10 0 0 1 65.71,54.95 L48.22,65.05 A1.10,1.10 0 0 1 46.57,64.10 L46.57,43.91 A1.10,1.10 0 0 1 48.22,42.95 Z">
             <aapt:attr name="android:fillColor">
                 <gradient
                     android:type="linear"
-                    android:startX="47"
+                    android:startX="46.5"
                     android:startY="42"
-                    android:endX="68"
+                    android:endX="67.5"
                     android:endY="66">
                     <item android:offset="0" android:color="#FFFFFFFF" />
                     <item android:offset="0.45" android:color="#FFFAFCFF" />
@@ -133,14 +137,14 @@
 
         <!-- 三角内部的玻璃棱：左上亮、右下暗，clip 在三角内 -->
         <group>
-            <clip-path android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z" />
+            <clip-path android:pathData="M48.22,42.95 L65.71,53.05 A1.10,1.10 0 0 1 65.71,54.95 L48.22,65.05 A1.10,1.10 0 0 1 46.57,64.10 L46.57,43.91 A1.10,1.10 0 0 1 48.22,42.95 Z" />
             <path android:pathData="M41,37h28v34h-28z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="linear"
-                        android:startX="47"
+                        android:startX="46.5"
                         android:startY="42"
-                        android:endX="68"
+                        android:endX="67.5"
                         android:endY="66">
                         <item android:offset="0" android:color="#70FFFFFF" />
                         <item android:offset="0.5" android:color="#14FFFFFF" />
@@ -152,7 +156,7 @@
 
         <!-- 三角描边：0.45 宽、峰值 12% 白，只做边缘收口，不做发光 -->
         <path
-            android:pathData="M48.72,42.95 L66.21,53.05 A1.10,1.10 0 0 1 66.21,54.95 L48.72,65.05 A1.10,1.10 0 0 1 47.07,64.10 L47.07,43.91 A1.10,1.10 0 0 1 48.72,42.95 Z"
+            android:pathData="M48.22,42.95 L65.71,53.05 A1.10,1.10 0 0 1 65.71,54.95 L48.22,65.05 A1.10,1.10 0 0 1 46.57,64.10 L46.57,43.91 A1.10,1.10 0 0 1 48.22,42.95 Z"
             android:strokeWidth="0.45"
             android:strokeLineCap="butt"
             android:strokeLineJoin="round"
@@ -160,9 +164,9 @@
             <aapt:attr name="android:strokeColor">
                 <gradient
                     android:type="linear"
-                    android:startX="47"
+                    android:startX="46.5"
                     android:startY="41"
-                    android:endX="68"
+                    android:endX="67.5"
                     android:endY="67">
                     <item android:offset="0" android:color="#1FFFFFFF" />
                     <item android:offset="0.45" android:color="#10FFFFFF" />
