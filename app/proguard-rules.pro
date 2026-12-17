@@ -18,6 +18,40 @@
 -keepnames class * extends androidx.room.RoomDatabase
 
 # ---------------------------------------------------------------- libass / Media3
+# ---------------------------------------------------------------- Media3 Extractor
+# **必须整包保活容器解析器**（2026-12-13 实测，m2ts 播放失败的直接原因）。
+#
+# 现象：.m2ts 起播即报
+#   `None of the available extractors (...) could read the stream`
+# 把 release APK 的 dex 拆出来搜 `androidx/media3/extractor/ts` —— **0 命中**。
+# 也就是说 TsExtractor 整块被 R8 裁掉了。
+#
+# 为什么会被裁：DefaultExtractorsFactory 里是一长串
+#   `new TsExtractor(...)` / `new MatroskaExtractor(...)` 的「试一遍，不行换下一个」，
+# 这个文件从来没被真正喂过 TS，R8 的静态可达性分析判定这些分支走不到，全部删掉。
+# 代价很隐蔽：mkv/mp4 一切正常，只有 m2ts/ts 这一个容器「点了播放就报源错误」。
+#
+# 整包保活而不是逐个点名：Media3 每个版本都会增删 extractor，逐个列会漏。
+-keep class androidx.media3.extractor.** { *; }
+-dontwarn androidx.media3.extractor.**
+
+# ---------------------------------------------------------------- FFmpeg 解码器扩展
+#
+# 自建 AAR（libs/media3-ffmpeg-decoder-min.aar）：音频解码器 + 视频解码器。
+#
+# **视频这一半原来一直被裁掉**（2026-13 才发现）：`ExperimentalFfmpegVideoRenderer`
+# 只在「软解」分支里被 new，而软解又是默认不走的路径 —— R8 判定它不可达就删了，
+# 于是用户切到「软件解码」时，实际用的仍是系统 softwareOnly 解码器，
+# 对 10bit DoVi 一样绿屏。现象就是「硬解软解都打不开」。
+#
+# `FfmpegLibrary` 靠 JNI 的 `Java_..._FfmpegLibrary_*` 绑定 native 方法，
+# 类名/方法名被混淆就会 UnsatisfiedLinkError。
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-keepclasseswithmembernames class androidx.media3.decoder.ffmpeg.** {
+    native <methods>;
+}
+-dontwarn androidx.media3.decoder.ffmpeg.**
+
 # libass 的 JNI 绑定（ass-kt / ass-media）按类名/方法名查找 native 方法，不能被裁剪
 -keep class io.github.peerless2012.ass.** { *; }
 -keepclasseswithmembernames class * {

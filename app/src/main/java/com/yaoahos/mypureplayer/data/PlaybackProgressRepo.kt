@@ -131,7 +131,8 @@ class PlaybackProgressRepo(context: Context) {
     suspend fun clear() {
         rw.withLock {
             loaded = true
-            store.write(emptyList())
+            // 删文件而非写空表：写 [] 会各留 2 字节，清完存储页仍显示 4B（误以为没清掉）
+            store.delete()
             _marks.value = emptyList()
         }
     }

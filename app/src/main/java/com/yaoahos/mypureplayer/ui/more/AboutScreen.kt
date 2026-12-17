@@ -103,6 +103,8 @@ import com.yaoahos.mypureplayer.data.UpdatePrompt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -221,7 +223,8 @@ fun AboutScreen(navController: NavHostController) {
             Section(
                 "功能范围",
                 "本地视频、SMB 共享、网络串流、字幕、播放列表、回收站、保险箱与投屏。" +
-                    "网络共享只读，不改远程文件。",
+                    "网络共享只读，不改远程文件。" +
+                    "不支持 ISO 与 TS 系（ts / m2ts / mts / m2t / tp / trp）。",
             )
             Section(
                 "权限说明",
@@ -500,8 +503,9 @@ private fun UpdateActionRow(
         )
         Spacer(Modifier.height(2.dp))
         Text(
-            value,
-            style = MaterialTheme.typography.labelSmall,
+            // 统一换行规则（见 TextWrap.kt）
+            text = wrapText(value),
+            style = MaterialTheme.typography.labelSmall.copy(lineBreak = WrapLineBreak),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

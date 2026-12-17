@@ -72,6 +72,7 @@ import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
 import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.ChoiceNoteGap
+import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.theme.ThemePalette
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -96,7 +97,7 @@ fun SettingsScreen(navController: NavHostController) {
     )
     val settings = settingsState ?: AppSettings()
     // 保险箱保存方式移到了本页的「存储」分区；冷启动直接进设置页时也要读磁盘配置，
-    // 否则会把默认加密显示成当前值，切换的门禁判断也会用错。
+    // 否则会内存里的默认值当成用户当前设定来显示，切换的门禁判断也会用错。
     val vaultEntries by Graph.vault.entries.collectAsStateWithLifecycle()
     val vaultConfig by Graph.vault.config.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { Graph.vault.load() }
@@ -279,9 +280,15 @@ fun SettingsScreen(navController: NavHostController) {
                         )
                     }
                 }
+                // 副标题只写「关闭时」的表现，开启时的行为由标题本身表达
+                // （2026-12-12 用户定调：简化，不再解释返回到哪里）。
+                //
+                // 之前写过「返回上一页」，会误导：实际返回的位置取决于从哪儿进的播放页
+                // （文件夹 / 播放列表 / 保险箱都各自回各自的地方），并不是固定的「上一页」。
+                // 现在把开启侧整句去掉，既不再有歧义，也更短。
                 SettingsSwitchRow(
                     title = "播完退出播放界面",
-                    subtitle = "关闭时停在最后一帧，开启后播完自动返回上一页",
+                    subtitle = "关闭时播完停在视频最后一帧",
                     checked = settings.exitPlayerWhenDone,
                     onCheckedChange = { scope.launchUi { Graph.settings.setExitPlayerWhenDone(it) } },
                 )
@@ -290,6 +297,23 @@ fun SettingsScreen(navController: NavHostController) {
                     subtitle = "播放时自动加载同目录下的同名字幕",
                     checked = settings.autoLoadSubtitle,
                     onCheckedChange = { scope.launchUi { Graph.settings.setAutoLoadSubtitle(it) } },
+                )
+                SettingsSwitchRow(
+                    title = "缩略图",
+                    subtitle = "关闭后清除已生成的缩略图，浏览时不再出图，本地视频只用系统缩略图",
+                    checked = settings.thumbnails,
+                    onCheckedChange = { on ->
+                        scope.launchUi {
+                            Graph.settings.setThumbnails(on)
+                            if (on) {
+                                Thumbnails.enableAll()
+                                Notice.success("已开启缩略图")
+                            } else {
+                                Thumbnails.disableAll(context)
+                                Notice.success("已关闭缩略图，缓存已清除")
+                            }
+                        }
+                    },
                 )
                 SettingsSwitchRow(
                     title = "硬件解码",
@@ -404,7 +428,7 @@ fun SettingsScreen(navController: NavHostController) {
                         Text(
                             // 这里只报总量，明细按类放在独立页面：此前只有「缩略图缓存」
                             // 一项，用户看着系统里几个 G 的占用找不到能清的地方
-                            "封面缓存、安装包、日志，以及回收站与保险箱；当前共 $storageText",
+                            "缩略图缓存、其它缓存、日志，以及回收站与保险箱；当前共 $storageText",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -529,25 +553,8 @@ fun SettingsScreen(navController: NavHostController) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = ChoiceNoteGap),
             )
-            GlassChoiceRow(
-                icon = Icons.Rounded.Lock,
-                title = "加密保存",
-                subtitle = "内容加密改写，移入移出较慢，安全性高",
-                selected = vaultConfig.mode != VaultRepo.MODE_HIDDEN,
-                enabled = canSwitch,
-                onClick = {
-                    vaultModeDialog = false
-                    if (vaultConfig.mode != VaultRepo.MODE_ENCRYPT) {
-                        scope.launchUi {
-                            Graph.vault.setMode(VaultRepo.MODE_ENCRYPT).fold(
-                                onSuccess = { Notice.success("已设为加密保存") },
-                                onFailure = { Notice.error(IssueText.reason(it, "切换失败")) },
-                            )
-                        }
-                    }
-                },
-            )
-            Spacer(Modifier.height(ChoiceItemGap))
+            // 顺序与默认值一致：默认是「隐藏保存」，所以它排第一。
+            // 用户打开面板第一眼看到的就是当前生效的那一项，不用逐行对照。
             GlassChoiceRow(
                 icon = Icons.Rounded.VisibilityOff,
                 title = "隐藏保存",
@@ -560,6 +567,25 @@ fun SettingsScreen(navController: NavHostController) {
                         scope.launchUi {
                             Graph.vault.setMode(VaultRepo.MODE_HIDDEN).fold(
                                 onSuccess = { Notice.success("已设为隐藏保存") },
+                                onFailure = { Notice.error(IssueText.reason(it, "切换失败")) },
+                            )
+                        }
+                    }
+                },
+            )
+            Spacer(Modifier.height(ChoiceItemGap))
+            GlassChoiceRow(
+                icon = Icons.Rounded.Lock,
+                title = "加密保存",
+                subtitle = "内容加密改写，移入移出较慢，安全性高",
+                selected = vaultConfig.mode != VaultRepo.MODE_HIDDEN,
+                enabled = canSwitch,
+                onClick = {
+                    vaultModeDialog = false
+                    if (vaultConfig.mode != VaultRepo.MODE_ENCRYPT) {
+                        scope.launchUi {
+                            Graph.vault.setMode(VaultRepo.MODE_ENCRYPT).fold(
+                                onSuccess = { Notice.success("已设为加密保存") },
                                 onFailure = { Notice.error(IssueText.reason(it, "切换失败")) },
                             )
                         }

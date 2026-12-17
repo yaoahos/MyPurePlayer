@@ -50,5 +50,36 @@ MyPurePlayer 第三方组件声明
      同名 .so 并替换安装包内的 lib/arm64-v8a/libffmpegJNI.so。
      项目仓库同时保留了生成该 .so 的构建说明。
 
+6. FFmpeg（视频缩略图兜底，独立编译产物 libmppffmpeg.so）
+   版本：6.1.1
+   许可：GNU Lesser General Public License v2.1 or later（LGPL-2.1+）
+   文本：LGPL-2.1.txt
+   使用方式与合规说明：
+
+   - 用途：为系统解码器取不出画面的片源（4K 10bit、HDR、杜比视界、蓝光原盘 .m2ts）
+     兜底解码一帧作为缩略图。与第 5 项是**两份独立编译、各自静态链接的产物**，
+     互不复用。
+   - 仅启用：demuxer matroska/mov/mpegts、parser hevc、decoder hevc、protocol file。
+     没有编码器、没有 muxer、没有滤镜、没有 swscale/swresample、没有网络模块。
+   - 编译时未开启 --enable-gpl、--enable-nonfree，也未启用任何 GPL 组件，
+     因此整体按 LGPL-2.1+ 分发。
+   - 未修改 FFmpeg 源码。JNI 胶水（app/src/main/cpp/ffmpeg_hevc_jni.cpp）
+     为本项目原创，以 MIT 协议随项目开源。
+   - 编译参数（与本应用二进制一致）：
+       --target-os=android --arch=aarch64 --cpu=armv8-a --enable-cross-compile
+       --disable-shared --disable-programs --disable-doc --disable-avdevice
+       --disable-avfilter --disable-swscale --disable-swresample
+       --disable-postproc --disable-network --disable-everything
+       --disable-autodetect --enable-demuxer=matroska,mov,mpegts
+       --enable-parser=hevc --enable-decoder=hevc --enable-protocol=file
+       --enable-small CFLAGS="-Os -fPIC"
+   - 源码获取：https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
+   - 重新链接：LGPL-2.1 第 6 条要求用户能够修改该库并重新链接本应用。
+     本应用以静态库方式把 FFmpeg 链入 libmppffmpeg.so，因此在此提供
+     完整的源码地址与上述编译参数；按同样参数可重新生成同名 .so 并替换
+     安装包内的 lib/arm64-v8a/libmppffmpeg.so。
+     注：FFmpeg 源码树根目录下那个内容为版本号的无扩展名文件 `version`
+     需先改名，否则它会被当作头文件参与编译而报错（不影响库本身的行为）。
+
 --------------------------------------------------------------------------------
 本声明随应用版本更新。若发现遗漏或归属错误，请通过项目仓库的 Issue 反馈。

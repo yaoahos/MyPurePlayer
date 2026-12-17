@@ -43,6 +43,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.semantics.Role
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.ui.components.glassPressable
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -245,8 +247,9 @@ fun LocalSubtitlePickerDialog(
                             Spacer(Modifier.size(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    file.name,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    // 统一换行规则（见 TextWrap.kt）
+                                    text = wrapText(file.name),
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineBreak = WrapLineBreak),
                                     color = glass.onGlass,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,

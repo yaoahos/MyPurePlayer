@@ -48,14 +48,61 @@ internal class SmbConnection(
             connection.negotiatedProtocol?.dialect?.toString() ?: "SMB2/3"
         }.getOrDefault("SMB2/3")
 
-    /** 拿到共享；同一连接内复用 TREE_CONNECT，断开的共享会自动重连一次 */
-    fun diskShare(name: String): DiskShare = synchronized(shareLock) {
-        shares[name]?.takeIf { it.isConnected }?.let { return it }
-        shares.remove(name)?.let { runCatching { it.close() } }
+    /**
+     * 拿到共享；同一连接内复用 TREE_CONNECT，断开的共享会自动重连一次。
+     *
+     * **`session.connectShare` 必须挪到锁外**（2026-12-14 真机实锤「进文件夹转圈」）。
+     *
+     * 原实现整段包在 `synchronized(shareLock)`：
+     * ```
+     * fun diskShare(name) = synchronized(shareLock) {
+     *     ...
+     *     val share = session.connectShare(name) as? DiskShare   // ← 网络往返，TREE_CONNECT
+     * }
+     * ```
+     * 而 `shareLock` 本意只保护 `shares` 这个 HashMap。
+     *
+     * 真机日志（进 BBC Planet Earth III 目录，8 集）：
+     * ```
+     * Long monitor contention with owner DefaultDispatcher-worker-1 (31571)
+     *   at SmbConnection.diskShare(...) waiters=0 **for 20.001s**
+     * SmbClient: 连接失效，重建一次
+     *   TimeoutException: Timeout expired   (Session.connectTree)
+     * ```
+     * 一张卡片的 `diskShare` 撞上一次慢的 TREE_CONNECT（或该共享已失效要重连），
+     * **持锁期间所有其它卡片、目录列取、播放预检全部陪等**，
+     * 20 秒后集体超时、连接被重建。用户看到的就是
+     * 「进入文件夹先转圈二十秒，然后才陆续出图」。
+     *
+     * 修法与 [openReader] 同一思路：锁内只做 HashMap 读写，网络操作放到锁外。
+     * 同一 share 被两个线程同时 connect 的代价只是多一次 TREE_CONNECT
+     * （smbj 幂等，且这种竞争只在「首次取共享」和「失效重连」两种冷路径上发生），
+     * 比「全局陪等 20 秒」划算得多。
+     */
+    fun diskShare(name: String): DiskShare {
+        // 快路径：锁内只查表，命中就直接返回（绝大多数调用走这里，零网络）
+        synchronized(shareLock) {
+            shares[name]?.takeIf { it.isConnected }?.let { return it }
+            // 失效的先摘掉、锁外再 close（close 也可能有网络往返）
+        }
+        val stale = synchronized(shareLock) { shares.remove(name) }
+        if (stale != null) runCatching { stale.close() }
+
+        // 慢路径：网络往返在锁外，不阻塞其它线程
         val share = session.connectShare(name) as? DiskShare
             ?: throw SmbFailure("「$name」不是文件共享，无法浏览")
-        shares[name] = share
-        share
+
+        // 写回表时再抢一次锁，且**把并发者刚建好的那份让给它**，
+        // 避免两个线程都 connect 后互相覆盖、多留一个没人管的 share。
+        synchronized(shareLock) {
+            val existing = shares[name]
+            if (existing != null && existing.isConnected && existing !== share) {
+                runCatching { share.close() }
+                return existing
+            }
+            shares[name] = share
+        }
+        return share
     }
 
     fun list(loc: SmbPath.Loc): List<FileIdBothDirectoryInformation> {
@@ -67,24 +114,34 @@ internal class SmbConnection(
     fun openReader(loc: SmbPath.Loc): SmbRandomReader {
         if (loc.share.isEmpty()) throw SmbFailure(NoShareHint)
         if (loc.path.isEmpty()) throw SmbFailure("这是一个共享根目录，不是文件")
-        // 必须把「取共享 + CREATE 文件」与 close() 放在同一把锁里：
-        // 另一线程遇到传输错误会重建连接并 close() 旧连接，若它恰好插在 diskShare()
-        // 与 openFile() 之间，smbj 就会抛 "DiskShare has already been closed"，
-        // 表现为播放列表里多个条目同时报「Source error」。
-        return synchronized(shareLock) {
-            val share = diskShare(loc.share)
-            val file = share.openFile(
-                loc.path,
-                // 只读：只要数据与属性，不给写权限，避免服务器把文件标成占用
-                EnumSet.of(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
-            )
-            val total = runCatching { file.getLength() }.getOrDefault(0L)
-            SmbRandomReader(file, total)
-        }
+        // **网络往返必须在锁外**（2026-12-14 真机实锤「出图越来越低 + 动不动超时」）。
+        //
+        // 原实现把「取共享 + openFile()(CREATE) + getLength()(QUERY_INFO)」整段包进
+        // synchronized(shareLock)，而 shareLock 本意只是保护 shares 这个 HashMap。
+        // 后果：一屏几十张卡片并发抽帧时，每个 openReader 都要串行抢这把锁，
+        // 真机日志 `Long monitor contention ... openReader(SmbConnection.kt:74)`
+        // 的 waiters 从 3 一路涨到 14+ —— 锁持有者被一次慢网络读拖住，后面全部陪等
+        // 并各自叠超时，最终 readRange 的 tryLock(3s) 超时 → IOException → 全局熔断，
+        // 连目录浏览/播放预检都跟着超时。用户重试之所以能恢复，是因为重试触发连接
+        // 重建、短暂清空了排队。
+        //
+        // smbj 的 Connection 内置 SequenceWindow，同一连接本就支持并发多请求，
+        // openFile/getLength 并不需要在上层串行。这里只在锁内取到共享的强引用，
+        // 真正的网络操作放到锁外；若恰好撞上另一线程重建连接并 close 了旧 share，
+        // openFile 会抛 SMBRuntimeException("...closed...")，这个异常属于
+        // SmbClient.isTransportFailure 的匹配范围，会由 withConnection 重建一次并重试。
+        val share = diskShare(loc.share)
+        val file = share.openFile(
+            loc.path,
+            // 只读：只要数据与属性，不给写权限，避免服务器把文件标成占用
+            EnumSet.of(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+        )
+        val total = runCatching { file.getLength() }.getOrDefault(0L)
+        return SmbRandomReader(file, total)
     }
 
     /**
@@ -97,19 +154,22 @@ internal class SmbConnection(
      * 按名字查询命中的是目录索引，文件一旦被删就查不到，正好能发现这件事。
      *
      * 走已有连接（一次 QUERY_INFO，局域网个位数毫秒），不新建会话。
-     * 与 [openReader] 共用一把锁：连接被另一线程重建时不会查到已关闭的共享上。
+     * 只在锁内取共享引用，QUERY_INFO 在锁外做（与 [openReader] 同理，2026-12-14）；
+     * 闭包异常由 SmbClient.withConnection 的传输失败重建逻辑兜底重试。
      */
     fun fileExists(loc: SmbPath.Loc): Boolean {
         if (loc.share.isEmpty() || loc.path.isEmpty()) return false
-        return synchronized(shareLock) {
-            try {
-                diskShare(loc.share).getFileInformation(loc.path)
-                true
-            } catch (t: Throwable) {
-                // 只有「名字找不到」才算不存在；超时、权限、连接断开都往上抛，
-                // 由调用方当成「判断不了」照常播放，不能因为一次抖动就拦下正常视频
-                if (SmbErrors.isNotFound(t)) false else throw t
-            }
+        // 与 openReader 同理（2026-12-14）：只在锁内取共享引用，
+        // getFileInformation 是一次网络往返，必须在锁外做，否则起播校验也会被
+        // 并发抽帧堵在同一把 shareLock 上。闭包异常由 withConnection 重建重试。
+        val share = diskShare(loc.share)
+        return try {
+            share.getFileInformation(loc.path)
+            true
+        } catch (t: Throwable) {
+            // 只有「名字找不到」才算不存在；超时、权限、连接断开都往上抛，
+            // 由调用方当成「判断不了」照常播放，不能因为一次抖动就拦下正常视频
+            if (SmbErrors.isNotFound(t)) false else throw t
         }
     }
 
@@ -164,8 +224,36 @@ internal class SmbConnection(
             // 并关掉 Nagle（小控制包不等 40ms 凑包），吞吐立刻回到网络本身的速度。
             .withSocketFactory(TunedSocketFactory)
             .withTimeout(20, TimeUnit.SECONDS)
-            .withSoTimeout(60, TimeUnit.SECONDS)
-            .withReadTimeout(60, TimeUnit.SECONDS)
+            // **soTimeout / readTimeout 从 60s 收到 20s**（2026-12-13 用户报
+            // 「偶尔出图时还是会导致连接超时」）。
+            //
+            // 这三个超时是一套的，原来却差了 3 倍：
+            //   · withTimeout(20s)     —— SMB 协议请求的应答等待
+            //   · withSoTimeout(60s)   —— socket 层「等下一个字节」的上限
+            //   · withReadTimeout(60s) —— 一次读操作的整体上限
+            // 落差直接造成了下面这条链路：
+            //   抽帧的 withExtractTimeout 25 秒到点 → 协程取消、finally 把并发许可还回去
+            //   → **但那个 IO 线程还卡在 reader.read() 里，最长再卡 35 秒**
+            //   → 许可数字看着正常，实际有线程仍占着这条句柄锁
+            //   → 后面所有读在 tryLock 上排队，用户看到的是「偶尔来一次连接超时」。
+            //
+            // 收到 20 秒（≤ 协议超时）之后，阻塞读会在抽帧超时到点前后自己抛出，
+            // 线程与句柄锁真正释放。20 秒对读取本身完全够用：预读块 1MB、
+            // 实测吞吐 17~19MB/s，正常一次读 60ms 量级；只有「对端失联」才会用满。
+            // **45 秒，不是 20**（2026-13 第二次修正）。
+            //
+            // 上一版为了「让抽帧超时后阻塞读能自己抛出」，把这两个从 60s 收到 20s。
+            // 实测立刻反弹：4K HDR 单张缩略图要读 26MB、正常耗时 5~6 秒，
+            // 服务端稍忙就超过 20 秒 —— 用户直接撞上「网络位置无法访问：连接超时」。
+            //
+            // 45 秒的取法：
+            //   · 覆盖最坏情况：26MB @ 0.6MB/s（服务端降速）≈ 43 秒；
+            //   · 仍比原来的 60 秒收敛，抽帧协程在 25 秒取消后，
+            //     底层读最多再等 20 秒就自然抛出，不会像 60s 那样长期占着句柄锁。
+            // 换句话说：**正常读不该被超时打断，异常读也不该赖着不走**，
+            // 45 秒是这两条线的交点。
+            .withSoTimeout(45, TimeUnit.SECONDS)
+            .withReadTimeout(45, TimeUnit.SECONDS)
             .build()
 
         fun open(server: SmbServer): SmbConnection {

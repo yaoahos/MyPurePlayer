@@ -1,5 +1,6 @@
 package com.yaoahos.mypureplayer.ui
 
+import com.yaoahos.mypureplayer.core.Formats
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.Graph
@@ -44,7 +45,25 @@ object FileLocation {
      * 不探测网络连通性：断网只是暂时打不开，配置没了才是这条记录真的失效。
      * 加入列表、在文件夹中显示、播放都共用这一个判断，避免各页面各查一套、结果不一致。
      */
-    fun unavailableReason(item: VideoItem): String? = when (item.source) {
+    fun unavailableReason(item: VideoItem): String? {
+        // **格式白名单不在支持范围内时，先于一切检查返回**（2026-13）。
+        //
+        // 为什么加在这里：历史记录里的条目是数据库快照，**绕过了列表层的
+        // `Formats.isVideo` 过滤**。用户删掉 m2ts 支持后，那条旧记录还在，
+        // 于是出现两个互相矛盾的提示：
+        //   · 点「在文件夹中显示」→ 跳到目录页，目录页用白名单过滤掉了它，
+        //     找不到就报「已删除」；
+        //   · 点「播放」→ 播放预检只看文件在不在（文件确实还在服务器上），
+        //     放行、进播放页，进去才失败。
+        //
+        // 同一个文件两个结论，用户会以为功能坏了。正确的事实是**第三件事**：
+        // 「这个格式不再支持」。把它放在这里，三个入口（加入列表 / 在文件夹中显示 /
+        // 播放）拿到的就是同一句话。
+        //
+        // 放最前面：它比「服务器被移除」「凭据失效」更根本 —— 那些是环境问题，
+        // 换台服务器就能播；而格式不支持是这一条记录本身的属性。
+        if (!Formats.isVideo(item.fileName)) return unsupportedFormatReason(item)
+        return when (item.source) {
         MediaSource.LOCAL ->
             // 文案直接说「已删除」：之前写「原文件已不存在」，用户看到的第一反应是
             // 「不存在和删除了是不是两回事」，还得再确认一次。结论就是没了。
@@ -72,7 +91,18 @@ object FileLocation {
         // 会「成功」，直到点开播放才失败 —— 与本地「已删除」不是同一套判定。
         MediaSource.STREAM ->
             if (Graph.streams.isAlive(item.id, item.uri)) null else "${item.fileName} 已删除"
+        }
     }
+
+    /**
+     * 「这个格式不再支持」的统一文案。
+     *
+     * 三个入口共用一句话（见 [unavailableReason] 的注释）：历史页的「在文件夹中显示」、
+     * 播放列表的可用性判断、播放前的预检。以前这里各有各的说法 ——
+     * 一边说「已删除」、一边进播放页报错，用户无从判断到底哪句是真的。
+     */
+    fun unsupportedFormatReason(item: VideoItem): String =
+        "${item.fileName} 的格式已不再支持"
 
     /**
      * 本地条目对应的文件是不是已经不在了。
@@ -183,7 +213,7 @@ object FileLocation {
      * 批量加入列表前的**真实**校验：返回每条的失败原因（null = 可以加入）。
      *
      * 为什么不能只查缓存：[unavailableInCache] 在「这份目录没缓存」时是放行的（当作未知），
-     * 于是 Wi-Fi 正常、但刚在 NAS 上删掉文件、应用这边还没重新列过目录时，条目照样
+     * 于是 Wi-Fi 正常、但刚在 服务端 上删掉文件、应用这边还没重新列过目录时，条目照样
      * 能加进播放列表 —— 用户点开才发现没了，且过程中**没有任何提示**。
      * 这条路径以前为了不卡界面而选择"宁可放过"，代价正好落在这类场景上。
      *

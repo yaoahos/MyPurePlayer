@@ -48,6 +48,8 @@ import com.yaoahos.mypureplayer.data.SmbErrors
 import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.glassPressable
 
 /**
@@ -232,8 +234,9 @@ fun NetworkSubtitlePickerDialog(
                             Spacer(Modifier.size(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    entry.name,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    // 统一换行规则（见 TextWrap.kt）
+                                    text = wrapText(entry.name),
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineBreak = WrapLineBreak),
                                     color = glass.onGlass,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,

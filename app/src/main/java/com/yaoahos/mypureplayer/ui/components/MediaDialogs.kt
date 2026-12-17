@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
@@ -278,10 +279,23 @@ fun FolderInfoDialog(
     totalSize: Long,
     source: String,
     onDismiss: () -> Unit,
+    /**
+     * 是否显示「总大小」。
+     *
+     * 网络文件夹传 false（2026-12-15 用户要求「网络文件夹不用显示总大小信息」）：
+     * SMB 目录的大小要遍历整棵子树才知道，当前只统计了本层文件，显示出来
+     * 既不准又容易是 0（空目录时那一栏整行空白，用户看着像没取到数据）。
+     */
+    showTotalSize: Boolean = true,
 ) {
     AlertDialog(
         shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        // **宽度保持原样**（2026-12-15 用户明确要求「你不要改弹窗」）。
+        //
+        // 我上一轮为「居家男独占一行」去动弹窗宽度（关平台默认宽度 + 92% 屏宽），
+        // 那是越界改动：用户要的是文字自动换行，不是换一个弹窗尺寸。
+        // 这里恢复成原来的书写，宽度交回平台默认。
         modifier = Modifier.alertDialogGlassSurface(),
         tonalElevation = 0.dp,
         // 玻璃底：与全站卡片同一套材质，弹窗压住内容时仍透出一点页面
@@ -292,7 +306,9 @@ fun FolderInfoDialog(
                 InfoRow("名称", name)
                 InfoRow("位置", location.ifBlank { "—" }, copyable = true)
                 InfoRow("视频", "$videoCount 个")
-                InfoRow("总大小", Formats.formatSize(totalSize))
+                // 网络侧不显示总大小：SMB 目录要递归遍历才准，当前只统计本层文件，
+                // 空目录还会是 0（那一行整片空白），不如不显示（2026-12-15 用户要求）。
+                if (showTotalSize) InfoRow("总大小", Formats.formatSize(totalSize))
                 InfoRow("来源", source)
             }
         },
@@ -690,12 +706,15 @@ internal fun InfoRow(label: String, value: String, copyable: Boolean = false) {
             label,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(68.dp),
+            // 标签占位收窄到 52dp：最长标签「总大小」三字在 labelMedium 下约 45dp，
+            // 52dp 足够且不再挤占值列（2026-12-15）。
+            modifier = Modifier.width(52.dp),
         )
         Column(Modifier.weight(1f)) {
             Text(
-                value,
-                style = MaterialTheme.typography.bodySmall,
+                // 换行规则见 TextWrap.kt：断行由排版器按可用宽度决定。
+                text = wrapText(value),
+                style = MaterialTheme.typography.bodySmall.copy(lineBreak = WrapLineBreak),
                 color = if (copied) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.onSurface,
                 modifier = if (copyable && value.isNotBlank() && value != "—") {
@@ -1058,9 +1077,9 @@ fun GlassChoiceRow(
                 // 没有副标题就不占那一行高度：空串仍然会画出一行字高，整条被撑高
                 if (subtitle.isNotBlank()) {
                     Text(
-                        subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        // 留一个换行的余地：字体再放大时宁可折成两行，也不要被截断
+                        // 统一换行规则（见 TextWrap.kt）：处处可断、标点不入行首
+                        text = wrapText(subtitle),
+                        style = MaterialTheme.typography.labelSmall.copy(lineBreak = WrapLineBreak),
                         maxLines = 2,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
                     )

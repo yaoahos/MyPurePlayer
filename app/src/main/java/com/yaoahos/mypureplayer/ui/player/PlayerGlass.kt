@@ -76,6 +76,8 @@ import com.yaoahos.mypureplayer.ui.components.glassPressable
 import androidx.compose.ui.unit.dp
 import com.yaoahos.mypureplayer.ui.components.accentColor
 import com.yaoahos.mypureplayer.ui.components.glassTint
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 
 /**
  * 播放页统一的「玻璃」外观。
@@ -479,8 +481,9 @@ fun GlassRow(
         }
         Column(Modifier.weight(1f)) {
             Text(
-                title,
-                style = MaterialTheme.typography.bodyMedium,
+                // 统一换行规则（见 TextWrap.kt）
+                text = wrapText(title),
+                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = WrapLineBreak),
                 color = contentColor,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -488,8 +491,9 @@ fun GlassRow(
             if (subtitle != null) {
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    subtitle,
-                    style = MaterialTheme.typography.labelSmall,
+                    // 统一换行规则（见 TextWrap.kt）
+                    text = wrapText(subtitle),
+                    style = MaterialTheme.typography.labelSmall.copy(lineBreak = WrapLineBreak),
                     // 选中时说明一起转强调色（略降透明度保持层次），
                     // 不再出现「标题蓝、说明灰」的割裂感
                     color = if (selected) glass.accent.copy(alpha = 0.78f) else glass.onGlassSecondary,
@@ -566,8 +570,9 @@ fun GlassPanelHeader(
                 )
                 if (!subtitle.isNullOrBlank()) {
                     Text(
-                        subtitle,
-                        style = MaterialTheme.typography.labelSmall,
+                        // 统一换行规则（见 TextWrap.kt）
+                        text = wrapText(subtitle),
+                        style = MaterialTheme.typography.labelSmall.copy(lineBreak = WrapLineBreak),
                         color = glass.onGlassSecondary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,

@@ -87,6 +87,72 @@ internal class AppRenderersFactory(
             allowedVideoJoiningTimeMs,
             out,
         )
+        // **软解时把 FFmpeg 视频解码器放进渲染器列表**（2026-13 关键修复）。
+        //
+        // ## 为什么原来「切软解也没用」
+        //
+        // `SoftwareOnlySelector` 只是**在系统解码器里挑 softwareOnly 的那些**
+        // （`c2.android.hevc.decoder` 这类）。它们确实不叫硬解，但：
+        //   · 8bit 软件解码器解不了 10bit DoVi 的 10bit 码流；
+        //   · 即便能解，它们和硬解一样不理解 DoVi 的 RPU，输出仍是绿屏。
+        // 所以用户切到「软件解码」看到的是**同样的绿屏** —— 这就是
+        // 「硬解软解都打不开」的直接原因。
+        //
+        // 本项目早就引入了 `media3-ffmpeg-decoder`（libs/*.aar，含
+        // `ExperimentalFfmpegVideoRenderer`），但它一直**只被 AudioSink 那条路用到**，
+        // 视频这条从来没挂上去。现在补上：软解时把 FFmpeg 解码器排在
+        // 系统解码器**之前**，`supportsFormat` 认得的格式直接由它解。
+        //
+        // 顺序很关键：FFmpeg 在前 = 优先它；系统 softwareOnly 在后 = 兜底。
+        // 只对 HEVC/AV1/VP9 这些「系统软解常缺 10bit」的编码生效，
+        // H.264 仍走系统解码器（FFmpeg 解 H.264 更费电、没收益）。
+        if (softwareDecode) {
+            runCatching {
+                // **必须先查 native 能力再挂**（2026-13 实测）。
+                //
+                // 本仓库这个 AAR（libs/media3-ffmpeg-decoder-min.aar）是**音频专用**
+                // 的精简版：`llvm-nm` 里只有
+                //   Java_..._FfmpegAudioDecoder_ffmpegDecode / ffmpegInitialize / ...
+                // 与 `FfmpegLibrary_ffmpegHasDecoder`，
+                // **没有任何视频解码符号，也没有 FfmpegVideoDecoder 这个类**。
+                // 那个 `ExperimentalFfmpegVideoRenderer` 只是个壳，硬挂上去会在
+                // createDecoder 里抛 FfmpegDecoderException，把「本来能播的软解」也搞坏。
+                //
+                // 所以：只有 native 明确支持该编码的视频解码时才挂；
+                // 否则老实走系统软解 —— 它虽然解不了 10bit DoVi，
+                // 但至少 8bit HEVC/H.264 是能解的，不会比现在更差。
+                // Java 静态方法，Kotlin 里必须直接写全限定类名调用
+                val available = androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable()
+                Log.w(
+                    TAG,
+                    "FFmpeg native 可用=$available 版本=" +
+                        runCatching {
+                            androidx.media3.decoder.ffmpeg.FfmpegLibrary.getVersion()
+                        }.getOrNull(),
+                )
+                val h265Video = androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(
+                    androidx.media3.common.MimeTypes.VIDEO_H265,
+                )
+                if (available && h265Video) {
+                    val ffmpeg = androidx.media3.decoder.ffmpeg.ExperimentalFfmpegVideoRenderer(
+                        allowedVideoJoiningTimeMs,
+                        eventHandler,
+                        eventListener,
+                        /* maxDroppedFramesToNotify = */ 0,
+                    )
+                    out.add(0, ffmpeg)
+                    Log.w(TAG, "软解已挂载 FFmpeg 视频解码器（优先于系统软解）")
+                } else {
+                    Log.w(
+                        TAG,
+                        "FFmpeg 不含视频解码，软解走系统解码器" +
+                            "（AAR 为音频专用精简版，见 build.gradle 注释）",
+                    )
+                }
+            }.onFailure {
+                Log.w(TAG, "FFmpeg 视频渲染器装配失败，退回系统软解 ${it.javaClass.simpleName}")
+            }
+        }
         Log.i(TAG, "视频解码方式: ${if (softwareDecode) "软件" else "硬件"}（渲染器已按此重建）")
     }
 
@@ -139,6 +205,37 @@ internal class AppRenderersFactory(
         out: ArrayList<Renderer>,
     ) {
         out.add(OffsetTextRenderer(StyleProbeTextOutput(output, onCueKind), outputLooper))
+    }
+
+    /**
+     * **不建 metadata 渲染器**（2026-12-13）。
+     *
+     * 起因是 TS 系片源（现已不支持）的崩溃：真机堆栈为
+     *   `ExoPlayerImplInternal: Caused by: java.lang.IllegalStateException`
+     *     at `SpliceInfoDecoder.decode`
+     *     at `SimpleMetadataDecoder.decode`
+     *     at `MetadataRenderer.render`
+     * 也就是：**容器早就解析成功了**（视频轨已读出、解码器已开始 FLUSHING），
+     * 崩在「解析 SCTE-35 广告插入元数据」这一步 —— 那类流里常带私有段，
+     * Media3 1.11.1 的 SpliceInfoDecoder 对某些写法会抛
+     * IllegalStateException（它内部假定 splices 非空）。
+     *
+     * **保留这个行为的理由不只是 TS**：SCTE-35 是广播侧的东西（广告拼接、
+     * 节目切换），本地播放器拿它没有任何用途；而任何封装（MKV/MP4 也可能内嵌
+     * 私有 metadata 轨）都可能在 metadata 解析上踩到同类问题。
+     * 所以直接返回空列表：
+     *   · 少一个渲染器，启动略快；
+     *   · 彻底不会因为某个片源的私有段写法而整部片子放不出来。
+     */
+    @UnstableApi
+    override fun buildMetadataRenderers(
+        context: Context,
+        output: androidx.media3.exoplayer.metadata.MetadataOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>,
+    ) {
+        // 故意不往 out 里放任何东西。
     }
 
     /** 把能力集翻成一行可读日志，接功放排查时直接看这行。 */

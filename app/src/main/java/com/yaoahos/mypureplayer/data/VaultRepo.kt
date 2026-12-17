@@ -1132,19 +1132,55 @@ class VaultRepo(
                 }
                 // 封面必须在删明文之前落盘，这里才汇合
                 runCatching { cover.await() }
-                // 加密/复制成功后才删除明文；rename 已经把它挪走了，源路径自然不存在
-                val deleted = renamed || source.delete()
-                if (!deleted) {
-                    android.util.Log.e("VaultRepo", "delete plaintext failed: $path")
-                    // 明文删不掉就放弃这条，避免出现「保险箱里一份、外面还看得见」
-                    runCatching { target.delete() }
-                    // 密文没了，带过来的封面也要一起回滚，否则留在 vault_thumbs 里成孤儿
-                    cover.invokeOnCompletion {
-                        runCatching { Thumbnails.dropVaultThumb(context, stored) }
+                // **加密模式的明文处置：先改名、再摘索引、最后删**（2026-12-15 修正）。
+                //
+                // 用户实测到的问题：
+                //  · 加密保存被提示「没有文件所有权」，文件**直接被放进系统相册的回收站**；
+                //  · 相册里和本应用回收站里各有一份，恢复时互不影响。
+                //
+                // 成因是 [FileOps.forgetInMediaStore] 首选按 `content://` 调
+                // `ContentResolver.delete()` —— 在小米这类 ROM 上这不是「抹索引」，
+                // 而是「标记为已回收 + 文件移进相册回收站」。它对文件没有所有权时
+                // 会报「没有文件所有权」，然后照样把条目收进相册回收站。
+                //
+                // 正确顺序（与隐藏模式的 `renameTo` 殊途同归）：
+                //  1. 把明文**改名**成一个媒体库不认的名字（点号开头，不匹配媒体扫描）；
+                //  2. 此时原路径上已经没有媒体文件，再摘索引 —— MediaProvider 看不到
+                //     「删除一个存在的文件」这个动作，就不会把它收进相册回收站；
+                //  3. 最后删掉那个点号临时文件。
+                //
+                // 隐藏模式本来就 `renameTo` 走了，`renamed == true` 时 1、3 都不需要。
+                val pendingDelete: File? = if (renamed) {
+                    null
+                } else {
+                    // `.<原名>.vvaulttmp`：点号开头 + 非媒体后缀，媒体扫描不会认领
+                    val staging = File(source.parentFile, ".${source.name}.vvaulttmp")
+                    if (runCatching { source.renameTo(staging) }.getOrDefault(false)) {
+                        staging
+                    } else {
+                        // 改名失败（只读挂载等罕见情况）就退回直接删，
+                        // 此时即使被相册收进回收站，至少数据没有丢
+                        source
                     }
-                    lastError = "无法删除原文件：${item.fileName}（请检查「所有文件访问权限」）"
-                    return@forEachIndexed
                 }
+                if (pendingDelete != null) {
+                    // 文件此刻已不在 path 上（已被改名），可以安全摘索引
+                    FileOps.forgetInMediaStoreQuiet(context, path, item.uri)
+                    val deleted = runCatching { pendingDelete.delete() }.getOrDefault(false)
+                    if (!deleted) {
+                        android.util.Log.e("VaultRepo", "delete plaintext failed: $path")
+                        runCatching { target.delete() }
+                        cover.invokeOnCompletion {
+                            runCatching { Thumbnails.dropVaultThumb(context, stored) }
+                        }
+                        lastError = "无法删除原文件：${item.fileName}（请检查「所有文件访问权限」）"
+                        return@forEachIndexed
+                    }
+                } else {
+                    // 隐藏模式：renameTo 已经把文件移走，只需摘索引
+                    FileOps.forgetInMediaStoreQuiet(context, path, item.uri)
+                }
+                // 媒体库索引已在文件离开原路径之后摘除（见上面的三段式说明）。
                 // 不在这里逐个扫描：MediaScanner 每调用一次都要排队进系统媒体库，
                 // 一次移入几十个文件就是几十次往返，用户看到的是「移入时卡住不动」。
                 // 全部搬完在循环外统一扫一次（见文件末尾的 scannedForVault）。
@@ -1197,10 +1233,29 @@ class VaultRepo(
                         if (left != null && left.isEmpty()) d.delete()
                     }
                 }
-                // 整批只扫一次：原路径已经全部处理完，MediaScanner 会一次排空队列。
-                // 用 scanFile 的批量接口而不是逐条调（它内部就是一次 IPC）。
+                // **不再对已删除的原路径发起 MediaScanner 扫描**（2026-12-15 修正）。
+                //
+                // 用户报的现象：「软件内删除视频时相册里会消失，但隐藏视频时相册里
+                // 仍然看得到、只是打不开」。差别就在这里。
+                //
+                // 原路径上的文件此刻已经不存在（rename 走了 / 明文删了），而媒体库里
+                // 那一行也已经在上面用 forgetInMediaStore 精确删掉。再对一个
+                // **既没有文件、也没有索引记录**的路径调 scanFile，部分 ROM 的
+                // MediaProvider 会建出一条指向该路径的空记录 —— 相册里因此继续
+                // 显示这个视频（封面用历史缩略图），点开因为文件不存在而失败。
+                //
+                // 需要的只是「让媒体库知道原路径失效」，而这已经由 forgetInMediaStore
+                // 完成（它既删了 content:// 那一行，又按 _DATA 兜底删一次）。
+                // 真正需要重扫的是**目录本身**（文件数变了），但那个由上面删除空目录
+                // 与列表刷新覆盖，不需要扫单个文件路径。
+                //
+                // `scannedForVault` 因此只剩「记录哪些路径被摘过」的诊断价值，
+                // 这里改为 DEBUG 日志，不再触发任何扫描。
                 if (scannedForVault.isNotEmpty()) {
-                    runCatching { FileOps.scan(context, *scannedForVault.toTypedArray()) }
+                    android.util.Log.d(
+                        "VaultRepo",
+                        "moved ${scannedForVault.size} files out of media store (no rescan)",
+                    )
                 }
                 Result.success(done)
             }

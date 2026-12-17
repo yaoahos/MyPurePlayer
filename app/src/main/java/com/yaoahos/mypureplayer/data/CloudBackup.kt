@@ -1,17 +1,14 @@
 package com.yaoahos.mypureplayer.data
 
 import android.content.Context
-import androidx.work.BackoffPolicy
-import androidx.work.Constraints
+import android.net.ConnectivityManager
+import android.os.Build
 import androidx.work.CoroutineWorker
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
-import java.util.concurrent.TimeUnit
 
 /**
  * 云端备份：一设备一份 + 定时上传。
@@ -157,8 +154,14 @@ object CloudBackup {
 }
 
 /**
- * 定时上传。口令已在本机（Keystore 加密）保存，所以后台不需要用户再输入；
- * 没设口令、周期为关闭、地址没填时直接成功退出，不浪费唤醒。
+ * 旧版周期任务的迁移外壳（2026-12-17 起不再上传）。
+ *
+ * WorkManager 的任务记录存在它自己的数据库里：只要历史版本注册过周期任务，
+ * 即便新版代码不再 enqueue，系统仍可能按旧记录拉起进程执行本 Worker。
+ * MIUI 会把这种拉起记为「自启动」（用户截图里两次「自启动 | 拒绝」），
+ * 这正是要消除的现象。因此本 Worker 被拉起时只做一件事——把那条旧任务清掉，
+ * 不读配置、不联网、不上传。进程外的清理做不到，只能等用户下次打开应用时
+ * 由 [CloudBackupScheduler.cancelLegacy] 兜底撤销。
  */
 class CloudBackupWorker(
     appContext: Context,
@@ -166,32 +169,11 @@ class CloudBackupWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val context = applicationContext
-        val config = runCatching { BackupPrefs.get(context) }.getOrNull() ?: return Result.success()
-        if (!config.configured || config.autoHours <= 0) return Result.success()
-        if (config.backupPassword.length < BackupCrypto.MIN_PASSWORD) {
-            BackupPrefs.markSync(context, System.currentTimeMillis(), "未设置备份密码，已跳过自动备份")
-            return Result.success()
+        runCatching {
+            WorkManager.getInstance(applicationContext)
+                .cancelUniqueWork(CloudBackupScheduler.WORK_NAME)
         }
-
-        val deviceId = BackupPrefs.deviceId(context)
-        return try {
-            val result = CloudBackup.upload(context, config, config.backupPassword, deviceId)
-            BackupPrefs.markSync(context, result.at, "自动备份完成")
-            Result.success()
-        } catch (t: Throwable) {
-            // 判定要不要重试用**原始**异常（里面才有 5xx/超时的细节），
-            // 但写给用户看的那句要翻译（2026-12-09，同 UpdatePrompt 的修正）。
-            val raw = t.message.orEmpty()
-            val permanent = isPermanentBackupFailure(raw)
-            val shown = IssueText.reason(t, "自动备份失败")
-            BackupPrefs.markSync(
-                context,
-                System.currentTimeMillis(),
-                if (permanent) shown else "$shown（将自动重试）",
-            )
-            if (permanent) Result.success() else Result.retry()
-        }
+        return Result.success()
     }
 }
 
@@ -202,50 +184,69 @@ internal fun isPermanentBackupFailure(message: String): Boolean =
         message.contains("HTTP 401") || message.contains("HTTP 403") ||
         message.contains("HTTP 404") || message.contains("HTTP 405")
 
-/** 自动备份的调度入口：周期变了就重排，关掉就撤销，不留重复任务。 */
+/**
+ * 自动备份调度：不再注册任何后台周期任务，改为「应用打开时补同步」。
+ *
+ * 原因（2026-12-17 用户实测）：后台 PeriodicWorkRequest 依赖系统按点拉起进程，
+ * MIUI 记为「自启动」并可拒绝；用户要求应用关闭期间不产生同步，等打开后补。
+ * 上传是覆盖同一份设备配置（一设备一份），所以隔几天也只补一条，不会堆积多条。
+ */
 object CloudBackupScheduler {
 
-    private const val WORK_NAME = "mypureplayer-cloud-backup"
+    internal const val WORK_NAME = "mypureplayer-cloud-backup"
 
-    /**
-     * 用户主动动作（改周期、手动上传完）之后重新计时。
-     *
-     * 用「取消重排」而不是「更新」：更新会保留原任务的入队时间，周期已过时会立刻跑一轮，
-     * 那就等于在用户刚改完设置时就抢先上传一份还没配好的配置。这里要的是「从现在起再等
-     * 一个周期」，只有 CANCEL_AND_REENQUEUE 能保证首轮确实被推到 [autoHours] 之后。
-     */
-    fun apply(context: Context, autoHours: Int) {
-        enqueue(context, autoHours, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
+    /** 冷启动与回前台可能同时到达，同一进程内只放行一次补同步。 */
+    private val foregroundGate = Mutex()
+
+    /** 撤销历史版本遗留的 WorkManager 周期任务；本版本起不再注册新任务。 */
+    fun cancelLegacy(context: Context) {
+        runCatching { WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME) }
     }
 
+    /** 兼容旧调用点（保存连接 / 改周期 / 手动上传后）：只撤销旧任务，不重排。 */
+    fun apply(context: Context, @Suppress("UNUSED_PARAMETER") autoHours: Int) = cancelLegacy(context)
+    fun ensure(context: Context, @Suppress("UNUSED_PARAMETER") autoHours: Int) = cancelLegacy(context)
+
     /**
-     * 只确认「任务还在」：保存连接、冷启动都走这里。
-     *
-     * KEEP 表示已有任务原样保留，不重置节奏也不要提前唤醒；任务真丢了（清数据、系统
-     * 清理过后台任务）才新建，新建同样推迟一个周期。这样「保存连接」只是把配置记下来，
-     * 上传始终等设定的自动备份到点才发生，不会当场把空配置写进云端。
+     * 回到前台时调用：距上次成功同步超过一个周期（或从未同步过）才补传一次。
+     * 网络不可用直接跳过、不更新时间戳，下次打开再试——避免一次失败就吃掉一个周期。
      */
-    fun ensure(context: Context, autoHours: Int) {
-        enqueue(context, autoHours, ExistingPeriodicWorkPolicy.KEEP)
+    suspend fun syncIfDue(context: Context) {
+        if (!foregroundGate.tryLock()) return
+        try {
+            val config = runCatching { BackupPrefs.get(context) }.getOrNull() ?: return
+            if (!config.autoBackupOn) return
+            val now = System.currentTimeMillis()
+            val interval = config.autoHours * 3_600_000L
+            if (config.lastSyncAt > 0L && now - config.lastSyncAt < interval) return
+            if (!networkAvailable(context)) return
+
+            val deviceId = BackupPrefs.deviceId(context)
+            try {
+                val result = CloudBackup.upload(context, config, config.backupPassword, deviceId)
+                BackupPrefs.markSync(context, result.at, "自动备份完成（补同步）")
+            } catch (t: Throwable) {
+                // 凭据 / 路径类确定性失败要记时间戳，否则每次打开都重试同一份坏配置；
+                // 网络类失败也记时间戳，一个周期后再试，避免连续开合反复打服务器。
+                val shown = IssueText.reason(t, "自动备份失败")
+                BackupPrefs.markSync(context, now, shown)
+            }
+        } finally {
+            foregroundGate.unlock()
+        }
     }
 
-    private fun enqueue(context: Context, autoHours: Int, policy: ExistingPeriodicWorkPolicy) {
-        val workManager = runCatching { WorkManager.getInstance(context) }.getOrNull() ?: return
-        if (autoHours <= 0) {
-            workManager.cancelUniqueWork(WORK_NAME)
-            return
+    private fun networkAvailable(context: Context): Boolean {
+        val manager = runCatching {
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return false
+        // 与旧 WorkManager 的 NetworkType.CONNECTED 同口径：只要求「有活跃网络」，
+        // 不加 NET_CAPABILITY_VALIDATED。备份地址常在内网，设备没有外网时该项为 false，
+        // 加上会把内网 WebDAV 的补同步直接跳过。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return manager.activeNetwork != null
         }
-        val request = PeriodicWorkRequestBuilder<CloudBackupWorker>(autoHours.toLong(), TimeUnit.HOURS)
-            .setConstraints(
-                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
-            )
-            // 失败重试从 1 分钟起指数退避：网络恢复后能较快补上，真断网时不会频繁唤醒
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
-            // 首轮统一推迟一个周期：新建任务时 WorkManager 会立刻跑一次，那正是要避免的
-            .setInitialDelay(autoHours.toLong(), TimeUnit.HOURS)
-            .build()
-        runCatching {
-            workManager.enqueueUniquePeriodicWork(WORK_NAME, policy, request)
-        }
+        @Suppress("DEPRECATION")
+        return manager.activeNetworkInfo?.isConnected == true
     }
 }

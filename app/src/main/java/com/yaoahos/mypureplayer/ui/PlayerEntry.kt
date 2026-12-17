@@ -53,9 +53,22 @@ fun preparePlayerOrientation(item: VideoItem?) {
     val cfg = activity.resources.configuration
     if (cfg.smallestScreenWidthDp >= 600) return
     val item0 = item ?: return
-    // 先查缓存，本地条目查不到就直接读文件头补一次：方向要在转场之前定好，
-    // 否则页面先按上一条的比例摆好、进页面再翻一次，就是「转了两次」。
-    val size = runCatching { Thumbnails.probeLocalSize(activity, item0) }.getOrNull()
+    // **尺寸判定不再在主线程读文件**（2026-12-14 StrictMode 定位）。
+    //
+    // 原实现直接调 `Thumbnails.probeLocalSize`，而它对本地条目会
+    // `MediaMetadataRetriever.setDataSource(path)` —— 在点击跳转那一帧的主线程上
+    // 打开容器解元数据。真机 StrictMode 日志里成片出现
+    // `probeLocalSize(Thumbnails.kt:2250) → cacheDir(8204)`，
+    // 这是「点开视频手一顿」的直接来源之一。
+    //
+    // 现在的分工：
+    //  · 缓存里有（`cachedSize`，只读内存/小文件，微秒级）→ 立刻用，方向照旧一次到位；
+    //  · 缓存里没有 → 先用条目自带宽高（MediaStore 扫描时就有，绝大多数本地视频有）
+    //    预判方向，同时把真读文件头丢到后台记住，**下次**就准。
+    //    MediaStore 的宽高在部分 ROM 上是编码尺寸（未应用旋转），可能预判错一次；
+    //    但「偶尔错一次、首帧纠正」远好于「每次点开都卡一下」。
+    val size = Thumbnails.cachedSize(activity, item0)
+    if (size == null) Thumbnails.probeLocalSizeAsync(activity, item0)
     val width = size?.first ?: item0.width
     val height = size?.second ?: item0.height
     if (width <= 0 || height <= 0 || width == height) return

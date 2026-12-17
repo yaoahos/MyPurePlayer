@@ -239,70 +239,15 @@ class TrashRepo(
         if (merged != stored) writeIndex(merged) else _entries.value = merged
     }
 
-    /**
-     * 收敛「云同步把删掉的视频放回原处」造成的双份。
-     *
-     * 系统相册的云同步会在视频被删后重新下载一份到原路径，应用拦不住这个行为；
-     * 结果就是本地列表有它、回收站里还有同一条。这里在回收站打开时按
-     * **原路径 + 文件名 + 大小 + 删除前的 mtime** 对账：四项对上才认定为同一份，
-     * 直接抹掉回收站里的副本，避免用户误恢复出第二条。mtime 对不上就不动 ——
-     * 后来用同名文件重新录制的视频不能被误判。
-     *
-     * 返回清掉的条数，交给页面给一句提示。
-     */
-    data class CloudReconcile(val removed: Int, val repeated: Boolean)
-
-    /** 同一路径短期内反复出现「云同步回填」时，提示用户去相册关同步，避免无休止重试。 */
-    private val recentCloudRestores = ConcurrentHashMap<String, Long>()
-
-    suspend fun reconcileCloudRestored(videos: Collection<VideoItem>): CloudReconcile =
-        withContext(Dispatchers.IO) {
-            val byPath = videos.asSequence()
-                .filter { it.source == MediaSource.LOCAL && !it.localPath.isNullOrBlank() }
-                .associateBy { it.localPath!! }
-            val duplicated = _entries.value.filter { entry ->
-                if (entry.isFolder) return@filter false
-                val live = byPath[entry.originalPath] ?: return@filter false
-                if (!live.fileName.equals(entry.fileName, ignoreCase = true)) return@filter false
-                // 必须确认「原位置真的还有这个文件」：本地库来自 MediaStore，删完文件后
-                // 那一行可能还残留一会儿（等下次扫描才消失）。只按字段匹配的话，会把
-                // 回收站里唯一的副本从索引里抹掉 —— 页面显示空的、磁盘却还占着几个 GB，
-                // 存储占用也统计不到，用户完全看不出这堆空间花在哪。
-                val liveFile = live.localPath?.let { java.io.File(it) }
-                if (liveFile == null || !liveFile.isFile || liveFile.length() == 0L) {
-                    return@filter false
-                }
-                if (entry.sizeBytes > 0L && live.sizeBytes > 0L &&
-                    kotlin.math.abs(entry.sizeBytes - live.sizeBytes) > 4_096L
-                ) {
-                    return@filter false
-                }
-                // 旧条目没记 mtime 时只认「收录时间晚于删除时间」，避免永远自愈不了。
-                if (entry.originalModified > 0L && live.dateModified > 0L &&
-                    kotlin.math.abs(entry.originalModified - live.dateModified) > 2_000L
-                ) {
-                    return@filter false
-                }
-                // 旧条目没记 mtime：只认「收录时间晚于删除时间」这一条辅助证据。
-                if (entry.originalModified <= 0L && live.dateAdded <= entry.deletedAt) {
-                    return@filter false
-                }
-                true
-            }
-            if (duplicated.isEmpty()) {
-                CloudReconcile(0, false)
-            } else {
-                val now = System.currentTimeMillis()
-                val repeated = duplicated.any { entry ->
-                    val last = recentCloudRestores[entry.originalPath] ?: 0L
-                    last > 0L && now - last < 10 * 60 * 1_000L
-                }
-                duplicated.forEach { recentCloudRestores[it.originalPath] = now }
-                // 只删回收站里的副本；云同步放回原处的那个文件原封不动。
-                deletePermanently(duplicated)
-                CloudReconcile(duplicated.size, repeated)
-            }
-        }
+    // **`reconcileCloudRestored` 已移除**（2026-12-15 用户明确要求）。
+    //
+    // 它原本在进入回收站页时自动把「原位置已被云同步补回来」的条目从索引里删掉，
+    // 并弹一句「已移除 N 条由云同步恢复的重复记录」。这条逻辑是错的：
+    //  · 回收站里那条记录对应一份**真实存在的文件**，自动摘掉等于悄悄销毁它；
+    //  · 用户已经在本地视频看到那份带感叹号的副本了，不需要回收站再报告一遍；
+    //  · 「已在本地视频一看便知」—— 提示本身就是噪音。
+    //
+    // 现在回收站里保留所有条目，重复与否由用户自己看、自己决定。
 
     /**
      * 给旧条目补回文件日期。
@@ -701,6 +646,7 @@ class TrashRepo(
             height = item.height,
             isFolder = false,
             fileCount = 1,
+            mediaUri = item.uri,
             commit = commit,
             scan = scan,
         )
@@ -765,6 +711,8 @@ class TrashRepo(
         height: Int,
         isFolder: Boolean,
         fileCount: Int,
+        /** 媒体库里这一行的 content:// URI，用于删除后同步摘掉记录、防止云同步回填 */
+        mediaUri: String? = null,
         commit: Boolean = true,
         scan: Boolean = true,
     ): Result<TrashEntry> {
@@ -804,6 +752,17 @@ class TrashRepo(
             }
         }
 
+        // **不再自动摘掉同路径的旧条目**（2026-12-15 用户明确要求撤销）。
+        //
+        // 上一版在这里把「同一 originalPath 的旧条目」删掉了，理由是「用户会觉得
+        // 两个一样的条目很奇怪」。但这是错的：**每一条记录都对应一份真实存在的
+        // 文件**，自动摘掉旧条目等于悄悄销毁一份用户还没处理的数据
+        // （旧条目里那份文件从此无法再恢复）。
+        //
+        // 现在的做法：两条都留着。回收站本来就是「删过什么就列什么」，
+        // 重复与否由用户自己在列表里看得见、自己决定怎么处理（恢复一条或彻底删掉）。
+        // 软件不再替用户做这个决定。
+
         val entry = TrashEntry(
             id = nextId(),
             fileName = fileName,
@@ -825,6 +784,13 @@ class TrashRepo(
         if (commit) {
             val next = listOf(entry) + _entries.value
             writeIndex(next)
+        }
+        // 文件此刻已搬离原路径：把媒体库那一行也摘掉。
+        // 只调 scan 是不够的 —— 扫描器对「已不存在的路径」不清理索引，残留的行会让
+        // 系统相册的云同步把它当成「本地副本丢失」重新下载回来（见 forgetInMediaStore）。
+        // 这一步静默完成，删除失败也不影响搬运结果，最坏退回旧的被动对账。
+        if (!isFolder && mediaUri != null) {
+            FileOps.forgetInMediaStore(context, originalPath, mediaUri)
         }
         // 通知媒体库原路径已失效
         if (scan) FileOps.scan(context, originalPath)
@@ -858,8 +824,20 @@ class TrashRepo(
         return true
     }
 
-    /** 批量恢复的结果：成功条数 + 失败明细（文件名 → 原因） */
-    data class RestoreManyResult(val restored: Int, val failures: List<Pair<String, String>>)
+    /** 批量恢复的结果：成功条数 + 失败明细 + 成功的条目 id */
+    data class RestoreManyResult(
+        val restored: Int,
+        val failures: List<Pair<String, String>>,
+        /**
+         * **成功恢复的条目 id**。
+         *
+         * 调用方要靠它精确摘除「被系统相册恢复」的标记：只有真的搬回去了，
+         * 重复的语义才消失。早先界面拿 `failures.first`（那是**文件名**）去和
+         * `entry.id` 比，永远不相等，于是把**所有**条目都当成成功摘了标记 ——
+         * 结果失败的那几条在恢复后仍然挂着「已恢复」提示，与事实相反。
+         */
+        val restoredIds: List<Long> = emptyList(),
+    )
 
     /**
      * 恢复到原目录；同名文件已存在时自动改名。
@@ -881,6 +859,7 @@ class TrashRepo(
         if (entries.isEmpty()) return RestoreManyResult(0, emptyList())
         val paths = mutableListOf<String>()
         val failures = mutableListOf<Pair<String, String>>()
+        val okIds = mutableListOf<Long>()
         var ok = 0
         withContext(Dispatchers.IO) {
             entries.forEach { entry ->
@@ -893,7 +872,10 @@ class TrashRepo(
                     Result.failure(IllegalStateException(IssueText.reason(t, "恢复失败，请重试"), t))
                 }
                 result.fold(
-                    onSuccess = { ok++ },
+                    onSuccess = {
+                        ok++
+                        okIds += entry.id
+                    },
                     onFailure = { failures += entry.fileName to IssueText.reason(it, "恢复失败") },
                 )
             }
@@ -907,7 +889,7 @@ class TrashRepo(
                 android.util.Log.w("TrashRepo", "恢复后回写历史失败", t)
             }
         }
-        return RestoreManyResult(ok, failures)
+        return RestoreManyResult(ok, failures, okIds)
     }
 
     /** [restore] 的锁内实现：每个失败分支都走 Result，不留可抛出的业务异常 */

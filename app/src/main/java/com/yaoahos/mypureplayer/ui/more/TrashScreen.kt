@@ -30,7 +30,8 @@ import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -59,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.CloudRestoreMarks
+import com.yaoahos.mypureplayer.data.CloudRestoreWatch
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.NaturalOrder
@@ -84,11 +87,12 @@ import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.local.startPlayback
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -159,20 +163,26 @@ fun TrashScreen(navController: NavHostController) {
         sortKey = runCatching { SortKey.valueOf(appSettings.trashSort) }.getOrDefault(SortKey.DATE)
         ascending = appSettings.trashAscending
     }
+    // 列表滚动状态提升到页面作用域，只为一个目的：**切换排序后回到顶部**。
+    // 之前宫格/列表各自在容器里隐式创建状态，排序一变内容整体重排、滚动位置不动，
+    // 用户看到「中间某条被挪到顶上」，第一屏不是排序结果的开头（2026-12-15 用户报）。
+    // 与本地页、网络页同一套语义：只在值真的变了才滚，首次组合不动。
+    // 两种模式都是 LazyVerticalGrid（列表只是把格子缩到一行高），共用一个状态即可。
+    val trashGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+    // 回顶只在确定时做（2026-12-17），取消按打开面板前的快照恢复。
+    var sortScrollSnapshotTrash by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     LaunchedEffect(Unit) {
         Graph.trash.load()
-        // 先对账云同步恢复：系统相册把删掉的视频放回原处时，本地和回收站会各留
-        // 一份，必须在自动清理之前收敛，避免按保留期清掉了真正该留的那份。
+        // **不再做云同步对账，也不再提示**（2026-12-15 用户要求）。
+        //
+        // 原来这里会调用 reconcileCloudRestored 把「原位置已被补回」的条目自动删掉，
+        // 并弹一条「已移除 N 条重复记录」——
+        //  · 那是替用户销毁一份真实文件；
+        //  · 而且用户在本页看不到任何异常（列表本来就是删过的东西），
+        //    只有回到本地视频才看得到带感叹号的副本，「一看便知」。
+        // 保留全部条目，重复由用户自己判断。
         Graph.local.scan(silent = true)
-        val restored = Graph.trash.reconcileCloudRestored(Graph.local.videos.value)
-        if (restored.removed > 0) {
-            message = if (restored.repeated) {
-                "该文件被云同步反复恢复到原位置，已移除回收站中的重复记录；请在相册中关闭云同步"
-            } else {
-                "已移除 ${restored.removed} 条由云同步恢复的重复记录，视频保留在原位置"
-            }
-        }
         // 自动清理放在「进入回收站页」而不是冷启动：冷启动时用户在别的页面，
         // 文件被悄悄删掉却不知道发生了什么；在这里清完能立刻给出提示，
         // 列表也已经刷新到清理后的样子。
@@ -204,10 +214,6 @@ fun TrashScreen(navController: NavHostController) {
      * 读不到文件时把「原来在哪」整段换成原因，而不是在末尾追加 ——
      * 卡片宽度只够显示两行，追加的提示必然被省略号切掉，用户反而看不到。
      */
-    fun cardMeta(entry: TrashEntry): String =
-        if (unavailable(entry)) "存储卡未插入 · ${Formats.formatSize(entry.sizeBytes)}"
-        else trashVideoMeta(entry)
-
     /**
      * 剩余保留天数角标。
      *
@@ -302,15 +308,140 @@ fun TrashScreen(navController: NavHostController) {
             try {
                 // 交给仓储层批量做：逐条调用的话，每条都要等媒体库回调、重扫本地库、
                 // 重写历史 —— 全选几十项恢复会串行等十几秒
-                val result = Graph.trash.restoreMany(targets)
+                // **恢复时的三种情形**（2026-12-15 用户提出的分情况处置）
+                //
+                // 恢复前先看这一条的原路径上现在有没有文件，据此分三种情况：
+                //
+                //  ① 系统相册尚未恢复（原路径是空的）
+                //     最干净：直接把库里那份搬回去，摘掉标记即可。
+                //     这正是 TrashRepo 的默认行为，不需要额外动作。
+                //
+                //  ② 系统相册已经恢复（原路径上已有同名同大的文件）
+                //     此刻手机里确实有两份。用户点「恢复」的意思是「我要它回到原位置」，
+                //     而原位置**已经有了**一份内容相同的 —— 那就没必要再放一份进去。
+                //     处置：把回收站里这一条**彻底删除**（含落盘文件与索引），
+                //     只保留原路径上那一份，并摘掉标记。结果是一份、位置正确、无提示。
+                //
+                //  ③ 同时恢复（原路径在判断的瞬间是空的，但刚搬进去的过程中相册也写回了一份）
+                //     无法事先判定，只能事后收敛：恢复完成后再查一次原路径，
+                //     若出现了**两份同名同大**的文件（本应用刚放的那份 + 相册写回的那份），
+                //     删掉其中一份（保留本应用刚放的那份，因为它的 mtime 是按原值写回的）。
+                //     这样无论相册在我们前后何时写回，结果都收敛成一份。
+                //
+                // 判据统一为「同名 + 大小相差不超过 4KB」：太小可能是截断，太大就不是同一份。
+                // 大小对不上时一律不动 —— 那可能是用户自己后来放的同名文件，不能替他删。
+                val alreadyRestored = targets.filter { entry ->
+                    val live = java.io.File(entry.originalPath)
+                    live.isFile && entry.sizeBytes > 0L &&
+                        kotlin.math.abs(live.length() - entry.sizeBytes) <= 4_096L
+                }
+                // ② 情形：不再搬一份进去，直接彻底删掉库里这一条
+                if (alreadyRestored.isNotEmpty()) {
+                    Graph.trash.deletePermanently(alreadyRestored)
+                    alreadyRestored.forEach { entry ->
+                        CloudRestoreMarks.clear(context, entry.originalPath)
+                    }
+                }
+                // ① 与 ③ 情形：正常恢复（③ 的事后收敛在下面统一做）
+                val toRestore = targets - alreadyRestored.toSet()
+                // **恢复前先暂停这些路径的待观察条目**（2026-12-15）。
+                //
+                // 否则恢复后紧接着的本地扫描会把**我们刚恢复出来的这份**
+                // 误判成系统相册写回，重新打上标记 —— 用户看到的就是
+                // 「恢复完成后又提示已被系统相册恢复」。成功后删除条目、
+                // 失败则重新放开观察（见下）。
+                val watchedPaths = targets.map { it.originalPath }.filter { it.isNotBlank() }
+                CloudRestoreWatch.suspendWatch(context, watchedPaths)
+                val result = if (toRestore.isEmpty()) {
+                    com.yaoahos.mypureplayer.data.TrashRepo.RestoreManyResult(
+                        0, emptyList(), emptyList(),
+                    )
+                } else {
+                    Graph.trash.restoreMany(toRestore)
+                }
                 Graph.local.scan()
+                // **只对「恢复失败」的路径重新允许观察**（2026-12-15）。
+                //
+                // 恢复成功的那些随后会由 completeWatch 直接删除待观察条目：
+                // 文件是我们主动放回原路径的，之后的扫描不该再把它当成系统相册写回。
+                // 失败的条目文件没动，原路径仍是空的，若系统相册真写回一份，
+                // 那确实是新的一次恢复，必须继续监测。
+                val failedNames = result.failures.mapTo(HashSet()) { it.first }
+                val failedPaths = toRestore.filter { it.fileName in failedNames }
+                    .map { it.originalPath }
+                    .filter { it.isNotBlank() }
+                if (failedPaths.isNotEmpty()) CloudRestoreWatch.resumeWatch(context, failedPaths)
+
+                // ③ 情形的事后收敛：相册可能在我们搬完之后才写回。
+                //
+                // 判据：同一原路径下出现了**两份同名同大**的文件（本应用刚放的那份 +
+                // 相册写回的那份）。此时保留**本应用刚放的那份**（它的 mtime 是按原值
+                // 写回的真实日期），删掉另一份。
+                //
+                // 只删「同目录、同基名、同大小、且不是刚恢复的那一条路径」的文件；
+                // 大小或基名有任何不同就不动（可能是用户自己的同名文件）。
+                result.restoredIds.forEach { id ->
+                    val entry = toRestore.firstOrNull { it.id == id } ?: return@forEach
+                    val dir = java.io.File(entry.originalPath).parentFile ?: return@forEach
+                    // 恢复流程在同名时会自动改名（`xxx (1).mp4`），所以**不能**假设
+                    // 落点就是 originalPath：把同目录下所有「基名相同 + 后缀相同」
+                    // 且大小对得上的文件都当作候选，只在候选**多于一份**时才收敛。
+                    //
+                    // 收敛规则：保留 mtime 与原文件最接近的那一份。
+                    //  · 本应用恢复时会把 `originalModified` 写回（真实日期）；
+                    //  · 相册写回的那份 mtime 是「系统写入的此刻」，通常差得远。
+                    // 于是留下的一定是「日期看起来对」的那份，符合用户预期。
+                    val base = entry.fileName.substringBeforeLast('.')
+                    val ext = entry.fileName.substringAfterLast('.', "")
+                    val candidates = runCatching {
+                        dir.listFiles().orEmpty().filter { f ->
+                            f.isFile &&
+                                f.name.substringBeforeLast('.') == base &&
+                                f.name.substringAfterLast('.', "") == ext &&
+                                kotlin.math.abs(f.length() - entry.sizeBytes) <= 4_096L
+                        }
+                    }.getOrDefault(emptyList())
+                    // 只有出现多份才需要删，单份不动
+                    if (candidates.size <= 1) return@forEach
+                    val keep = candidates.minByOrNull { f ->
+                        // originalModified 为 0（老条目没记日期）时，退化为「留最早的那份」
+                        if (entry.originalModified > 0L) {
+                            kotlin.math.abs(f.lastModified() - entry.originalModified)
+                        } else {
+                            f.lastModified()
+                        }
+                    } ?: return@forEach
+                    candidates.filter { it.absolutePath != keep.absolutePath }
+                        .forEach { dup -> runCatching { dup.delete() } }
+                    // 被删掉的副本对应的媒体库行也要摘，否则相册里会留一条指向
+                    // 已不存在路径的僵尸记录
+                    candidates.filter { it.absolutePath != keep.absolutePath }
+                        .forEach { dup -> com.yaoahos.mypureplayer.data.FileOps.forgetInMediaStoreQuiet(context, dup.absolutePath) }
+                }
+
+                // **恢复成功的条目才摘标记**：标记语义是「原位置与库里各有一份」，
+                // 恢复把库里那份搬回原位置后，重复不再成立。
+                // 用仓储层返回的 `restoredIds`（早期版本误用 failures 里的文件名去比
+                // entry.id，永远不相等，结果把所有条目都当成功 —— 失败的条目
+                // 反而在恢复后继续挂「已恢复」提示）。
+                val doneIds = result.restoredIds.toSet() + alreadyRestored.map { it.id }.toSet()
+                val donePaths = targets.filter { it.id in doneIds }
+                    .map { it.originalPath }.filter { it.isNotBlank() }
+                donePaths.forEach { path ->
+                    if (CloudRestoreMarks.isMarked(path)) {
+                        CloudRestoreMarks.clear(context, path)
+                    }
+                }
+                // 恢复完成：删除这些路径的待观察条目，不再保留 paused 到过期
+                CloudRestoreWatch.completeWatch(context, donePaths)
+                // 提示总量：② 情形（原位置已有）也算「处置完成」
+                val handled = result.restored + alreadyRestored.size
                 message = when {
-                    result.failures.isEmpty() && result.restored == 1 ->
+                    result.failures.isEmpty() && handled == 1 ->
                         "已恢复：${targets.first().fileName}"
-                    result.failures.isEmpty() -> "已恢复 ${result.restored} 项"
-                    result.restored == 0 ->
-                        "恢复失败：${result.failures.first().second}"
-                    else -> "已恢复 ${result.restored} 项，" +
+                    result.failures.isEmpty() -> "已恢复 $handled 项"
+                    handled == 0 -> "恢复失败：${result.failures.first().second}"
+                    else -> "已恢复 $handled 项，" +
                         "${result.failures.size} 项失败：${result.failures.first().second}"
                 }
             } finally {
@@ -349,8 +480,8 @@ fun TrashScreen(navController: NavHostController) {
                     selection.active -> null
                     query.isNotBlank() -> "找到 ${shown.size} 项"
                     // 回收站只处理本机文件：网络共享上的视频没有本地路径，删除走的是
-                    // 服务器自己那一套，不会进这里。之前写「本地 / 群晖」是把注释里的
-                    // 兼容说明误写成了界面文案。
+                    // 服务端自己那一套，不会进这里。注释里曾把它误写成界面文案，
+                    // 那样会把「回收站只收本地视频」这件事说反。
                     entries.isEmpty() -> "删除的本地视频会先放在这里"
                     // 占用一眼可见：回收站是"暂存"，用户需要知道它到底压着多少空间
                     else -> "${entries.size} 项 · 占用 ${
@@ -374,8 +505,13 @@ fun TrashScreen(navController: NavHostController) {
                             else selection.replaceAll(shown.map { it.id.toString() })
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     } else if (entries.isNotEmpty()) {
@@ -386,6 +522,8 @@ fun TrashScreen(navController: NavHostController) {
                         // 排序：删掉的是一个文件夹时也要能按名字找回来
                         IconButton(onClick = {
                             sortDraft = MediaSortDraft(gridMode, sortKey.name, ascending)
+                            sortScrollSnapshotTrash = trashGridState.firstVisibleItemIndex to
+                                trashGridState.firstVisibleItemScrollOffset
                             sortSheetOpen = true
                         }) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
@@ -483,7 +621,8 @@ fun TrashScreen(navController: NavHostController) {
             // 同一批文件在两个页面之间跳来跳去尺寸不一致。现在两边的格子数与卡片尺寸必然相同。
             if (gridMode) {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                    columns = adaptiveMediaGridCells(),
+                    state = trashGridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
@@ -502,8 +641,7 @@ fun TrashScreen(navController: NavHostController) {
                             onLongClick = { onEntryLongClick(entry) },
                             selected = selection.contains(entry.id.toString()),
                             selecting = selection.active,
-                            metaOverride = cardMeta(entry),
-                            metaMaxLines = 2,
+
                             badgeText = badge?.first,
                             badgeWarn = badge?.second ?: false,
                         )
@@ -511,7 +649,8 @@ fun TrashScreen(navController: NavHostController) {
                 }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = listRowMinSize()),
+                    columns = listRowColumns(),
+                    state = trashGridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
@@ -531,8 +670,7 @@ fun TrashScreen(navController: NavHostController) {
                                 onLongClick = { onEntryLongClick(entry) },
                                 selected = selection.contains(entry.id.toString()),
                                 selecting = selection.active,
-                                metaOverride = cardMeta(entry),
-                                metaMaxLines = 2,
+
                                 badgeText = badge?.first,
                                 badgeWarn = badge?.second ?: false,
                             )
@@ -547,6 +685,17 @@ fun TrashScreen(navController: NavHostController) {
         TrashInfoDialog(entry = entry, onDismiss = { infoTarget = null })
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotTrash ?: return@LaunchedEffect
+        trashGridState.scrollToItem(index, offset)
+        sortScrollSnapshotTrash = null
+    }
+
     if (sortSheetOpen) {
         SortLayoutSheet(
             onDismiss = {
@@ -556,6 +705,8 @@ fun TrashScreen(navController: NavHostController) {
                     sortKey = runCatching { SortKey.valueOf(draft.key) }.getOrDefault(SortKey.DATE)
                     ascending = draft.ascending
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshotTrash != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -565,18 +716,24 @@ fun TrashScreen(navController: NavHostController) {
             initialAscending = ascending,
             entries = listOf(SortKey.NAME, SortKey.DATE, SortKey.DURATION, SortKey.SIZE),
             onPreview = { grid, key, asc ->
-                // 实时预览：选完不必等「确定」才看到效果
+                // 实时预览：选完不必等「确定」才看到效果，且立刻跳到新顺序的页首
                 gridMode = grid
                 sortKey = key
                 ascending = asc
+                // 全站统一：预览即跳页首；取消时按 sortScrollSnapshotTrash 还原位置。
+                scope.launch { trashGridState.scrollToItem(0) }
             },
             onApply = { grid, key, asc ->
                 gridMode = grid
                 sortKey = key
                 ascending = asc
                 sortDraft = null
+                sortScrollSnapshotTrash = null
                 sortSheetOpen = false
-                scope.launch { Graph.settings.setTrashLayout(grid, key.name, asc) }
+                scope.launch {
+                    trashGridState.scrollToItem(0)
+                    Graph.settings.setTrashLayout(grid, key.name, asc)
+                }
             },
         )
     }
@@ -634,13 +791,6 @@ private fun trashLocation(entry: TrashEntry): String {
     val parent = entry.originalPath.substringBeforeLast('/')
     val name = parent.substringAfterLast('/').ifBlank { parent }
     return name.ifBlank { "未知位置" }
-}
-
-/** 回收站视频卡副标题：位置 · 大小 · 时长，三项都能在卡片上直接看到 */
-private fun trashVideoMeta(entry: TrashEntry): String = buildString {
-    append(trashLocation(entry))
-    if (entry.sizeBytes > 0L) append(" · ${Formats.formatSize(entry.sizeBytes)}")
-    if (entry.durationMs > 0L) append(" · ${Formats.formatDuration(entry.durationMs)}")
 }
 
 /** 一天的毫秒数，保留期按自然日算 */

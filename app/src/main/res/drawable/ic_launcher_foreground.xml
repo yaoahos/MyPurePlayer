@@ -101,8 +101,9 @@
          2026-12-11 位置对齐：软件内徽章与桌面图标原是两套不同几何，桌面版
          （ic_launcher_foreground_large）质心在 x≈54.3 已居中，而徽章原顶点质心
          只有 x≈51.2（偏左）。本文件三顶点整体右移 2.8（含 clip / 描边 / 渐变），
-         渲染质心来到 x≈54.34，与桌面版精确重合 —— 达到视觉居中、位置一致。
-         注意只改坐标位置，缩放 1.125 与三角几何尺寸不变（大小比例保持）。 -->
+         再按用户要求「继续往左一点点」，四份图标同步左移 0.15，
+         渲染质心约 53.80（桌面层约 53.69）。只改坐标位置，缩放 1.125
+         与三角几何尺寸不变（大小比例保持）。 -->
     <group
         android:pivotX="55.5"
         android:pivotY="54"
@@ -111,13 +112,13 @@
         android:translateX="0.48">
 
         <path
-            android:pathData="M46.2,43.03 A1.10,1.10 0 0 1 47.82,42.06 L68.73,53.12 A1.00,1.00 0 0 1 68.73,54.88 L47.82,65.94 A1.10,1.10 0 0 1 46.2,64.97 Z">
+            android:pathData="M46.05,43.03 A1.10,1.10 0 0 1 47.67,42.06 L68.58,53.12 A1.00,1.00 0 0 1 68.58,54.88 L47.67,65.94 A1.10,1.10 0 0 1 46.05,64.97 Z">
             <aapt:attr name="android:fillColor">
                 <gradient
                     android:type="linear"
-                    android:startX="46.8"
+                    android:startX="46.65"
                     android:startY="42.7"
-                    android:endX="66.8"
+                    android:endX="66.65"
                     android:endY="66">
                     <item android:offset="0" android:color="#FFFFFFFF" />
                     <item android:offset="0.45" android:color="#FFFAFCFF" />
@@ -128,14 +129,14 @@
 
         <!-- 三角内部的玻璃棱：左上亮、右下暗，clip 在三角内 -->
         <group>
-            <clip-path android:pathData="M46.2,43.03 A1.10,1.10 0 0 1 47.82,42.06 L68.73,53.12 A1.00,1.00 0 0 1 68.73,54.88 L47.82,65.94 A1.10,1.10 0 0 1 46.2,64.97 Z" />
+            <clip-path android:pathData="M46.05,43.03 A1.10,1.10 0 0 1 47.67,42.06 L68.58,53.12 A1.00,1.00 0 0 1 68.58,54.88 L47.67,65.94 A1.10,1.10 0 0 1 46.05,64.97 Z" />
             <path android:pathData="M41,37h28v34h-28z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="linear"
-                        android:startX="46.2"
+                        android:startX="46.05"
                         android:startY="42.7"
-                        android:endX="64.8"
+                        android:endX="64.65"
                         android:endY="66">
                         <item android:offset="0" android:color="#70FFFFFF" />
                         <item android:offset="0.5" android:color="#14FFFFFF" />
@@ -147,7 +148,7 @@
 
         <!-- 三角描边：0.45 宽、峰值 12% 白，只做边缘收口，不做发光 -->
         <path
-            android:pathData="M46.2,43.03 A1.10,1.10 0 0 1 47.82,42.06 L68.73,53.12 A1.00,1.00 0 0 1 68.73,54.88 L47.82,65.94 A1.10,1.10 0 0 1 46.2,64.97 Z"
+            android:pathData="M46.05,43.03 A1.10,1.10 0 0 1 47.67,42.06 L68.58,53.12 A1.00,1.00 0 0 1 68.58,54.88 L47.67,65.94 A1.10,1.10 0 0 1 46.05,64.97 Z"
             android:strokeWidth="0.45"
             android:strokeLineCap="butt"
             android:strokeLineJoin="round"
@@ -155,9 +156,9 @@
             <aapt:attr name="android:strokeColor">
                 <gradient
                     android:type="linear"
-                    android:startX="46.8"
+                    android:startX="46.65"
                     android:startY="41"
-                    android:endX="68.8"
+                    android:endX="68.65"
                     android:endY="68">
                     <item android:offset="0" android:color="#1FFFFFFF" />
                     <item android:offset="0.45" android:color="#10FFFFFF" />

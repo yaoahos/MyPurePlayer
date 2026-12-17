@@ -1,6 +1,8 @@
 package com.yaoahos.mypureplayer.ui.local
 
 import com.yaoahos.mypureplayer.data.IssueText
+import com.yaoahos.mypureplayer.data.CloudRestoreWatch
+import com.yaoahos.mypureplayer.data.CloudRestoreMarks
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
@@ -41,7 +43,8 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -115,8 +118,9 @@ import com.yaoahos.mypureplayer.ui.components.SelectionMoreSheet
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
 import com.yaoahos.mypureplayer.ui.more.VaultSetupDialog
@@ -239,6 +243,12 @@ fun LocalScreen(
     var pendingDelete by remember { mutableStateOf<VideoItem?>(null) }
     // 多选删除（含多选里的文件夹）：与单条一样先确认，不能因为「选了好几个」就跳过
     var pendingMultiDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
+    // 「被相册云同步放回来」的持久标记（原路径 → 标记时间）。
+    // 卡片左上角据此显示感叹号；点感叹号弹说明，点视频本体让用户选用哪个应用打开。
+    val cloudRestoredMarks by CloudRestoreMarks.marks.collectAsStateWithLifecycle()
+    // 点感叹号后要解释的条目（不是删除后立刻弹窗：回填常在几十秒后才发生，
+    // 那时用户已在做别的事，弹窗会打断操作且关掉就丢失）
+    var cloudRestoredInfo by remember { mutableStateOf<VideoItem?>(null) }
     // 删除历史（批量）：只清观看记录，不动文件，同样要二次确认
     var pendingHistoryDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
     // 「加入列表」的目标由用户自己选
@@ -322,8 +332,21 @@ fun LocalScreen(
             if (granted) autoScan() else askPermission()
             Graph.vault.load()
             Graph.trash.load()
+            // 「被相册云同步放回来」的标记：读盘一次，之后由 flow 推送
+            CloudRestoreMarks.load(context)
         }
     }
+
+    // **不再做自动对账**（2026-12-14 方案定稿）。
+    //
+    // 早先这里会在「本地列表查不到这个路径」时自动摘掉感叹号，逻辑是
+    // 「文件都没了，标记也该没」。但新约定下感叹号的含义是
+    // **「现在同时存在两份」**，而不是「文件还在不在」：
+    //  · 用户彻底删除后，本地那份没了，**云端还留着** —— 感叹号必须继续挂，
+    //    它正是在说「你以为删干净了，其实没有」；
+    //  · 用户去相册里删掉后，云端那份也没了，但只要回收站/保险箱里那份还在，
+    //    标记就仍然有意义（下次恢复还是会产生第二份）。
+    // 唯一消除条件是「从回收站/保险箱恢复」，由那条流程显式调用 clear()。
 
     // 首次进视频多的文件夹会掉帧：首屏十几张卡同时生成缩略图（分配位图+JPEG落盘+
     // 重组）压在 300ms 滑入动画上。转场期间先暂停本地缩略图生成，落位后再统一
@@ -368,14 +391,25 @@ fun LocalScreen(
         if (currentFolderKey == null) videos else videos.filter { it.folderKey == currentFolderKey }
     }
     // 播放队列用这份：只按页面排序，不含搜索过滤 —— 搜索只影响显示
-    val orderedAll = remember(baseVideos, sortKey, ascending, durationTick) {
+    val orderedAll = remember(baseVideos, sortKey, ascending, durationTick, cloudRestoredMarks) {
         val comparator: Comparator<VideoItem> = when (sortKey) {
             SortKey.NAME -> compareBy(NaturalOrder) { it.title }
             SortKey.DATE -> compareBy { it.dateTaken.takeIf { t -> t > 0L } ?: it.dateModified }
             SortKey.DURATION -> compareBy { mediaDuration(it) }
             SortKey.SIZE -> compareBy { it.sizeBytes }
         }
-        baseVideos.sortedWith(if (ascending) comparator else comparator.reversed())
+        val sorted = baseVideos.sortedWith(if (ascending) comparator else comparator.reversed())
+        // **带感叹号的置顶，且不吃排序影响**（2026-12-14 用户要求）。
+        //
+        // 这些视频「现在同时存在两份」，是需要用户马上处理的那几条；排在列表中间
+        // 会被随手滑过去。所以无论按标题/日期/时长/大小排、也无论正序倒序，
+        // 它们始终在最上面。
+        //
+        // 置顶组**内部仍按当前排序规则**排（用户要求「置顶的视频之间可以遵循其排序效果」）：
+        // 上面这句 `sorted` 已经按 comparator 排好，这里只做一次分区（partition），
+        // 天然保留了各自组内的相对顺序，不需要再排一遍。
+        val (marked, others) = sorted.partition { cloudRestoredMarks.containsKey(it.localPath) }
+        marked + others
     }
     val filtered = remember(orderedAll, query) {
         if (query.isBlank()) orderedAll else orderedAll.filter { item ->
@@ -448,6 +482,24 @@ fun LocalScreen(
         if (focusIndex < 0) return@LaunchedEffect
         gridState.scrollToItem((visibleFolders.size + focusIndex).coerceAtLeast(0))
     }
+
+    // 切换排序 → **回到页面顶部**（2026-12-14 用户要求）。
+    //
+    // 原来排序一变，列表内容整体重排，但滚动位置还停在原来的偏移上 ——
+    // 用户看到的是「中间某一条被挪到了顶上」，第一屏不再是排序结果的开头，
+    // 排序动作在视觉上像没生效。这里在排序键 / 方向变化时把列表滚回顶部。
+    //
+    // 用 `scrollToItem(0)` 而不是动画：排序是立刻生效的操作，
+    // 让用户等一段滚动动画没有意义，反而会看到一堆条目从眼前闪过。
+    //
+    // **不用 `sortSettled` 那种「首次跳过」的写法**：它依赖 LaunchedEffect
+    // 第一次执行的时机，而这一页在切排序时会先重组、再让 effect 重启，
+    // 判定经常错位（实测：切换后列表没回顶）。这里改为记住**上一次的值**，
+    // 只有它真的变了才滚 —— 首次组合时「上一次」等于当前值，自然不动。
+    // 回顶不再由「排序值变化」隐式触发（2026-12-17）。
+    // 面板的 onPreview 会实时改正式排序值，隐式回顶会让「点几下再取消」
+    // 丢掉打开面板前的位置。现在只在确定时回顶，取消按快照恢复。
+    var sortScrollSnapshot by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     /**
      * 播放视频，并撤掉「在文件夹中显示」的定位描边。
@@ -566,8 +618,15 @@ fun LocalScreen(
                             else selection.replaceAll(allKeys)
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // **全选/取消全选要有不同的图形**（2026-12-12 用户要求）。
+                                // 原先两种状态都是 SelectAll，勾满后右上角毫无变化，
+                                // 看不出「再点一下是取消」。
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     },
@@ -591,6 +650,8 @@ fun LocalScreen(
                             }
                             IconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending, browseMode)
+                                sortScrollSnapshot = gridState.firstVisibleItemIndex to
+                                    gridState.firstVisibleItemScrollOffset
                                 sortSheetOpen = true
                             }) {
                                 Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
@@ -643,7 +704,7 @@ fun LocalScreen(
                                     when {
                                         !vaultConfig.enabled -> { pendingHide = request; vaultSetupOpen = true }
                                         !vaultUnlocked -> unlockThenHide = request
-                                        else -> hideToVault(request) { text, block -> runBusyProgress(text, block) }
+                                        else -> hideToVault(request, context) { text, block -> runBusyProgress(text, block) }
                                     }
                                 }
                             }
@@ -790,7 +851,7 @@ fun LocalScreen(
                     }
 
                     gridMode -> LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                        columns = adaptiveMediaGridCells(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 28.dp),
@@ -828,12 +889,14 @@ fun LocalScreen(
                                 selecting = selection.active,
                                 lastPlayed = item.id == settings.lastLocalPlayedId,
                                 focused = FileLocation.matches(item, activeFocus),
+                                restoredMark = cloudRestoredMarks.containsKey(item.localPath),
+                                onMarkClick = { cloudRestoredInfo = item },
                             )
                         }
                     }
 
                     else -> LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = listRowMinSize()),
+                        columns = listRowColumns(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 4.dp, bottom = 28.dp),
@@ -874,6 +937,11 @@ fun LocalScreen(
                                     selecting = selection.active,
                                     lastPlayed = item.id == settings.lastLocalPlayedId,
                                     focused = FileLocation.matches(item, activeFocus),
+                                    // 被相册云同步放回来的那一条：左上角挂感叹号。
+                                    // 点感叹号解释来由（不播放），点视频本体仍然正常播放 ——
+                                    // 标记不能挡住主操作。
+                                    restoredMark = cloudRestoredMarks.containsKey(item.localPath),
+                                    onMarkClick = { cloudRestoredInfo = item },
                                 )
                             }
                         }
@@ -1024,7 +1092,7 @@ fun LocalScreen(
             },
             onUnlocked = {
                 unlockThenHide = null
-                hideToVault(request) { text, block -> runBusyProgress(text, block) }
+                hideToVault(request, context) { text, block -> runBusyProgress(text, block) }
             },
         )
     }
@@ -1037,10 +1105,21 @@ fun LocalScreen(
                 val request = pendingHide
                 pendingHide = null
                 if (request != null && request.items.isNotEmpty()) {
-                    hideToVault(request) { text, block -> runBusyProgress(text, block) }
+                    hideToVault(request, context) { text, block -> runBusyProgress(text, block) }
                 }
             },
         )
+    }
+
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshot ?: return@LaunchedEffect
+        gridState.scrollToItem(index, offset)
+        sortScrollSnapshot = null
     }
 
     if (sortSheetOpen) {
@@ -1057,6 +1136,8 @@ fun LocalScreen(
                     ascending = draft.ascending
                     browseMode = draft.browseMode
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshot != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -1076,13 +1157,18 @@ fun LocalScreen(
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
+                // 全站统一：预览即跳页首，与「确定」同一手感。用户点选排序后立刻
+                // 看到新顺序的头部；取消时 onDismiss 按 sortScrollSnapshot 回到原位。
+                scope.launch { gridState.scrollToItem(0) }
             },
             onApply = { grid, key, asc ->
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
                 sortDraft = null
+                sortScrollSnapshot = null
                 scope.launch {
+                    gridState.scrollToItem(0)
                     Graph.settings.setLocalLayout(grid, key.name, asc, browseMode)
                 }
             },
@@ -1111,6 +1197,25 @@ fun LocalScreen(
                                 onSuccess = {
                                     // 文件已经不在原处：历史和播放列表里的这一条同时摘掉
                                     Graph.forgetGone(listOf(fresh))
+                                    // **观察一段时间看它会不会被云同步送回来**：
+                                    // 厂商云相册不认「第三方删文件」这个动作，只认
+                                    // 「在相册里删」，于是本地副本消失会被判成「丢了一份」，
+                                    // 过一会儿又从云端补回原路径。
+                                    //
+                                    // 发现后**只打标记、不弹窗**：回填常在删完十几秒到
+                                    // 一分钟后才发生，那时用户已经在做别的事，弹窗既打断
+                                    // 操作、关掉信息也丢失；而真正能处理它的动作必须发生在
+                                    // 那条视频的入口上。所以标记落到卡片左上角（感叹号），
+                                    // 点它说明来由，点视频本体让用户自己选用哪个应用打开。
+                                    // fresh.localPath 在此分支已非空（上面刚用它做过存在性判断）
+                                    val path = fresh.localPath.orEmpty()
+                                    if (path.isNotBlank()) {
+                                        CloudRestoreWatch.watchAfterDelete(
+                                            context = context,
+                                            paths = listOf(path),
+                                            expectedSizes = mapOf(path to fresh.sizeBytes),
+                                        )
+                                    }
                                     "已移入回收站"
                                 },
                                 onFailure = { IssueText.reason(it, "删除失败") },
@@ -1141,6 +1246,15 @@ fun LocalScreen(
                         val movedItems = targets.filter { it.localPath in movedPaths }
                         // 只摘成功的：失败的还躺在原处，历史和播放列表也该继续留着
                         Graph.forgetGone(movedItems)
+                        // 批量同样观察云同步回填（发现就逐条打标记，不弹窗）
+                        val watched = movedItems.mapNotNull { it.localPath?.takeIf(String::isNotBlank) }
+                        if (watched.isNotEmpty()) {
+                            CloudRestoreWatch.watchAfterDelete(
+                                context = context,
+                                paths = watched,
+                                expectedSizes = movedItems.associate { (it.localPath ?: "") to it.sizeBytes },
+                            )
+                        }
                         val failed = targets.size - result.moved.size
                         // 与单条删除同一条时序：先让自动刷新收圈，再出提示。
                         when {
@@ -1168,9 +1282,12 @@ fun LocalScreen(
             destructive = true,
             onConfirm = {
                 pendingHistoryDelete = null
-                    com.yaoahos.mypureplayer.playback.Playback.suppressProgressRewrite(targets.map { it.id })
-                    scope.launch {
-                        val n = Graph.history.removeAll(targets.map { it.id })
+                // 删记录前先抑制这几条的进度回写：否则刚删掉的行会被播放器
+                // 下一次进度上报重新写回来（「删了又出现」）。
+                com.yaoahos.mypureplayer.playback.Playback
+                    .suppressProgressRewrite(targets.map { it.id })
+                scope.launch {
+                    val n = Graph.history.removeAll(targets.map { it.id })
                     Notice.success(if (n > 0) "已删除 $n 条观看记录" else "没有可删除的观看记录")
                 }
                 selection.exit()
@@ -1218,6 +1335,12 @@ fun LocalScreen(
             },
             onDismiss = { pendingFolderDelete = null },
         )
+    }
+
+    // 点感叹号后解释「它是被相册云同步放回来的」，并让用户自己选一个应用打开
+    // （选相册 → 在相册里删掉才是真正删掉）。
+    cloudRestoredInfo?.let { target ->
+        CloudRestoredDialog(item = target, onDismiss = { cloudRestoredInfo = null })
     }
 
     if (permissionDialog) {
@@ -1274,6 +1397,8 @@ private data class VaultHide(val items: List<VideoItem>)
  */
 private fun hideToVault(
     request: VaultHide,
+    /** 只用于启动「云同步回填」观察；加密本身不碰系统服务 */
+    context: android.content.Context,
     runBusy: (String, suspend ((Float, String?) -> Unit) -> String) -> Unit,
 ) {
     if (request.items.isEmpty()) return
@@ -1287,9 +1412,40 @@ private fun hideToVault(
                 val name = request.items.getOrNull(index)?.fileName
                 report(overall, if (total > 1 && name != null) "第 ${index + 1}/$total 个 · $name" else name)
             }.fold(
+
+
                 onSuccess = { count ->
                     // 加密成功后明文已删除，历史和播放列表里的对应条目一并摘掉
                     Graph.forgetGone(request.items)
+                    // **只有「隐藏保存」才需要观察回填**（2026-12-15 修正）。
+                    //
+                    // 两种保存方式对原文件的处理根本不同，这是用户实测到的差异的成因：
+                    //
+                    //  · **隐藏保存**（`isHiddenMode`）：`renameTo()` 把原文件**移走**
+                    //    到 `Android/media/<包名>/.vault`。原路径上真的没有文件了，
+                    //    系统相册看到「本地副本消失」才会从云端补一份回来 ——
+                    //    所以这里必须观察，补回来就要打标记。
+                    //
+                    //  · **加密保存**：`Crypto.encrypt()` 是**读源文件、另写一份密文**，
+                    //    原文件**全程没有被移动或删除**，只是最后 `source.delete()`。
+                    //    但相册那边看到的是「文件被本应用删掉了」这个动作，
+                    //    小米相册会把它移进**自己的回收站**（所以不会自动补回）；
+                    //    于是系统相册与本应用回收站里各有一份、互不影响。
+                    //    这种情况下没有「原路径又被写回」这回事，
+                    //    若仍开启观察，只会把「用户自己留着的原文件」误判成云同步回填
+                    //    —— 那正是「从回收站/保险箱恢复时会提示被云备份恢复」的误报来源。
+                    val hiddenNow = Graph.vault.isHiddenMode
+                    if (hiddenNow) {
+                        val watched = request.items.mapNotNull { it.localPath?.takeIf(String::isNotBlank) }
+                        if (watched.isNotEmpty()) {
+                            CloudRestoreWatch.watchAfterDelete(
+                                context = context,
+                                paths = watched,
+                                expectedSizes = request.items.associate { (it.localPath ?: "") to it.sizeBytes },
+                                origin = CloudRestoreMarks.Origin.VAULT,
+                            )
+                        }
+                    }
                     "已将 $count 个视频移入保险箱"
                 },
                 onFailure = { IssueText.reason(it, "移入失败") },

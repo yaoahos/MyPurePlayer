@@ -48,6 +48,7 @@ import com.yaoahos.mypureplayer.data.SubtitleTrack
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.data.PlayerUiState
 import com.yaoahos.mypureplayer.media.Thumbnails
+import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.Notice
@@ -416,8 +417,15 @@ object Playback {
     private fun saveFolderPref(block: (com.yaoahos.mypureplayer.data.FolderPlaybackPrefs) ->
         com.yaoahos.mypureplayer.data.FolderPlaybackPrefs) {
         val key = currentFolderKey
-        if (key.isEmpty()) return
+        // **先更新内存里的本轮覆盖，再决定是否落盘**（2026-12-15 修复）：
+        // 原来空 key（外部应用 content:// 打开、串流、临时单条）直接 return，
+        // 内存也不更新 —— 切换解码后 `_state` 先短暂变成新方式，紧接着
+        // `releasePlayer()` + `startAt()` 用 `effectiveHardwareDecode()` 重建状态，
+        // 读回的仍是全局默认值；重建的播放器也按旧方式选解码器，首帧一到
+        // 还弹「已切换为软件解码」。用户看到的就是「提示成功但没变」。
+        // 空 key 的语义是「本轮生效、不落盘」，不是「不生效」。
         folderPref = block(folderPref)
+        if (key.isEmpty()) return
         scope.launch { playbackPrefs.update(key) { block(it) } }
     }
 
@@ -1638,6 +1646,20 @@ object Playback {
         return ensurePlayer()
     }
 
+    /**
+     * 当前**实际生效**的解码方式（true=硬解），UI 开关必须读它而不是目录偏好。
+     *
+     * 2026-12-14 修复「假切换」：自动回退会置位 forcingSoftware/HardwareForCurrent
+     * 覆盖目录偏好，但 `startAt` 重建 state 时只写了目录偏好 ——
+     * 于是播放器**实际在软解播**、开关却显示「硬件解码」。UI 与实际两张皮。
+     * 这个函数与 [ensurePlayer] 里的 softwareDecode 判定用同一套优先级：
+     *   本条强制硬解 > 本条强制软解 > 目录偏好 > 全局设置。
+     */
+    private fun effectiveHardwareDecode(): Boolean =
+        !(!forcingHardwareForCurrent &&
+            (forcingSoftwareForCurrent ||
+                !(folderPrefs().hardwareDecode ?: settings.hardwareDecode)))
+
     @Synchronized
     private fun ensurePlayer(): ExoPlayer? {
         player?.let { return it }
@@ -1688,13 +1710,22 @@ object Playback {
                 AssSubtitleParserFactory(assHandler),
                 assHandler,
             )
+            // （这里原来有一段「把 TsExtractor 插到最前 + 强制 sniff」的补丁，
+            //  2026-13 已删除：TS 系（ts/m2ts/mts/m2t/tp/trp）从 VIDEO_EXTS 摘掉后，
+            //  界面上不会再有这类文件，补丁也就没有服务对象。
+            //  它当时要解决的问题是「TsExtractor.sniff 认不出 192 字节包长的 BDAV」，
+            //  而 BDAV 恰恰是蓝光原盘 .m2ts 的形态 —— 见 Formats.VIDEO_EXTS 注释。）
+
             val mediaSourceFactory = DefaultMediaSourceFactory(
                 SmbRoutingDataSource.Factory(app),
                 extractorsFactory,
             ).setSubtitleParserFactory(AdjustableAssParserFactory())
             val baseRenderers: androidx.media3.exoplayer.RenderersFactory = AppRenderersFactory(
                 app,
-                softwareDecode = !(folderPrefs().hardwareDecode ?: settings.hardwareDecode),
+                // 三级判定：本条强制硬解 > 本条强制软解 > 目录偏好 > 全局设置。
+                // forcingSoftware/HardwareForCurrent 由「解码失败自动回退」置位 ——
+                // 那一条片子某种解码已证明放不出画面，重建时必须直接走另一种。
+                softwareDecode = !effectiveHardwareDecode(),
             ) { bitmap -> noteSubtitleCueKind(bitmap) }
                 .setExtensionRendererMode(
                     androidx.media3.exoplayer.DefaultRenderersFactory
@@ -1732,6 +1763,7 @@ object Playback {
                     assHandler.init(this)
                     playWhenReady = true
                     addListener(playerListener)
+                    addAnalyticsListener(decoderInitListener)
                 }
         }.getOrElse { e ->
             Log.e(TAG, "创建 Media3 播放器失败", e)
@@ -2237,15 +2269,6 @@ object Playback {
         pendingAttachContainer = null
     }
 
-    /**
-     * 卸载播放画面。
-     *
-     * SurfaceView 是独立硬件图层：只把 PlayerView 从容器里 removeView，系统合成器
-     * 可能还留着最后一帧（横屏关闭 → 转竖屏 → 回桌面时尤其明显）。先把 surface
-     * 涂黑、再把整张 PlayerView 隐藏，摘除后这一层就不再贡献任何像素。
-     *
-     * 不用 TextureView 替代：那会丢掉 HDR 传递与色彩元数据。
-     */
     private fun unmountPlayerView() {
         clearPendingAttach()
         attachedLayoutListener?.let { listener ->
@@ -2845,6 +2868,24 @@ object Playback {
         // 报出来（那是播放过程中发生的错误，可以留在播放页）。标记在 consumeOpenPlayer()
         // 里复位，不会影响下一次普通播放。
         if (fromExternal && item.source == MediaSource.LOCAL) return null
+        // **预检也要校验格式白名单**（2026-13）。
+        //
+        // 真机现象：历史记录里那条被移除支持的 .m2ts，
+        // 「在文件夹中显示」→ 提示「已删除」（因为目录页用 Formats.isVideo 过滤，
+        // 抛掉了这一条，找不到就当不存在）；而「点播放」→ 正常进播放页 → 进去才报错。
+        // 同一个文件，两条路径给出两个结论，用户当然会觉得功能坏了。
+        //
+        // 根因：白名单只作用于「列表产物」（扫描、列目录），而历史记录/播放列表是
+        // 数据库里的快照，绕过了过滤。预检是播放前唯一能统一口径的地方 ——
+        // 在这里判一次，两条路径的说法就一致了。
+        //
+        // 外部「用本软件打开」豁免（上面那条）：那类文件由系统 URI 授权，
+        // 且用户是明确指定要播这一个文件，不该因为后缀不在白名单里被拒。
+        // 文案必须与历史页 /「在文件夹中显示」逐字一致 —— 同一个事实不该有两句话。
+        // 所以直接调 FileLocation 的那一个函数，而不是在这里再拼一遍字符串。
+        if (!fromExternal && !Formats.isVideo(item.fileName)) {
+            return FileLocation.unsupportedFormatReason(item)
+        }
         return when (item.source) {
         // 文案与「在文件夹中显示」「加入列表」逐字一致：同一个事实不该有两句话。
         // 以前这里是「文件已不存在」、历史页是「原文件已不存在」，用户会怀疑
@@ -2948,7 +2989,7 @@ object Playback {
             it.copy(
                 playMode = effectivePlayMode(),
                 scaleMode = scale,
-                hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
+                hardwareDecode = effectiveHardwareDecode(),
             )
         }
         refreshEffectiveCaption()
@@ -3315,6 +3356,17 @@ object Playback {
             return
         }
         val item = items[index]
+        // **「本条强制软解」只跟着它自己那一条走**：换集、换目录时必须清掉，
+        // 否则一条 DoVi 片子把标记留在内存里，后面所有片子都被迫软解（4K 会明显变卡）。
+        if (forcedSoftwareItemId != item.id) {
+            forcingSoftwareForCurrent = false
+            forcingHardwareForCurrent = false
+            autoSoftwareFallbackDone = false
+            autoHardwareFallbackDone = false
+            codecRecheckCount = 0
+            // 换条目：上一条未完成的切换结果不再有意义，避免把 A 的结果报到 B
+            pendingDecodeSwitch = null
+        }
         // 跨目录队列（播放列表可混装）换集时，若这一集换了位置，把目录级调节切过去：
         // 字幕/画面比例/音量/解码按新目录的偏好生效，绝不把上一个目录的值带过去。
         val itemFolderKey = item.folderKey.takeIf { it.isNotBlank() }.orEmpty()
@@ -3369,8 +3421,10 @@ object Playback {
         //
         // 注意这只是「起播这一刻」的判断，之后由 [syncThumbAccess] 跟着真实播放状态
         // 反复校正：只在真的吃带宽时暂停，一旦暂停/播完/停止就恢复。
-        if (item.source == MediaSource.SMB) Thumbnails.pauseRemoteThumbs()
-        else Thumbnails.resumeRemoteThumbs()
+        // 进播放页（含本地片）期间暂停缩略图任务：列表封面在播放页不可见，而
+        // 某些片源的 FFmpeg 软解兜底会长时间占满 CPU，暂停后出现整机卡顿。
+        // 退出播放页由 releaseMedia() 统一恢复。
+        Thumbnails.pauseRemoteThumbs()
         // 低延迟 Wi-Fi：SMB 的打开/查询都是往返，读吞吐也受往返延迟约束，
         // 2.4G 省电带来的 20ms 往返会把码率打到 1MB/s 上下（就是「快进要等」的原因）。
         holdWifi(item.source == MediaSource.SMB)
@@ -3419,6 +3473,10 @@ object Playback {
         // 这段时间里 `player.currentPosition` 属于上一条，被 recordHistory 读到就会记错条目。
         // 到 setMediaItem 之后立刻撤销（见下方那句）。
         switchingItem = !sameItem
+        // 新一轮起播：上一次解码器的实际名称不再代表本次（下面会由回调重新填）
+        runtimeVideoDecoderLabel = null
+        runtimeAudioDecoderLabel = null
+        lastAudioFormat = null
         _state.value = PlayerUiState(
             item = item,
             queueIndex = index,
@@ -3436,7 +3494,7 @@ object Playback {
             orientationLock = if (!resetOrientation && sameItem) prev.orientationLock else 0,
             // 换集保留本列表倍速，换列表（setQueue）才会把它清回 1×
             playbackRate = if (sameItem) prev.playbackRate else sessionRate,
-            hardwareDecode = folderPrefs().hardwareDecode ?: settings.hardwareDecode,
+            hardwareDecode = effectiveHardwareDecode(),
             backgroundAudio = if (sameItem) prev.backgroundAudio else false,
             // 起播前就用**已知的显示尺寸**播种，而不是一律归零。
             //
@@ -3582,6 +3640,13 @@ object Playback {
         // 镜像作用在画面层上，起播前落一次（换集后 Surface 会重建，View 还是同一个）
         applyMirror()
         p.prepare()
+        // **起播即排一次画面健康检测**（2026-13）。
+        //
+        // 不挂在「首帧已出」回调上：DoVi 硬解在这台机器上画面已经绿屏送显，
+        // 但首帧回调可能永不到来 —— 那条路径排的检测就永远不执行，
+        // 用户对着绿屏一直等（实测 50 秒仍无任何日志）。
+        // 这里无条件排一次，时间到了就自己看画面。
+        checkFrameHealth()
         applyScale()
         playerView?.setPlayer(p)
         // 重建播放器（切解码方式）后 trackSelectionParameters 回到默认值，
@@ -3719,6 +3784,8 @@ object Playback {
 
     private fun buildMediaItemWithSubtitles(uri: Uri, item: VideoItem, isNetwork: Boolean): MediaItem {
         val builder = MediaItem.Builder().setUri(uri).setMediaMetadata(mediaMetadataFor(item))
+        // （原来这里对 TS 系扩展名显式设 `MIME_VIDEO_MP2T`，2026-13 已移除：
+        //  TS 系不再出现在界面上，不需要这个特判。见 Formats.VIDEO_EXTS 注释。）
         val subs = mutableListOf<MediaItem.SubtitleConfiguration>()
 
         // 用户在本集里主动关过字幕：这一集的所有「自动挂」都要停下来。
@@ -3969,17 +4036,24 @@ object Playback {
     private fun syncThumbAccess() {
         val p = player
         val item = _state.value.item
-        if (p == null || item == null || item.source != MediaSource.SMB) {
+        val preparing = _state.value.preparing
+        // 播放器已释放、没有条目、或本轮已播完/处于空闲：退出播放页后恢复抽帧。
+        val finished = p == null || item == null ||
+            (!preparing && (p.playbackState == Player.STATE_IDLE ||
+                p.playbackState == Player.STATE_ENDED))
+        if (finished) {
             Thumbnails.resumeRemoteThumbs()
             return
         }
-        // 起播准备期也算占通道：setMediaItem 后必经一次 STATE_IDLE，若只按 playbackState
-        // 判断，IDLE 空档会把 startAt 时暂停的抽帧又放出来，十几个封面和首帧抢同一条 NAS，
-        // 表现就是「点开视频转圈比预期久」。preparing 会一直保持到首帧/错误才清掉。
-        val preparing = _state.value.preparing
-        val busy = preparing || p.playbackState == Player.STATE_BUFFERING ||
-            (p.playbackState == Player.STATE_READY && p.isPlaying)
-        if (busy) Thumbnails.pauseRemoteThumbs() else Thumbnails.resumeRemoteThumbs()
+        // 只要播放页还挂着这一条（包括用户暂停在 READY 上），就继续压住缩略图任务。
+        //
+        // 旧逻辑在暂停时立刻 resumeRemoteThumbs()，理由列表封面「暂停后可以补」；
+        // 但用户停在播放页根本看不到那些封面，而抽帧的 FFmpeg 兜底一次要跑数秒、
+        // 多任务并发时连系统其它应用都会卡顿（2026-12-15 用户反馈）。
+        // 真正的恢复点统一放到 releaseMedia()（退出播放页），那时列表才可见。
+        // 起播准备期也算占用：setMediaItem 后必经 STATE_IDLE，若只按 playbackState
+        // 判断会把刚暂停的抽帧又放出来，和首帧抢带宽/CPU。
+        Thumbnails.pauseRemoteThumbs()
     }
 
     /**
@@ -4211,14 +4285,82 @@ object Playback {
      * 播放器「更多」里的解码方式开关：只作用于当前视频与同一目录的视频，
      * 不写全局设置页（设置页的「硬件解码」是全局默认值，供未单独调过的目录使用）。
      */
+    /**
+     * 切换解码方式（播放页右上角 / 设置页开关）。
+     *
+     * **切到硬解前先查能力**（2026-12-13 用户要求：「在用户手动切换时提示不支持
+     * 对应解码」）。原来这里无条件切过去：用户看到开关变成「硬件解码」，
+     * 画面却还是绿屏/黑屏 —— 开关在骗他。现在按当前视频轨的编码查实际 codec：
+     *   · 没有硬解器 → 提示「本机没有 X 的硬件解码器」，**开关不动**（保持软解）；
+     *   · 有但已知会花屏（DoVi） → 提示「X 在本机硬解会花屏」，同样不动；
+     *   · 支持 → 正常切过去。
+     *
+     * 注意「不动」而不是「切过去再失败退回」：后者会让用户看到一次黑屏/绿屏闪烁，
+     * 而且硬解失败往往不报错（只是画面不对），退回的时机根本抓不到。
+     */
     fun toggleHardwareDecode() {
-        val cur = folderPrefs().hardwareDecode ?: settings.hardwareDecode
+        // **基准取 UI 实际显示的解码方式（含自动回退），不是目录偏好**（2026-12-14 修复）。
+        // 原来取目录偏好：自动回退把实际切到软解后，开关显示软解、偏好仍是硬解；
+        // 用户点「硬件解码」→ cur=偏好(true) → next=false → 反而切到软解，操作反了。
+        // 现在以 effectiveHardwareDecode()（与开关显示、播放器实际一致）为基准翻转。
+        val cur = effectiveHardwareDecode()
         val next = !cur
+        // 静态可解性校验：不支持就直接判失败（统一文案），开关不动。
+        if (next) {
+            val mime = _state.value.videoMimeType
+            val verdict = DecoderCapability.verdictFor(mime)
+            if (verdict != DecoderCapability.Verdict.HARDWARE_OK) {
+                Log.i(TAG, "拒绝切到硬解：${DecoderCapability.explain(mime, verdict)}")
+                // 用户感知统一：无论「静态拦截」还是「实切失败回退」，
+                // 失败只有一种文案「X 解码切换失败」，不暴露内部细节。
+                noteDecodeSwitch(targetHardware = true, success = false)
+                return
+            }
+            // 用户明确要求硬解，撤销本条之前的所有临时强制（他说了算）。
+            // 两个方向的 forcing 与自动回退标记都要清，否则会覆盖目录偏好、
+            // 或让新方式的失败被误判成「另一种已试过」而直接报错。
+            forcingSoftwareForCurrent = false
+            forcingHardwareForCurrent = false
+            autoSoftwareFallbackDone = false
+            autoHardwareFallbackDone = false
+            // 不设为 ""：下面 startAt 会用 forcedSoftwareItemId != item.id 判断换条目，
+            // 设空会被当成换条目、误清刚设置的 pendingDecodeSwitch。改为在下方置当前 id。
+        } else {
+            // **切到软解也要先查能力**（2026-12-14 用户报「切软解报无法打开」）。
+            //
+            // 原注释断言「切到软解永远可行」是错的：SoftwareOnlySelector 在
+            // 没有 softwareOnly 解码器时会回退到硬解候选，FFmpeg 视频解码器
+            // 又是音频专用 AAR 挂不上 —— 于是切过去等于没切，还可能在重建后
+            // 直接报「无法打开」。与切硬解对称：不支持则提示、开关不动。
+            val mime = _state.value.videoMimeType
+            val codecs = _state.value.videoCodecs
+            val verdict = DecoderCapability.softwareVerdictFor(mime, codecs)
+            if (verdict == DecoderCapability.SoftwareVerdict.SOFTWARE_MISSING) {
+                Log.i(TAG, "拒绝切到软解：${DecoderCapability.explainSoftware(mime, verdict)} codecs=$codecs")
+                // 统一失败文案，与「实切失败回退」口径一致
+                noteDecodeSwitch(targetHardware = false, success = false)
+                return
+            }
+            // 静态判定放行：用户明确要求软解，清掉所有临时强制与回退标记。
+            forcingSoftwareForCurrent = false
+            forcingHardwareForCurrent = false
+            autoSoftwareFallbackDone = false
+            autoHardwareFallbackDone = false
+        }
         val index = _state.value.queueIndex
         val position = player?.currentPosition ?: positionMs.value
         val wasPlaying = player?.playWhenReady ?: _state.value.playing
         saveFolderPref { it.copy(hardwareDecode = next) }
         _state.update { it.copy(hardwareDecode = next) }
+        // **记录用户在等这次切换的结果**，但不立即弹「已切换成功」——
+        // 软解到底行不行要等解码器真正出帧才知道（见 onRenderedFirstFrame 与
+        // onPlayerError 的自动回退）。两处都通过 noteDecodeSwitch 弹统一文案。
+        pendingDecodeSwitch = next
+        // 归属标成当前条目：紧接的 startAt 会用 forcedSoftwareItemId != item.id
+        // 判断「换条目」，若不设会被当成换条目而误清上面的 pending。
+        forcedSoftwareItemId = _state.value.item?.id.orEmpty()
+        // 清掉上一轮的残留提示：这次切换的结果待定，不该继续显示上一次的文案
+        _state.update { it.copy(decodeFallbackNote = "") }
         // 渲染器只在播放器构造那一刻挑一次 codec，改参数不会换解码器：
         // 所以这里必须把播放器整个重建，而不是 restartCurrentMedia() 重开媒体。
         beginSilentRestart()
@@ -4226,7 +4368,7 @@ object Playback {
         if (index in _queue.value.indices) {
             startAt(index, position, keepSubtitle = true, autoPlay = wasPlaying)
         }
-        Log.i(TAG, "解码方式切换为 ${if (next) "硬件" else "软件"}解码（仅当前目录，播放器已重建）")
+        Log.i(TAG, "解码方式切换请求 ${if (next) "硬解" else "软解"}（待首帧确认，仅当前目录）")
     }
 
     /**
@@ -4235,6 +4377,16 @@ object Playback {
      * 只有换渲染器时才用得上：解码方式、音频直通能力都在构造时固定。
      * 重建后由 [ensurePlayer] 重新建、并把媒体会话指到新实例。
      */
+    /**
+     * 清掉「已改用软件解码」这条一次性提示（界面弹过之后调用）。
+     *
+     * 不清的话它会一直挂在 state 里：用户退出播放页再进来，会重复看到同一条提示。
+     */
+    fun clearDecodeFallbackNote() {
+        if (_state.value.decodeFallbackNote.isEmpty()) return
+        _state.update { it.copy(decodeFallbackNote = "") }
+    }
+
     private fun releasePlayer() {
         runCatching { player?.stop() }
         playerView?.setPlayer(null)
@@ -4243,6 +4395,9 @@ object Playback {
         runCatching { loudnessEnhancer?.release() }
         loudnessEnhancer = null
         loudnessSessionId = 0
+        runtimeVideoDecoderLabel = null
+        runtimeAudioDecoderLabel = null
+        lastAudioFormat = null
     }
 
     private fun restartCurrentMedia() {
@@ -5120,7 +5275,13 @@ object Playback {
         }
     }
 
-    private fun applyTrackOverride(type: Int, id: Int, map: Map<Int, Pair<TrackGroup, Int>>) {        val p = player ?: return
+    private fun applyTrackOverride(type: Int, id: Int, map: Map<Int, Pair<TrackGroup, Int>>) {
+        if (type == C.TRACK_TYPE_AUDIO) {
+            // 换音轨后旧解码器名称不再有效，等新解码器初始化回调再填
+            runtimeAudioDecoderLabel = null
+            lastAudioFormat = null
+        }
+        val p = player ?: return
         if (id < 0) {
             val params = p.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(type, true).build()
@@ -5153,6 +5314,220 @@ object Playback {
      * 不是同一类画面，正常封面统一由 [Thumbnails.ensureCoverAfterPlayback] 在
      * 离开播放页后按列表策略生成。
      */
+    /**
+     * **画面健康检测：首帧上屏后查一次，绿屏/纯色就自动切软解。**
+     *
+     * ## 为什么必须做这件事（2026-12-13 真机实测）
+     *
+     * 阿丽塔（2160p x265 DoVi）在这台机器上，硬解**根本不报错**：
+     * logcat 里是 `MediaCodec ... state STARTED, Qin:42 Render:36 Drop:6`，
+     * `playbackState=PLAYING(3) position=28739` —— 播放器认为一切正常、位置在涨、
+     * 帧在渲染。但实际画面是**整片荧光绿**（YUV 被按错误矩阵映射）。
+     *
+     * 所以上一轮加的「按错误码自动回退」对它完全无效：`onPlayerError` 不会触发。
+     * 用户看到的是「打不开」——黑/绿屏转圈，没有任何提示，也没有任何日志。
+     *
+     * 只能靠**实际看一帧像素**来判断。判据取「绿通道压倒性主导」：
+     * DoVi 的 P8/P5 在错误的色彩矩阵下，R/B 几乎归零、G 接近满幅，
+     * 这在正常片源里不可能出现（正常画面三通道都有分布）。
+     *
+     * 只在「硬解 + 还没回退过」时检测，软解状态下不测 —— 软解若也绿，
+     * 说明是片源本身的问题，再怎么切都没用，反复重建只会让用户更烦。
+     */
+    private fun checkFrameHealth() {
+        if (autoSoftwareFallbackDone) return
+        if (forcingSoftwareForCurrent) return
+        if (!(folderPrefs().hardwareDecode ?: settings.hardwareDecode)) return
+        val item = _state.value.item ?: return
+        // 注意：**不能挂在「首帧已出」回调上**（2026-13 实测发现）。
+        // DoVi 硬解在这台机器上常常连首帧渲染回调都不发（画面已经绿屏送显，
+        // 但 Media3 认为渲染还没成功），那条回调永远不来 —— 检测就永远不跑。
+        // 所以由 startAt/起播路径按时间无条件排一次。
+        val itemId = item.id
+        // **用主线程 Handler 排延时，不挂在 View 上**（2026-13 实测）。
+        // SurfaceView 未 attach / 刚重建时，它自己的 postDelayed 可能不进消息队列，
+        // 于是检测永远不跑（真机日志里只有「入口」一行，后面全无）。
+        // 换成 Looper.main 的 Handler，与 View 生命周期无关。
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (_state.value.item?.id != itemId) return@postDelayed
+            // 只要求「画面已经在送显」：不再卡 isPlaying。
+            // 硬解绿屏时播放器状态可能就是 PLAYING（位置在涨），也可能卡在
+            // BUFFERING —— 两种情况 Surface 上都已经是错色画面，都该采样。
+            if (player == null) return@postDelayed
+            if (player?.playerError != null) return@postDelayed
+            runCatching {
+                when (val v = playerView?.videoSurfaceView) {
+                    is android.view.TextureView -> v.bitmap?.let { inspectFrameColor(item, it) }
+                    is SurfaceView -> {
+                        val w = v.width
+                        val h = v.height
+                        if (w <= 0 || h <= 0) return@runCatching
+                        val target = Bitmap.createBitmap(
+                            (w / 8).coerceAtLeast(1),
+                            (h / 8).coerceAtLeast(1),
+                            Bitmap.Config.ARGB_8888,
+                        )
+                        PixelCopy.request(
+                            v, target,
+                            { res ->
+                                if (res == PixelCopy.SUCCESS && _state.value.item?.id == itemId) {
+                                    inspectFrameColor(item, target)
+                                }
+                                runCatching { target.recycle() }
+                            },
+                            Handler(Looper.getMainLooper()),
+                        )
+                    }
+                }
+            }.onFailure { Log.d(TAG, "画面检测取样失败 ${it.javaClass.simpleName}") }
+        }, FRAME_HEALTH_DELAY_MS)
+        // 顺带启动「编码兼容性」的重查链：判据要等轨道解析出来才有，
+        // 而 m2ts 的轨道可能十几秒才出来。只靠 onTracksChanged 触发的话，
+        // 起播后那段「还没轨道」的窗口里没人查，绿屏就一直绿着。
+        maybeFallbackForUnreliableCodec()
+    }
+
+    /**
+     * 判一帧画面是否是「硬解色彩错误」，命中就切软解重播。
+     *
+     * 判据：**绿通道占绝对主导**（G 均值显著高，且 R、B 均值都极低）。
+     * 这不判黑场、不判暗场 —— 那些是正常画面，只在绿屏这一种故障上下判断。
+     */
+    /**
+     * 软解模式 + 片源根本解不了（本机无匹配的纯软解器）→ 自动切硬解。
+     *
+     * 2026-12-14 用户报：设置关闭默认硬解（全局软解），纪录片（只有硬解器）
+     * 播放时会静默回退到硬解 —— `SoftwareOnlySelector` 找不到软解器就退回
+     * 系统候选（含硬解），画面正常播，但没有错误、没有 onPlayerError，
+     * 于是 state 仍按偏好显示「软件解码」，开关在骗用户。
+     *
+     * 与其事后打补丁校正 UI，不如**在轨道解析后按 codec 能力主动判定**：
+     * 软解不支持就走正规的自动回退路径（置 forcingHardwareForCurrent），
+     * 由 [effectiveHardwareDecode] 统一算出硬解 —— state、开关、播放器
+     * 三者一致，切换也不会因基准错乱而反向。
+     *
+     * 判据复用 [DecoderCapability.softwareVerdictFor]（profile 级），
+     * 保守：codecs 解析不出时返回 OK，不误伤。
+     */
+    private fun maybeFallbackForUnsolvableCodec() {
+        if (autoHardwareFallbackDone) return
+        if (forcingHardwareForCurrent) return
+        // 只在「当前确实走软解」时检查；硬解模式不关我事
+        if (effectiveHardwareDecode()) return
+        val item = _state.value.item ?: return
+        val mime = _state.value.videoMimeType
+        if (mime.isBlank()) {
+            // 轨道还没解析，交给 maybeFallbackForUnreliableCodec 那套延时重查；
+            // 这里不重复排队，避免两个定时器。
+            return
+        }
+        val codecs = _state.value.videoCodecs
+        val verdict = DecoderCapability.softwareVerdictFor(mime, codecs)
+        if (verdict != DecoderCapability.SoftwareVerdict.SOFTWARE_MISSING) return
+        autoHardwareFallbackDone = true
+        forcingHardwareForCurrent = true
+        forcingSoftwareForCurrent = false
+        forcedSoftwareItemId = item.id
+        Log.w(TAG, "软解不可用（无匹配纯软解器），自动切硬解 mime=$mime codecs=$codecs")
+        val idx = _state.value.queueIndex
+        val pos = player?.currentPosition ?: 0L
+        beginSilentRestart()
+        releasePlayer()
+        if (idx in _queue.value.indices) {
+            startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
+        }
+    }
+
+    /**
+     * 编码本身在本机硬解不可靠（当前只有 DoVi）→ 自动切软解。
+     *
+     * 与 [checkFrameHealth] 的区别：那是**看画面**判定，实测抓不到 DoVi 绿屏；
+     * 这个是在轨道解析后按 codec 能力判定，**必定能命中**。
+     * 两者都只做一次（[autoSoftwareFallbackDone]）。
+     */
+    private fun maybeFallbackForUnreliableCodec() {
+        if (autoSoftwareFallbackDone) return
+        if (forcingSoftwareForCurrent) return
+        if (!(folderPrefs().hardwareDecode ?: settings.hardwareDecode)) return
+        val item = _state.value.item ?: return
+        val mime = _state.value.videoMimeType
+        if (mime.isBlank()) {
+            // **轨道还没解析出来就稍后再查一次**（2026-13 实测）。
+            //
+            // m2ts 起播要先读到 PAT/PMT 与第一个视频包，实测十几秒才出轨道；
+            // 只查一次的话 DoVi 判定永远落空 —— 而用户那时已经在看绿屏了。
+            // 用独立的延时再查，最多 3 次（覆盖约 6 秒），仍拿不到就放弃。
+            if (codecRecheckCount < 3) {
+                codecRecheckCount++
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (_state.value.item?.id == item.id) maybeFallbackForUnreliableCodec()
+                }, 2_000L)
+            }
+            return
+        }
+        val verdict = DecoderCapability.verdictFor(mime)
+        if (verdict == DecoderCapability.Verdict.HARDWARE_OK) return
+        autoSoftwareFallbackDone = true
+        forcingSoftwareForCurrent = true
+        forcingHardwareForCurrent = false
+        forcedSoftwareItemId = item.id
+        val why = DecoderCapability.explain(mime, verdict)
+        Log.w(TAG, "编码不兼容，自动切软解：$why")
+        _state.update { it.copy(decodeFallbackNote = why) }
+        val idx = _state.value.queueIndex
+        val pos = player?.currentPosition ?: 0L
+        beginSilentRestart()
+        releasePlayer()
+        if (idx in _queue.value.indices) {
+            startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
+        }
+    }
+
+    private fun inspectFrameColor(item: VideoItem, bmp: Bitmap) {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) {
+            runCatching { bmp.recycle() }
+            return
+        }
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var n = 0
+        val pixels = IntArray(w * h)
+        runCatching { bmp.getPixels(pixels, 0, w, 0, 0, w, h) }
+        for (p in pixels) {
+            sumR += (p shr 16) and 0xFF
+            sumG += (p shr 8) and 0xFF
+            sumB += p and 0xFF
+            n++
+        }
+        runCatching { bmp.recycle() }
+        if (n <= 0) return
+        val mr = sumR.toDouble() / n
+        val mg = sumG.toDouble() / n
+        val mb = sumB.toDouble() / n
+        // 绿屏：G 明显高，且 R、B 都低到「不可能是正常画面」
+        val greenScreen = mg > 60.0 && mg > (mr + mb) * 2.2 && mr < 55.0 && mb < 55.0
+        if (!greenScreen) return
+        if (autoSoftwareFallbackDone) return
+        autoSoftwareFallbackDone = true
+        forcingSoftwareForCurrent = true
+        forcingHardwareForCurrent = false
+        forcedSoftwareItemId = item.id
+        val mime = _state.value.videoMimeType
+        val why = "画面色彩异常（${DecoderCapability.codecNameOf(mime)} 硬解不兼容），已改用软件解码"
+        Log.w(TAG, "画面绿屏 均色R=$mr G=$mg B=$mb → 自动切软解 $why")
+        _state.update { it.copy(decodeFallbackNote = why) }
+        val idx = _state.value.queueIndex
+        val pos = player?.currentPosition ?: positionMs.value
+        beginSilentRestart()
+        releasePlayer()
+        if (idx in _queue.value.indices) {
+            startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
+        }
+    }
+
     private fun captureThumbnail(retry: Boolean = false) {
         val item = _state.value.item ?: return
         val itemId = item.id
@@ -5382,6 +5757,11 @@ object Playback {
             videoFrameLive = true
             syncSubtitleLayer()
             firstFrameAt = SystemClock.elapsedRealtime()
+            // **用户主动切换的解码方式，首帧真的出来了才算成功**（2026-12-14）。
+            // 之前在点击瞬间就弹「已切换成功」，软解实际失败回退后就成了假提示。
+            // 现在统一在这里确认：首帧到了 = 切换成功，弹「已切换为 X 解码」。
+            // （若软解失败，会走 onPlayerError 自动回退，那里判失败并统一提示。）
+            pendingDecodeSwitch?.let { noteDecodeSwitch(it, success = true) }
             // 画面到位这一刻，进度条才落到真实位置。
             //
             // 换片时 [startAt] 把进度条先置成 0，避免「数字已经跳了、画面还是上一集」；
@@ -5548,8 +5928,102 @@ object Playback {
 
         override fun onPlayerError(error: PlaybackException) {
             clearBufferingHint()
-            Log.w(TAG, "onPlayerError: code=${error.errorCode} ${error.message}")
+            // 把 cause 一路挖到底（2026-12-13 排查 m2ts 播放失败用）。
+            // 只有 `code=3003 Source error` 时根本看不出是「文件打不开」「seek 越界」
+            // 还是「extractor 不认这个容器」—— R8 会把 ExoPlayer 内部的类名混淆掉，
+            // logcat 里只剩一串 r8-map-id。这里把 cause 链的类型与 message 全打出来。
+            val chain = buildString {
+                var c: Throwable? = error.cause
+                var depth = 0
+                while (c != null && depth < 6) {
+                    append(" <- ").append(c.javaClass.name).append(':').append(c.message)
+                    c = c.cause
+                    depth++
+                }
+            }
+            Log.w(TAG, "onPlayerError: code=${error.errorCode} ${error.message}$chain")
             val item = _state.value.item
+
+            // **解码类错误 → 自动改用软件解码重试**（2026-12-13 用户要求：
+            // 「m2ts 硬解播放异常，应该自动切换解码方式……不仅仅是这个格式，
+            // 这应该是一个通用处理」）。
+            //
+            // 放在「换数据源策略」「重连网络」之前，因为顺序错了会白跑：
+            // 换句柄、换数据源都改变不了「这台设备的硬解器解不出这条视频」，
+            // 一次重试要等几十秒，用户看到的只是「重试了一下，还是失败」。
+            //
+            // 判据用错误码而不是文案：这些是 Media3 里明确表示「解码/渲染这一层」
+            // 出问题的码，与网络、文件、容器都无关。
+            //   · 4001 DECODING_ERROR        解码器报错
+            //   · 4002 DECODER_INIT_FAILED   解码器建不起来（最常见：没这个编码的硬解器）
+            //   · 4003 DECODER_QUERY_FAILED  查解码器失败
+            //   · 4004 DRM_ERROR             受保护内容解不了
+            //   · 4005 VIDEO_OUTPUT_ERROR    画面输出失败（Surface/色彩格式）
+            val decodeFailure = error.errorCode in DECODE_ERROR_CODES
+            // **当前这条实际用的解码方式**（2026-12-14 重写）。
+            // 统一走 effectiveHardwareDecode，与播放器/UI 开关用同一份判定，
+            // 避免三处各算各的导致「自动切了但开关没变」「判定不了就空切」。
+            val currentlySoftware = !effectiveHardwareDecode()
+            if (item != null && decodeFailure) {
+                // 规则（用户 2026-12-14 定调）：
+                //  · 当前解码方式失败 → 若另一种还没试过，**提示 + 自动切过去**；
+                //  · 两种都试过且都失败 → 落到下面报错（「两种都不支持」）。
+                // 这样「硬解不支持→软解」和「软解不支持→硬解」对称，
+                // 用户手动切到一种解不了的方式时也会自动切回，不再停在「无法打开」。
+                val otherTried = if (currentlySoftware) autoHardwareFallbackDone
+                                 else autoSoftwareFallbackDone
+                if (!otherTried) {
+                    val mime = _state.value.videoMimeType
+                    if (currentlySoftware) {
+                        autoHardwareFallbackDone = true
+                        forcingHardwareForCurrent = true
+                        forcingSoftwareForCurrent = false
+                    } else {
+                        autoSoftwareFallbackDone = true
+                        forcingSoftwareForCurrent = true
+                        forcingHardwareForCurrent = false
+                    }
+                    forcedSoftwareItemId = item.id
+                    // **用户感知统一**（2026-12-14）：
+                    //  · 如果这次失败发生在「用户主动点切换」之后（pending 非空），
+                    //    用户只需要知道「X 切换失败」——自动回退是后台补救，不必让他知道。
+                    //  · 如果是起播/播放中自己失败（pending 为空），那属于「播放异常自动
+                    //    切换」，用户要求过要让他知道换了方式，保留原提示。
+                    val userRequested = pendingDecodeSwitch
+                    if (userRequested != null) {
+                        noteDecodeSwitch(targetHardware = userRequested, success = false)
+                        Log.i(TAG, "用户请求的解码切换失败（${error.errorCode}），已后台回退，统一提示失败")
+                    } else {
+                        val note = if (currentlySoftware) {
+                            "软件解码失败，已自动切换为硬件解码"
+                        } else {
+                            DecoderCapability.explain(
+                                mime,
+                                DecoderCapability.verdictFor(mime).takeIf {
+                                    it != DecoderCapability.Verdict.HARDWARE_OK
+                                } ?: DecoderCapability.Verdict.HARDWARE_MISSING,
+                            ).ifBlank { "硬件解码失败，已自动切换为软件解码" }
+                        }
+                        Log.i(TAG, "解码失败（${error.errorCode}），自动切换：$note")
+                        _state.update { it.copy(decodeFallbackNote = note) }
+                    }
+                    val idx = _state.value.queueIndex
+                    val pos = positionMs.value
+                    beginSilentRestart()
+                    releasePlayer()
+                    if (idx in _queue.value.indices) {
+                        startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
+                    }
+                    return
+                }
+                // 两种解码都失败：清掉 forcing 标记（别让下一条受影响），落到下面报错。
+                Log.w(TAG, "硬解与软解均失败（${error.errorCode}），报错 ${item.fileName}")
+                forcingSoftwareForCurrent = false
+                forcingHardwareForCurrent = false
+                autoSoftwareFallbackDone = false
+                autoHardwareFallbackDone = false
+            }
+
             // 本地文件：换下一种数据源策略再试
             if (item != null && item.source == MediaSource.LOCAL && localStrategy < 2) {
                 localStrategy++
@@ -5591,27 +6065,39 @@ object Playback {
             } else {
                 playbackErrorMessage(error)
             }
-            // **起播就失败（这一条从没出过画面）：从队列里摘掉**。
+            // **两种解码都失败的文案**（2026-12-14 规则3）。
+            // 到这一步说明：解码类错误，且硬解/软解都已经自动试过一遍仍失败。
+            // 明确告诉用户「两种都不支持」，而不是含糊的「无法打开」——
+            // 用户已无从再切换，这是真正的终态错误。
+            val finalMessage = if (decodeFailure) {
+                "硬件解码与软件解码均不支持该视频"
+            } else {
+                message
+            }
+            // **报错不再从「正在播放」删除该条**（2026-12-14 用户明确纠正）。
             //
-            // 用户报的是「播放报错却还是会占据『正在播放』」。以前只把 error 写进 state，
-            // 队列里那条还在 —— 退回列表后「正在播放」详情仍显示这条打不开的片，
-            // 历史里却没有（因为没真的播过），两边对不上。
+            // 原实现：只要是「起播就失败、没出过画面」就从队列摘掉，理由是
+            // 「退回列表后正在播放详情仍显示这条打不开的片，和历史对不上」。
+            // 但用户实际体验是：切软解报错、网络抖动、格式临时解析失败，
+            // 都会把这条从「正在播放」里抹掉 —— 一次偶发错误就丢了用户的队列记录，
+            // 且无法恢复（下次只能重新加入）。这比「显示一条打不开的片」糟得多。
             //
-            // 只摘「没出过画面」的：播到一半断流的属于另一类（可以重试、接着看），
-            // 那种 firstFrameShown=true，必须留在队列里。
-            if (item != null && !firstFrameShown) {
+            // 现在只有**文件确实不存在/无权限**这类「点之前就知道打不开」的错误
+            // 才摘队列（与 PREFLIGHT_ERROR_CODES / Graph.forgetGone 的语义一致）；
+            // 解码、格式、网络抖动等错误一律保留记录，让用户能重试或换解码方式。
+            val preflight = error.errorCode in PREFLIGHT_ERROR_CODES
+            if (item != null && !firstFrameShown && preflight) {
                 dropQueueWhere { it.id == item.id }
             }
             // 分类：这几类在**起播前就能确定**（文件没了 / 没权限），按用户要求
             // 必须由列表页弹窗告知，不能让用户先进播放页再看一行黑底白字。
             // 其余（解码器、格式、断流、超时）是加载/播放过程中才暴露的，留在播放页。
-            val preflight = error.errorCode in PREFLIGHT_ERROR_CODES
             _state.update {
                 it.copy(
                     playing = false,
                     buffering = false,
                     preparing = false,
-                    error = message,
+                    error = finalMessage,
                     errorPreflight = preflight,
                 )
             }
@@ -5625,6 +6111,17 @@ object Playback {
             refreshAudioTracks()
             refreshVideoSize()
             refreshMediaProfile(tracks)
+            // **轨道一解析出来就查一次编码兼容性**（2026-13）。
+            //
+            // 这是对 DoVi「绿屏」唯一可靠的判据：像素采样抓不到它
+            // （PixelCopy 从 Surface 拿到的 RGB 是中性灰 R=95 G=95 B=103 —— 
+            //  Surface 里的数据其实是对的，是显示管线输出时才错色）。
+            // 所以只能按「编码 + 本机 codec 能力」静态判定，一解析到 DoVi 就动手。
+            maybeFallbackForUnreliableCodec()
+            // 对称：软解模式 + 本机无匹配纯软解器（纪录片常见）→ 主动切硬解。
+            // 这样 state/开关按 effectiveHardwareDecode 算出硬解，与实际一致，
+            // 不再靠 SoftwareOnlySelector 静默回退 + 事后校正 UI 那套易错机制。
+            maybeFallbackForUnsolvableCodec()
         }
     }
 
@@ -5714,9 +6211,90 @@ object Playback {
      * 这几种不需要解码就会失败，属于「点之前就知道打不开」，按用户要求走列表页弹窗；
      * 放在播放页反而像闪退（黑屏 → 一行字 → 自己退回）。
      */
+    /**
+     * 本次播放已经做过一次「解码失败 → 自动软解」。
+     *
+     * 必须是一次性的：软解也失败时会再次进 onPlayerError，
+     * 没有这个标记就会无限「软解↔重建」，看起来像播放页在闪。
+     */
+    private var autoSoftwareFallbackDone = false
+
+    /**
+     * 当前这条片子强制用软解（不动用户的目录偏好）。
+     *
+     * 由「解码失败自动回退」置位，`startAt` 重建播放器时读它来决定 softwareDecode。
+     * 换条目/换目录时清掉，避免影响下一条本来能硬解的片子。
+     */
+    private var forcingSoftwareForCurrent = false
+
+    /**
+     * 当前这条片子强制用硬解（不动用户的目录偏好）。
+     *
+     * 与 [forcingSoftwareForCurrent] 对称：软解失败时自动切回硬解。
+     * 两个 forcing 标记互斥（置一个必清另一个）。
+     */
+    private var forcingHardwareForCurrent = false
+
+    /** 本次播放是否已经「软解失败 → 自动硬解」走过一次（防止两边来回闪） */
+    private var autoHardwareFallbackDone = false
+
+    /** [forcingSoftwareForCurrent] / [forcingHardwareForCurrent] 属于哪一条；换条目时据此清标记 */
+    private var forcedSoftwareItemId: String = ""
+
+    /**
+     * 用户主动发起的解码切换请求：true=要硬解，false=要软解，null=没有在等切换结果。
+     *
+     * 2026-12-14「用户感知统一」：切换**成功还是失败只能等实际结果**（首帧到了才算成功，
+     * 解码报错才算失败），不能在点击瞬间就弹「已切换成功」。这个 pending 记录
+     * 「用户在等哪次切换的结果」，让成功/失败两条路径都从 decodeFallbackNote
+     * 弹**同一套文案**（成功「已切换为 X」/ 失败「X 切换失败」），
+     * 后台自动回退不单独提示 —— 用户不必知道内部绕了一圈。
+     */
+    private var pendingDecodeSwitch: Boolean? = null
+
+    /** 把「切换结果」写进统一的顶部卡通道；文案只有成功/失败两种口径 */
+    private fun noteDecodeSwitch(targetHardware: Boolean, success: Boolean) {
+        val name = if (targetHardware) "硬件解码" else "软件解码"
+        val text = if (success) "已切换为$name" else "$name 切换失败"
+        Log.i(TAG, "解码切换结果：目标=${if (targetHardware) "硬解" else "软解"} 成功=$success → $text")
+        _state.update { it.copy(decodeFallbackNote = text) }
+        pendingDecodeSwitch = null
+    }
+
+    /** 轨道迟迟没解析出来时，编码兼容性检查的重试计数（最多 3 次） */
+    private var codecRecheckCount = 0
+
     private val PREFLIGHT_ERROR_CODES = setOf(
         androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
         androidx.media3.common.PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+    )
+
+    /**
+     * 「解码/渲染这一层出问题」的错误码。
+     *
+     * 命中这些码说明：数据已经读到了、容器也解析对了，卡在把码流转成画面。
+     * 换数据源、重连、重试都改变不了结果 —— 唯一有意义的动作是**换解码方式**。
+     *
+     * 特别注意 4005（VIDEO_OUTPUT_ERROR）：DoVi 在部分机型上不报 4001，
+     * 而是「解码器正常、输出画面色彩错」，个别 ROM 会以 4005 冒上来。
+     */
+    /**
+     * 首帧上屏后多久开始做画面健康检测。
+     *
+     * 太早：Surface 上可能还是上一部的残留帧、或者片头黑场（黑不会被误判，但绿屏检测
+     * 需要真的有一帧解码输出）。1.2 秒足够走完「首帧 → 第二帧」，也不会让用户
+     * 对着绿屏看太久。
+     */
+    private val FRAME_HEALTH_DELAY_MS = 1_200L
+
+    private val DECODE_ERROR_CODES = setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        // 格式超出这台设备的解码能力：4K 10bit / DoVi 在某些机型上就是这个码，
+        // 与「没装解码器」是同一件事的两种报法，都必须走软解。
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
     )
 
     /** Media3 解码出真实画面尺寸后上报给界面，用于按视频比例自动决定横竖屏 */
@@ -5737,21 +6315,59 @@ object Playback {
     private fun refreshMediaProfile(tracks: Tracks) {
         var range = ""
         var audio = ""
+        var aFormat: Format? = null
+        var vMime = ""
+        var vCodecs = ""
+        var vDecode = ""
         for (group in tracks.groups) {
             for (i in 0 until group.length) {
                 if (!group.isTrackSelected(i)) continue
                 val format = group.getTrackFormat(i)
                 when (group.type) {
-                    C.TRACK_TYPE_VIDEO -> range = dynamicRangeOf(format)
-                    C.TRACK_TYPE_AUDIO -> audio = audioOutputOf(format)
+                    C.TRACK_TYPE_VIDEO -> {
+                        range = dynamicRangeOf(format)
+                        // 记录视频 MIME + codecs：解码能力判定要用（见 PlayerState.videoMimeType）
+                        vMime = format.sampleMimeType ?: ""
+                        // codecs 带 profile（hvc1.2.4 / dvhe.08.06），软解判定要按
+                        // profile 查解码器，不能只按 mime（否则 8bit 软解器会被误判能解 10bit）
+                        vCodecs = format.codecs ?: ""
+                        // 与音频输出同一口径的视频解码路径（按当前生效的硬/软偏好推算，
+                        // 之后解码器真正初始化时由回调按实际 codec 名校正）。
+                        vDecode = runtimeVideoDecoderLabel
+                            ?: videoDecoderModeOf(format, _state.value.hardwareDecode)
+                        // 一行诊断：DoVi 在 TS 容器里被解成 video/hevc 时，
+                        // Media3 侧不会留下任何 DoVi 标记（实测 codecs='hvc1.2.4.H153.90'），
+                        // 出问题时这行是唯一能确认「容器丢了 DoVi」的证据。
+                        Log.w(
+                            TAG,
+                            "视频轨 ${format.sampleMimeType} codecs=${format.codecs} " +
+                                "colorTx=${format.colorInfo?.colorTransfer}",
+                        )
+                    }
+                    C.TRACK_TYPE_AUDIO -> {
+                        aFormat = format
+                        audio = audioOutputOf(format)
+                    }
                 }
             }
         }
+        lastAudioFormat = aFormat
         val current = _state.value
-        if (current.dynamicRange == range && current.audioOutput == audio) return
-        _state.update { it.copy(dynamicRange = range, audioOutput = audio) }
-        if (range.isNotBlank() || audio.isNotBlank()) {
-            Log.d(TAG, "媒体档案: 画面=$range 声音=$audio")
+        if (current.dynamicRange == range && current.audioOutput == audio &&
+            current.videoMimeType == vMime && current.videoCodecs == vCodecs &&
+            current.videoDecode == vDecode
+        ) {
+            return
+        }
+        _state.update {
+            it.copy(
+                dynamicRange = range, audioOutput = audio,
+                videoMimeType = vMime, videoCodecs = vCodecs,
+                videoDecode = vDecode,
+            )
+        }
+        if (range.isNotBlank() || audio.isNotBlank() || vDecode.isNotBlank()) {
+            Log.d(TAG, "媒体档案: 画面=$range 视频解码=$vDecode 声音=$audio")
         }
     }
 
@@ -5775,9 +6391,205 @@ object Playback {
         }
     }
 
+    /**
+     * 视频解码路径（2026-12-15 收敛为两态）：只区分「硬件解码 / 软件解码」。
+     *
+     * 用户选的「硬件解码 / 软件解码」是偏好，不等于实际结果：硬件偏好下设备没有
+     * 对应硬解器时会落到系统软解器；软解模式下 `AppRenderersFactory` 会把 FFmpeg
+     * 视频渲染器排到系统渲染器之前（前提是 native 支持 HEVC 且认得该 mime）。
+     * 两者都归为「软件解码」，不再细分系统软解与 FFmpeg。
+     */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun videoDecoderModeOf(format: Format, hardware: Boolean): String {
+        val mime = format.sampleMimeType ?: return ""
+        val cacheKey = (if (hardware) "hw|" else "sw|") + mime
+        videoDecoderModes[cacheKey]?.let { return it }
+        val mode = runCatching {
+            // 软解模式下 FFmpeg 排在系统渲染器之前，命中即由它解（统一记为软件解码）
+            if (!hardware && ffmpegVideoHandles(format)) return@runCatching "软件解码"
+            val all = androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                .getDecoderInfos(mime, false, false)
+            // AppRenderersFactory.SoftwareOnlySelector：只留 softwareOnly，全无则回退默认候选
+            val candidates = if (!hardware) all.filter { it.softwareOnly }.ifEmpty { all } else all
+            val chosen = candidates.firstOrNull()
+            when {
+                chosen == null -> if (ffmpegVideoHandles(format)) "软件解码" else ""
+                chosen.softwareOnly -> "软件解码"
+                else -> "硬件解码"
+            }
+        }.getOrDefault("")
+        if (mode.isNotBlank()) videoDecoderModes[cacheKey] = mode
+        return mode
+    }
+
+    /** FFmpeg 视频渲染器是否真的能接这条视频：与 AppRenderersFactory 的挂载条件保持一致。 */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun ffmpegVideoHandles(format: Format): Boolean {
+        val mime = format.sampleMimeType ?: return false
+        return runCatching {
+            androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable() &&
+                androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_H265) &&
+                androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(mime)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 按解码器初始化回调里的实际 codec 名归类为「硬件解码 / 软件解码」。
+     *
+     * 优先在系统解码器表里按名字找 `softwareOnly`；查不到（例如 FFmpeg 渲染器或
+     * 名字不在默认候选里）时按 FFmpeg 关键字与系统软件解码器命名规则兜底。
+     */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun videoDecoderLabelOf(decoderName: String, mime: String): String {
+        if (decoderName.contains("ffmpeg", ignoreCase = true)) return "软件解码"
+        if (mime.isNotBlank()) {
+            val hit = runCatching {
+                androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                    .getDecoderInfos(mime, false, false)
+            }.getOrNull().orEmpty().firstOrNull { it.name == decoderName }
+            if (hit != null) return if (hit.softwareOnly) "软件解码" else "硬件解码"
+        }
+        val lower = decoderName.lowercase()
+        val looksSoftware = lower.startsWith("c2.android.") ||
+            lower.startsWith("c2.google.") ||
+            lower.startsWith("omx.google.") ||
+            lower.contains(".sw.")
+        return if (looksSoftware) "软件解码" else "硬件解码"
+    }
+
+    /** 视频解码路径推算缓存：`hardware|mime` → 两态文案（轨道多次回调不重复查解码器表）。 */
+    private val videoDecoderModes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 解码器初始化回调给出的实际结果（按真实 codec 名归类）。
+     *
+     * 轨道解析可能晚于解码器初始化、也可能在播放中再次回调；有实际结果时优先于
+     * [videoDecoderModeOf] 的推算，避免详情面板被推算值覆盖。换片/重建播放器时清空。
+     */
+    @Volatile
+    private var runtimeVideoDecoderLabel: String? = null
+
+    /** 解码器初始化回调：以实际 codec 名覆盖推算值，保证面板显示与真实解码器一致。 */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private val decoderInitListener = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+        override fun onAudioDecoderInitialized(
+            eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            val mime = lastAudioFormat?.sampleMimeType.orEmpty()
+            val label = audioDecoderLabelOf(decoderName, mime)
+            runtimeAudioDecoderLabel = label
+            Log.i(TAG, "音频解码器 name=$decoderName mime=$mime → $label")
+            lastAudioFormat?.let { format ->
+                val output = audioOutputOf(format)
+                _state.update {
+                    if (it.audioOutput == output) it else it.copy(audioOutput = output)
+                }
+            }
+        }
+
+        override fun onVideoDecoderInitialized(
+            eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            val label = videoDecoderLabelOf(decoderName, _state.value.videoMimeType)
+            runtimeVideoDecoderLabel = label
+            Log.i(TAG, "视频解码器 name=$decoderName → $label")
+            _state.update { if (it.videoDecode == label) it else it.copy(videoDecode = label) }
+        }
+    }
+
+    /**
+     * 音频解码路径推算缓存：`mime|codecs` → 三态文案。
+     * 带上 codecs 是因为同一 MIME 的不同 profile（如 AAC LC / HE-AAC）可能落到不同解码器。
+     * 真正显示时优先用解码器初始化回调给出的实际名称（见 [runtimeAudioDecoderLabel]）。
+     */
+    private val audioDecoderModes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 当前选中的音频 Format，供解码器初始化回调重算「声音」一行。 */
+    @Volatile
+    private var lastAudioFormat: Format? = null
+
+    /**
+     * 音频解码器初始化回调给出的实际结果。
+     *
+     * 旧实现只按 MIME 查系统解码器表：AAC 在 Android 上几乎都返回
+     * `c2.android.aac.decoder`（softwareOnly=true），于是显示「系统软件解码」——
+     * 这与真机实际一致，但无法覆盖 HE-AAC 落到 FFmpeg、或厂商硬解 AAC 的情况。
+     * 现在同视频一样改用实际 codec 名归类，推算只作回调前的兜底。
+     */
+    @Volatile
+    private var runtimeAudioDecoderLabel: String? = null
+
+    /**
+     * 音轨实际走的是硬件解码器还是软件解码器。
+     *
+     * 旧实现把「没有直通能力」一律写成「软件解码」（2026-12-15 用户指出「音频解码
+     * 一律显示为软解」）：手机外放没有位流直通能力，于是 AAC / MP3 这些由厂商硬解器
+     * 承担的音轨也被标成软解。实际选择顺序与 ExoPlayer 渲染器顺序一致（见
+     * `DefaultRenderersFactory` + `AppRenderersFactory`）：
+     *   1. 系统 `MediaCodecAudioRenderer` 用 `MediaCodecSelector.DEFAULT` 取首个解码器，
+     *      `softwareOnly == false` 的是硬解（厂商编解码器）；
+     *   2. 系统没有该编码的解码器时，才落到 `EXTENSION_RENDERER_MODE_ON` 末尾的 FFmpeg 音频渲染器。
+     */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun audioDecoderModeOf(mime: String, codecs: String): String =
+        audioDecoderModes.getOrPut("$mime|$codecs") {
+        val system = runCatching {
+            androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                .getDecoderInfos(mime, false, false)
+        }.getOrNull().orEmpty()
+        val first = system.firstOrNull()
+        // 三态文案把「解码器归谁」写清楚（2026-12-15 用户定稿）：
+        //  · 系统硬解器（厂商 MediaCodec，softwareOnly=false）→「系统硬件解码」；
+        //  · 系统软解器（AAC/MP3 在 Android 上基本都是 c2.android.aac.decoder 这类
+        //    softwareOnly=true 的系统解码器，厂商不提供硬件 AAC 解码器）→「系统软件解码」；
+        //  · 系统没有该编码的解码器，EXTENSION_RENDERER_MODE_ON 落到 FFmpeg 音频渲染器
+        //    →「FFmpeg软件解码」。
+        // 只写「软件解码」会让人分不清是系统自带的解码器还是应用内置 FFmpeg。
+        val mode = when {
+            first != null && !first.softwareOnly -> "系统硬件解码"
+            first != null -> "系统软件解码"
+            else -> "FFmpeg软件解码"
+        }
+        Log.i(
+            TAG,
+            "音频解码器推算 mime=$mime codecs=$codecs → ${first?.name ?: "FFmpeg"} " +
+                "softwareOnly=${first?.softwareOnly} label=$mode",
+        )
+        mode
+    }
+
+    /** 按实际音频解码器名称归类（与视频同一套三态口径）。 */
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun audioDecoderLabelOf(decoderName: String, mime: String): String {
+        if (decoderName.contains("ffmpeg", ignoreCase = true)) return "FFmpeg软件解码"
+        if (mime.isNotBlank()) {
+            val hit = runCatching {
+                androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                    .getDecoderInfos(mime, false, false)
+            }.getOrNull().orEmpty().firstOrNull { it.name == decoderName }
+            if (hit != null) return if (hit.softwareOnly) "系统软件解码" else "系统硬件解码"
+        }
+        val lower = decoderName.lowercase()
+        val looksSoftware = lower.startsWith("c2.android.") ||
+            lower.startsWith("c2.google.") ||
+            lower.startsWith("omx.google.") ||
+            lower.contains(".sw.")
+        return if (looksSoftware) "系统软件解码" else "系统硬件解码"
+    }
+
     private fun audioOutputOf(format: Format): String {
         val label = audioCodecLabel(format)
         if (label.isBlank()) return ""
+        // PCM 轨不需要解码器：输出端拿到的是原始采样，不该被标成「软件解码」。
+        // 写「PCM直出」而不是「直接输出」，与下方「位流直通」区分：两者都跳过解码，
+        // 但前者是未压缩 PCM 直接给音频输出端，后者是压缩位流原样交给 HDMI 功放。
+        if (format.sampleMimeType == MimeTypes.AUDIO_RAW) return "$label · PCM直出"
         val encoding = when (format.sampleMimeType) {
             MimeTypes.AUDIO_AC3 -> C.ENCODING_AC3
             MimeTypes.AUDIO_E_AC3 -> C.ENCODING_E_AC3
@@ -5788,12 +6600,16 @@ object Playback {
             MimeTypes.AUDIO_AC4 -> C.ENCODING_AC4
             else -> -1
         }
-        // 「直通」= 原始位流原样交给 HDMI 功放；「软件解码」= 本机解成 PCM 再输出。
-        // 只写「解码」容易被理解成「这条轨需要解码才能播」，写全才不会误读。
+        // 「位流直通」= 压缩位流原样交给 HDMI/功放，不做解码；否则按实际选中的解码器
+        // 显示系统硬解 / 系统软解 / FFmpeg 软解。
         val mode = if (encoding >= 0 && audioCapabilities?.supportsEncoding(encoding) == true) {
-            "直通"
+            "位流直通"
         } else {
-            "软件解码"
+            runtimeAudioDecoderLabel
+                ?: audioDecoderModeOf(
+                    format.sampleMimeType.orEmpty(),
+                    format.codecs.orEmpty(),
+                )
         }
         return "$label · $mode"
     }

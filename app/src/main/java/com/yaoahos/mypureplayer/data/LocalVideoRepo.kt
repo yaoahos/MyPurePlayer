@@ -80,6 +80,11 @@ class LocalVideoRepo(private val context: Context) {
             // 切 tab / ON_RESUME 会重复扫描。内容没变时不替换列表对象，
             // 避免整页重组造成"切到首页闪一下"。只有真正增删/改动才更新。
             if (found != _videos.value) _videos.value = found
+            // **延迟复核放到后台**（2026-12-15）：云同步可能在几小时后、甚至应用
+            // 重启后才把已删除的文件放回原路径。持久清单由删除/隐藏时登记，每次
+            // 本地扫描顺手复核（清单为空只做一次 File.exists）。必须放在列表发布
+            // 之后并异步执行：清单条目多时逐条 stat 较慢，不能拖住列表刷新。
+            verifyScope.launch { runCatching { CloudRestoreWatch.checkPending(context) } }
             // 死条目校验放到后台：旧实现在扫描主路径上逐条 File.exists()，
             // SD 卡休眠 / 媒体库很大时会把「进文件夹」拖成几十秒（用户反馈的
             // 「偶尔刷新几十秒才展示」）。现在列表先出，再异步摘掉不存在的条目。

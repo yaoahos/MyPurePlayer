@@ -5,10 +5,10 @@ import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Loop
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
@@ -53,7 +53,8 @@ enum class PlayerAction(
     // 静音占了解码方式原来的顶栏位置；解码方式收进「更多」，默认不再平铺。
     MUTE("mute", "静音", BarSlot.TOP),
     DECODE("decode", "解码方式", BarSlot.HIDDEN),
-    SUBTITLE("subtitle", "字幕与音轨", BarSlot.TOP),
+    // 竖屏顶栏默认收起字幕：竖屏只有 4 个高频位，字幕与音轨进「更多」即可
+    SUBTITLE("subtitle", "字幕与音轨", BarSlot.TOP, hiddenInPortrait = true),
     INFO("info", "视频详情", BarSlot.TOP),
 
     QUEUE("queue", "播放列表", BarSlot.BOTTOM),
@@ -164,20 +165,20 @@ fun PlayerAction.iconFor(state: PlayerUiState): ImageVector = when (this) {
     PlayerAction.PIP -> Icons.Rounded.PictureInPictureAlt
     PlayerAction.DECODE -> Icons.Rounded.Memory
     PlayerAction.SCALE -> Icons.Rounded.AspectRatio
-    // A-B 用「AB」两个字本身当图标（见 [glyph]），这里只是给不认字形的调用方兜底
-    PlayerAction.AB -> Icons.Rounded.Loop
+    // **A-B 不在这里给图标**（2026-12-16 用户要求「用 AB 字形图标，尺寸与其它图标一致」）。
+    //
+    // Material 里没有一个既语义正确又好看的 A-B 图标：
+    //   · Abc 是小写「abc」，会被读成「文本/字体」，与区间循环无关；
+    //   · Segment / CompareArrows / SwapHoriz / SyncAlt —— 表达区间或换向，
+    //     放进播放器像裁剪、镜像，看不出是设 A 点 B 点；
+    //   · Repeat / RepeatOne / RepeatOn / EventRepeat —— 已被「播放顺序」整组占用。
+    //
+    // 参考 VLC：它的 A-B 循环按钮**就是 A、B 两个字母本身**（首次点击 A 亮、再点 B 亮）。
+    // 所以这里返回一个占位图标，实际显示由调用方用文字「AB」渲染
+    // （控制条见 PlayerScreen 的 PlayerBarAction，面板见 MoreActionRow 的 iconText）。
+    // 两处都复用各自的图标格（22dp / 18dp），尺寸与其它图标严格一致。
+    PlayerAction.AB -> Icons.Rounded.BlurOn
     PlayerAction.ROTATE -> Icons.Rounded.ScreenRotation
     PlayerAction.MIRROR -> Icons.Rounded.Flip
 }
 
-/**
- * 用字符表达的按钮：A-B 循环直接画「AB」。
- *
- * 图标库里的 repeat / loop 一类已经被「播放顺序」占满，再借一个相近的环形箭头，
- * 用户分不清它是「区间循环」还是「整片循环」。区间本来就是 A 点到 B 点，
- * 写成 AB 比任何图形都直接。
- *
- * 返回非空时调用方画文字、不画图标；尺寸与图标同一格，栏位宽度不变。
- */
-val PlayerAction.glyph: String?
-    get() = if (this == PlayerAction.AB) "AB" else null

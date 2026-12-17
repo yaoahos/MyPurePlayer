@@ -38,7 +38,8 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -140,8 +141,13 @@ fun PlaylistScreen(navController: NavHostController) {
                             else selection.replaceAll(playlists.map { it.id })
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     },

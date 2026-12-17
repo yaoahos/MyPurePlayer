@@ -50,6 +50,25 @@ class JsonStore<T>(
     }
 
     /**
+     * 删除底层文件，用于「清空」语义 —— 与写空表不同，磁盘上不再留空壳。
+     *
+     * 背景（2026-12-17）：清除历史原本走 `write(emptyList())`，序列化成 `[]`（2 字节），
+     * history.json 与 playback_marks.json 各留 2 字节，存储页「播放历史」行清完仍显示 4B，
+     * 用户以为没清干净。这里直接删文件：读取时 [load] 对不存在的文件返回 fallback（空表），
+     * 语义与空文件完全一致，且占用归零。顺带清掉可能残留的 .tmp 原子写中间文件。
+     */
+    suspend fun delete() = withContext(Dispatchers.IO) {
+        mutex.withLock { deleteLocked() }
+    }
+
+    /** 已在 [mutex] 内调用，供 [delete] 与 [writeLocked] 复用；Mutex 不可重入，勿在锁外直接调 */
+    private fun deleteLocked() {
+        runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+        runCatching { file.delete() }
+        cached = fallback()
+    }
+
+    /**
      * 读-改-写必须在同一把锁内完成：block(read()) 与 write() 之间若被别的写者
      * 插进来，后写的一方会用不含对方条目的旧快照覆盖落盘 —— 表现为历史/播放列表
      * 「刚记的条目凭空消失」。write 内部也用这把 mutex，所以这里复用同一个
@@ -65,6 +84,15 @@ class JsonStore<T>(
 
     private fun writeLocked(value: T) {
         val text = json.encodeToString(serializer, value)
+        // 空表不落盘（2026-12-17）：把集合清到空时，序列化的 "[]" 会在磁盘上留下一个
+        // 2 字节空壳。history.json + playback_marks.json 因此清完仍显示 4B，用户以为没清掉。
+        // 删除文件与「读到空表」语义完全等价（load 对不存在的文件返回 fallback），
+        // 且一次覆盖所有调用方（clear / dropAll / removeAll 删到空），不用逐处打补丁。
+        // 只识别精确的两个空字面量，避免误伤任何非空内容。
+        if (text == "[]" || text == "{}") {
+            deleteLocked()
+            return
+        }
         // 原子写：先写临时文件再 rename 覆盖。直接用 writeText 会在写入中途被杀时
         // 留下半截 JSON，下次读到 fallback（空列表），造成历史/播放列表莫名丢失。
         val tmp = File(file.parentFile, "${file.name}.tmp")

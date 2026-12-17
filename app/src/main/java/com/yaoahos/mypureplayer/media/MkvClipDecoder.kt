@@ -97,21 +97,31 @@ internal object MkvClipDecoder {
             //
             // 所以这里把前导的非关键帧整段丢掉，只为「从关键帧起、到片段结束」这段解码。
             val keyStart = samples.samples.indexOfFirst { it.isKey }
-            // **没有关键帧也照样解**（2026-12-10 改）。
+            // **没有关键帧就放弃，不再「从首个样本硬解」**（2026-12-16 用户报「出图还有花屏」）。
             //
-            // 原来这里直接判死，于是 Cues 偏移算错 / 片段截在 GOP 中间时，
-            // 该集永远出不了图（真机：怪奇物语 S04 的 9 集里有 4 集走这条）。
-            // 现在把 keyStart 归 0（从第一个样本硬解）：部分硬件解码器
-            // （高通 c2.qti.*）能从 P/B 帧链里补出画面，输出帧少、起始偏花，
-            // 但对缩略图完全够用；解码器顶不住也只是返回 null，没有额外风险。
-            val hardMode = keyStart < 0
-            if (hardMode) diag?.invoke("  多帧: 无关键帧，从首个样本硬解")
-            val effectiveStart = if (hardMode) 0 else keyStart
+            // 原实现（2026-12-10）在找不到关键帧时把起点归 0，理由是
+            // 「部分硬件解码器能从 P/B 帧链里补出画面，输出帧少、起始偏花，
+            //   但对缩略图完全够用」。**这个判断是错的**：
+            //
+            //   · 注释自己就写着「起始偏花」，而 P/B 帧**必须**有前面的参考帧
+            //     才能正确重建；我们喂给解码器的只是一小段片段，参考帧本来就不在，
+            //     解出来的必然是**缺参考块的残缺画面** —— 方块、绿边、人物边缘糊成一片。
+            //   · 更糟的是它**会被写进磁盘缓存并长期命中**：一次残缺，这个视频
+            //     以后每次进目录都显示那张坏图（重置虽然能重来，但重来还是这条路径）。
+            //   · 而且它只在「部分硬件解码器」上成立，等于把结果交给机型运气。
+            //
+            // 现在直接返回 null，交给上层走别的路径：片段里没有关键帧通常意味着
+            // Cues 偏移算错或片段截在 GOP 中间，那条路径本就不该出图；
+            // 上层还有 MMR（OPTION_CLOSEST_SYNC，永远是完整关键帧）与
+            // 完整数据源兜底，宁可晚一点、或这次没图，也不交残缺画面。
+            if (keyStart < 0) {
+                diag?.invoke("  多帧: 片段内无关键帧，放弃直解（避免残缺帧）")
+                return@runOnLooperThread null
+            }
+            val effectiveStart = keyStart
             val usable = if (effectiveStart == 0) samples.samples
                 else samples.samples.subList(effectiveStart, samples.samples.size)
-            if (!hardMode) {
-                diag?.invoke("  多帧: 丢弃前 $keyStart 个非关键帧，实际喂 ${usable.size} 个")
-            }
+            diag?.invoke("  多帧: 丢弃前 $keyStart 个非关键帧，实际喂 ${usable.size} 个")
             val first = usable.first().ptsUs
             val last = usable.last().ptsUs
             // 喂入上限：覆盖到「最晚的候选时刻 + 一点余量」即可，不必解完整段
@@ -602,12 +612,17 @@ internal object MkvClipDecoder {
             // 异常中断）时，picked 可能仍为空 —— 前导非关键帧全被跳过而关键帧
             // 还没读到。这时把备份的非关键帧转正，交给解码器硬解：
             // 部分硬件解码器能从 P/B 帧链补出画面，比直接判死强。
+            // **不再用非关键帧兜底**（2026-12-16 与 decodeClipBest 同一类修正）。
+            //
+            // 原实现把备份的非关键帧「转正」交给解码器，注释说「部分硬件解码器能
+            // 从 P/B 帧链补出画面，比直接判死强」—— 但补出来的是**缺参考帧的残缺图**，
+            // 会被写进缓存长期命中，用户看到的就是花屏 / 半边绿块。
+            // 宁可这一轮没图（上层还有 MMR 与完整数据源兜底），也不交坏帧。
             val v = track.videoPicked().ifEmpty {
-                val fb = track.leadingFallbackSamples()
-                if (fb.isNotEmpty()) {
-                    diag?.invoke("  解析未等到关键帧，用备份 ${fb.size} 帧兜底")
+                if (track.leadingFallbackSamples().isNotEmpty()) {
+                    diag?.invoke("  解析未等到关键帧，放弃（避免残缺帧）")
                 }
-                fb
+                emptyList()
             }
             if (v.isEmpty()) return null
             val f = v.first().format
@@ -921,6 +936,9 @@ internal object MkvClipDecoder {
          */
         private var aborted = false
 
+        /** 大帧诊断只打一次，避免刷屏（4K 关键帧期间每次回调都超大） */
+        private var bigFrameLogged = false
+
         /** 已「看到」的视频样本总数（含被跳过的前导帧，仅诊断用） */
         private var seenSamples = 0
 
@@ -1011,12 +1029,38 @@ internal object MkvClipDecoder {
             // 打进日志定位真相，并给样本 buffer 加字节上限：
             // 超限后**照常消费数据流**（推进 extractor 的流位置，不能短路），
             // 但不再写入 buffer —— metadata 回调时 collected=0 自然不会收。
-            if (length > 4 * 1024 * 1024) {
-                // **只报第一次**（2026-12-10 真机）：这个回调会被同一个异常元素
-                // 连续触发成千上万次（实测刷屏 30 条/秒、length 每次 +1），
-                // 无条件打日志等于自己给自己造 logd 背压，解码线程又被日志拖死。
-                aborted = true
-                onAbort("超长 sampleData 回调 $length 字节 type=$type buffer=${buffer.size()}")
+            //
+            // **阈值必须按轨道类型分开**（2026-12-12 修复「4K x265 永久出不了图」）。
+            //
+            // 原来一律用 `length > 4MB` 判异常，而 2160p x265 10bit 的**关键帧
+            // 单帧压缩数据就可能超过 4MB**（怪奇物语 S04 实测回调 4194305 字节）。
+            // 于是正常的视频帧被当成「尺寸异常的 binary 元素」拦下：
+            //   `解析中止：超长 sampleData 回调 4194305 字节 type=2 buffer=10620`
+            //   → `解码忙，跳过本轮` → `解码线程超时未返回`
+            // 这就是那几集永久占位的真正原因（与字幕附件无关，我把附件剥了仍然复现）。
+            //
+            // 现在：**视频轨道永不 abort，只做诊断**（2026-12-12 最终修复）。
+            // 8MB 阈值只把出图率从 4/9 提到 7/9 —— 剩下两集的帧更大，仍被拦。
+            // 根因在于判据本身错了：extractor 一次要 12MB 是**合法**的（4K 关键帧
+            // 就这样），真正的失控由下面 `MAX_SAMPLE_BYTES`（按堆预算，512MB 堆 = 64MB）
+            // 负责。所以视频轨道只记一次诊断、照常累积；非视频轨道（附件/字体/字幕）
+            // 继续 1MB 严格卡死 —— 历史上把 extractor 拖死的正是那些元素。
+            val isVideoTrack = type == androidx.media3.common.C.TRACK_TYPE_VIDEO
+            val sampleLimit = if (isVideoTrack) 8L * 1024 * 1024 else 1L * 1024 * 1024
+            if (length > sampleLimit) {
+                if (isVideoTrack) {
+                    // 4K 关键帧单帧就是这么大，属正常体量：只诊断一次，继续累积
+                    if (!bigFrameLogged) {
+                        bigFrameLogged = true
+                        diag?.invoke("  大帧回调 $length 字节（4K 关键帧，继续累积）")
+                    }
+                } else {
+                    // **只报第一次**（2026-12-10 真机）：这个回调会被同一个异常元素
+                    // 连续触发成千上万次（实测刷屏 30 条/秒、length 每次 +1），
+                    // 无条件打日志等于自己给自己造 logd 背压，解码线程又被日志拖死。
+                    aborted = true
+                    onAbort("超长 sampleData 回调 $length 字节 type=$type buffer=${buffer.size()}")
+                }
             }
             // **abort 后一切数据都只消费不保存**（2026-12-10 真机）。
             //
@@ -1178,14 +1222,14 @@ internal object MkvClipDecoder {
                 val giveUpWaiting = trimToFirstKey && picked.isEmpty() &&
                     skippedBeforeKey >= maxLeadingSkips
                 if (giveUpWaiting) {
+                    // **放弃而不是用非关键帧硬解**（2026-12-16，同 decodeClipBest）：
+                    // 非关键帧缺参考帧，解出来是残缺画面，会被写进缓存固化。
                     diag?.invoke(
-                        "  前导 $skippedBeforeKey 个样本仍无关键帧，" +
-                            "改用备份 ${leadingFallback.size} 帧硬解",
+                        "  前导 $skippedBeforeKey 个样本仍无关键帧，放弃（避免残缺帧）",
                     )
-                    picked.addAll(leadingFallback)
-                    pickedBytes += leadingFallbackBytes
                     leadingFallback.clear()
                     leadingFallbackBytes = 0L
+                    aborted = true
                 }
                 if (full || tailEnough || giveUpWaiting) {
                     if (tailEnough && !full) {
@@ -1245,7 +1289,14 @@ internal object MkvClipDecoder {
                 if (sample.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
             )
             val info = MediaCodec.BufferInfo()
-            val deadline = System.currentTimeMillis() + 3_000L
+            // **3 → 8 秒**（2026-12-12，为 4K x265 关键帧放宽）。
+            //
+            // 怪奇物语 S04E07（2160p x265 10bit）实测：单个关键帧 8388609 字节，
+            // 高通硬解收下这个输入缓冲后要 6 秒以上才吐第一帧输出，
+            // 3 秒 deadline 直接判「解码线程超时未返回」→ 该集永久占位。
+            // 这只是「等一帧输出」的上限，不是整段解码的时间；4K 大帧本来就慢，
+            // 给到 8 秒仍远小于外层 20 秒的 mask 预算。
+            val deadline = System.currentTimeMillis() + 8_000L
             while (System.currentTimeMillis() < deadline) {
                 val index = codec.dequeueOutputBuffer(info, 200L)
                 if (index >= 0 && info.size > 0) {

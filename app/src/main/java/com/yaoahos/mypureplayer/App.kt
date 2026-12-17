@@ -29,13 +29,16 @@ class App : Application() {
     /** 回到前台补查的最小间隔；冷启动不受它限制 */
     private val checkIntervalMs = 6L * 60 * 60 * 1000
 
+    /** 处于 started 状态（可见）的 Activity 个数；归零表示整个应用退到后台 */
+    private var foregroundCount = 0
+
     override fun onCreate() {
         super.onCreate()
         installCrashRecorder()
         if (BuildConfig.DEBUG) installStrictMode()
         Graph.init(this)
         registerActivityWindowTracking()
-        restoreCloudBackupSchedule()
+        prepareCloudBackup()
         autoCheckUpdate()
     }
 
@@ -57,8 +60,36 @@ class App : Application() {
                 }
 
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-                override fun onActivityStarted(activity: Activity) = Unit
-                override fun onActivityStopped(activity: Activity) = Unit
+
+                // **用 started 计数判前后台，而不是 resumed/paused**（2026-12-16）。
+                //
+                // paused 在**转场、弹权限框、开播放页**时都会触发：用 paused 判后台，
+                // 用户从列表点进播放页的那一瞬间就会被当成「进后台」，
+                // 出图队列随即挂起，再恢复时又得重新排 —— 白折腾一轮。
+                //
+                // started 的语义是「这个 Activity 可见」，只有**所有** Activity 都
+                // stopped 了才算整个应用退到后台，转场期间计数始终 >= 1。
+                override fun onActivityStarted(activity: Activity) {
+                    foregroundCount += 1
+                    if (foregroundCount == 1) {
+                        // 从 0 → 1：回到前台（含首次冷启动）
+                        com.yaoahos.mypureplayer.media.Thumbnails.onAppForeground()
+                        // 云端备份改为「打开应用时补同步」：不再让 WorkManager 在后台
+                        // 拉起进程（MIUI 记为「自启动」并可拒绝），到期才在这里传一次。
+                        // 内部有互斥 + 时间戳判定，冷启动与回前台重叠也只跑一次。
+                        bootScope.launch {
+                            runCatching { CloudBackupScheduler.syncIfDue(this@App) }
+                        }
+                    }
+                }
+
+                override fun onActivityStopped(activity: Activity) {
+                    foregroundCount = (foregroundCount - 1).coerceAtLeast(0)
+                    if (foregroundCount == 0) {
+                        // 归零：整个应用进入后台
+                        com.yaoahos.mypureplayer.media.Thumbnails.onAppBackground()
+                    }
+                }
                 override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
                 override fun onActivityDestroyed(activity: Activity) = Unit
             },
@@ -108,21 +139,18 @@ class App : Application() {
     }
 
     /**
-     * 每次启动把自动备份的周期恢复回来。
+     * 备份相关的启动准备：预热配置缓存 + 撤销历史版本遗留的后台周期任务。
      *
-     * WorkManager 自己的周期任务在重启后会保留，但用户可能清过数据/系统清理过后台任务；
-     * 这里用同一份唯一任务名重新登记。用 KEEP 而不是 UPDATE：已有任务保持原来的节奏，
-     * 不会被这次启动重置、更不会当场跑一轮把刚配好的（还可能是空的）配置抢先传上去；
-     * 只有任务真的丢了才会新建，新建同样推迟一个周期。
+     * 2026-12-17 起自动备份不再用 WorkManager 周期任务——那会由系统按点拉起进程，
+     * MIUI 记为「自启动」并可拒绝（用户截图两次「自启动 | 拒绝」）。真正的同步
+     * 挪到 onActivityStarted 回前台时按周期判定补一次。这里仍需读一次配置：
+     * 备份页首帧要 [BackupPrefs.cachedConfig] 才能不跳标签；同时顺手 cancel 旧任务。
      */
-    private fun restoreCloudBackupSchedule() {
+    private fun prepareCloudBackup() {
         bootScope.launch {
             runCatching {
-                val config = BackupPrefs.get(this@App)
-                CloudBackupScheduler.ensure(
-                    this@App,
-                    if (config.autoBackupOn) config.autoHours else 0,
-                )
+                BackupPrefs.get(this@App)
+                CloudBackupScheduler.cancelLegacy(this@App)
             }
         }
     }

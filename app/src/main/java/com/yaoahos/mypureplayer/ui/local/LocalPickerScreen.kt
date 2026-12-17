@@ -3,6 +3,8 @@ package com.yaoahos.mypureplayer.ui.local
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -86,9 +89,12 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
     // 点「加入列表」后待定加入的视频；非空时弹出目标列表选择器
     var pendingAdd by remember { mutableStateOf<List<com.yaoahos.mypureplayer.data.VideoItem>?>(null) }
 
-    // 系统返回键：有勾选时先取消选择（保留在选择页），再按一次才逐级退回。
-    // 顶栏返回维持原样 —— 顶栏那颗箭头语义是「离开这一页」。
-    BackHandler(enabled = selected.isNotEmpty()) { selected.clear() }
+    // 系统返回键：**直接退页**（2026-12-12 用户全局定调）。
+    //
+    // 原先是「有勾选时先取消选择、留在本页，再按一次才退回」。
+    // 用户要求去掉「先清空选择」那一步：这一页本身就是一次性的加入选择流程，
+    // 返回的语义就是离开，勾选随页面销毁，不必先空转一次。
+    // 这里不再拦返回键 —— 交给 NavHost 逐级 pop，与顶栏箭头一致。
 
     Scaffold(
         // 透明容器：背景由根部的常驻玻璃层统一绘制，内部页面与底栏页共用同一张底
@@ -112,8 +118,13 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                         },
                     ) {
                         Icon(
-                            Icons.Rounded.SelectAll,
+                            // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                            if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                             contentDescription = if (allSelected) "取消全选" else "全选",
+
+                            tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                            else MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 },
@@ -224,8 +235,9 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                             .padding(horizontal = 12.dp),
                     ) {
                         Text(
-                            item.title,
-                            style = MaterialTheme.typography.titleSmall,
+                            // 统一换行规则（见 TextWrap.kt）
+                            text = wrapText(item.title),
+                            style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )

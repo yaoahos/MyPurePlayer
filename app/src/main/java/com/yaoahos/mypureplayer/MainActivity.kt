@@ -36,6 +36,7 @@ import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.SmbInput
 import com.yaoahos.mypureplayer.data.SmbServer
+import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.R
@@ -69,6 +70,15 @@ class MainActivity : FragmentActivity() {
         setContent {
             val settings by Graph.settings.settings
                 .collectAsStateWithLifecycle(initialValue = Graph.settings.currentOrNull() ?: AppSettings())
+            // **缩略图总开关要在启动时就同步给媒体层**（2026-12-12）。
+            // [Thumbnails.thumbsEnabled] 是内存标记、默认 true；用户上次关掉后重启，
+            // 若不在这里灌一次，它会按 true 跑起来，一进目录就开始抽帧 ——
+            // 与用户明确关掉此开关的意图相反，而且会白烧流量。
+            // 用 SideEffect 而不是 LaunchedEffect：它要求「本次组合一定同步执行」，
+            // 避免在首屏卡片发起 load 之后才生效。
+            androidx.compose.runtime.SideEffect {
+                Thumbnails.setEnabled(settings.thumbnails)
+            }
             val dark = when (settings.darkMode) {
                 1 -> false
                 2 -> true

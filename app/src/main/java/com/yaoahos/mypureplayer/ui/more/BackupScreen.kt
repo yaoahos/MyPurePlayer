@@ -58,7 +58,6 @@ import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.BackupCrypto
 import com.yaoahos.mypureplayer.data.BackupPrefs
 import com.yaoahos.mypureplayer.data.CloudBackup
-import com.yaoahos.mypureplayer.data.CloudBackupScheduler
 import com.yaoahos.mypureplayer.data.ConfigBackup
 import com.yaoahos.mypureplayer.data.DeviceProfile
 import com.yaoahos.mypureplayer.data.WebDavClient
@@ -298,17 +297,13 @@ fun BackupScreen(navController: NavHostController) {
         return true
     }
 
-    /** 显式保存：只登记定时任务，绝不上传，避免刚填完地址就把空配置推上云端。 */
+    /** 显式保存：只保存配置，绝不上传，避免刚填完地址就把空配置推上云端。
+     *  自动备份已改为「打开应用时到期补同步」（2026-12-17），保存动作不再登记后台任务。 */
     fun saveConnection(needDav: Boolean, needCloud: Boolean, needDavSaved: Boolean = false) {
         if (!validate(needDav, needCloud, needDavSaved)) return
         scope.launch {
             busyOp = "保存"
-            val r = runCatching {
-                saveDav()
-                if (autoHours > 0 && backupPassword.length >= BackupCrypto.MIN_PASSWORD) {
-                    CloudBackupScheduler.ensure(context, autoHours)
-                }
-            }
+            val r = runCatching { saveDav() }
             busyOp = null
             r.onSuccess {
                 savedConfig = config()
@@ -418,10 +413,8 @@ fun BackupScreen(navController: NavHostController) {
             result.onSuccess {
                 lastSyncAt = it.at
                 lastResult = "已上传"
-                // 刚手动传过，自动备份的下一次从此刻起算一个周期，不必马上再传一遍
-                if (autoHours > 0) {
-                    CloudBackupScheduler.apply(context, autoHours)
-                }
+                // 上传时间戳已由 upload 内部 markSync 写入，打开应用时的补同步据此
+                // 判定是否到期，刚传过就不会立刻再传；无需再登记任何后台任务。
                 Notice.success("已上传")
             }.onFailure {
                 lastResult = IssueText.reason(it, "上传失败")
@@ -436,10 +429,7 @@ fun BackupScreen(navController: NavHostController) {
         autoHours = hours
         scope.launch {
             busyOp = "自动备份"
-            runCatching {
-                saveDav()
-                CloudBackupScheduler.apply(context, hours)
-            }.onSuccess {
+            runCatching { saveDav() }.onSuccess {
                 Notice.success(if (hours == 0) "已关闭自动备份" else "已开启自动备份")
             }.onFailure { Notice.error(IssueText.reason(it, "设置失败")) }
             busyOp = null

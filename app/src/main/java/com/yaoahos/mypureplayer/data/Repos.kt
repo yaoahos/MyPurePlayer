@@ -25,7 +25,7 @@ class ServerRepo(context: Context) {
 
     /**
      * 落盘的是 StoredServer（密码为密文），内存里始终是明文 SmbServer。
-     * 这样即使 filesDir 被备份或读出，也不会直接暴露 NAS 密码。
+     * 这样即使 filesDir 被备份或读出，也不会直接暴露 服务端 密码。
      */
     @kotlinx.serialization.Serializable
     private data class StoredServer(
@@ -672,7 +672,8 @@ class HistoryRepo(
     suspend fun clear() {
         rw.withLock {
             loaded = true
-            store.write(emptyList())
+            // 删文件而非写空表：写 [] 会各留 2 字节，清完存储页仍显示 4B（误以为没清掉）
+            store.delete()
             _history.value = emptyList()
             lastRecorded.clear()
         }

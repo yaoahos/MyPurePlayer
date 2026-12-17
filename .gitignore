@@ -16,6 +16,9 @@ local.properties
 .kotlin/
 build/
 **/build/
+# CMake / NDK 本机中间产物（libmppffmpeg 编译缓存）
+.cxx/
+**/.cxx/
 
 # ---- 发布产物（APK 只通过 Releases 分发）----
 dist/

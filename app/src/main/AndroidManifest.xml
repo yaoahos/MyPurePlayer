@@ -37,6 +37,34 @@
         android:name="android.hardware.touchscreen"
         android:required="true" />
 
+    <!-- 包可见性（Android 11+）。
+         「云同步把已删除的视频放回来」的提示里有一个「去相册处理」按钮，
+         它要先 `resolveActivity` 判断这台机器上有没有能响应视频的相册/播放器，
+         没声明 queries 时该调用**恒为 null**，按钮会被误判成「不可用」。
+         相册首页那条走 CATEGORY_APP_GALLERY，同样需要可见性。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/mp4" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_GALLERY" />
+        </intent>
+        <intent>
+            <action android:name="android.provider.action.REVIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="com.android.camera.action.REVIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
+
     <!-- 关闭预测性返回：MIUI 的窗口卡片预览会打断水平侧滑手感；
          关闭后返回只走应用自己的侧滑转场，各页面 BackHandler 用法不变。 -->
     <application

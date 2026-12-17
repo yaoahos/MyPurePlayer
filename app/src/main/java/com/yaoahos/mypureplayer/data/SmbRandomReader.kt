@@ -84,7 +84,7 @@ class SmbRandomReader internal constructor(
         /**
          * 单次 READ 的目标块长。smbj 会把 length 原样塞进 READ 请求，超过服务器
          * MaxReadSize 会被 STATUS_INVALID_PARAMETER 拒绝：先按 1MB 试，
-         * 被拒后自动降到 [FALLBACK_CHUNK] 并锁定。DS220+ 这类 x86 NAS 支持 1MB，
+         * 被拒后自动降到 [FALLBACK_CHUNK] 并锁定。DS220+ 这类 x86 服务端 支持 1MB，
          * 一次读满 1MB 能把索引解析、seek 预读的往返次数直接减半。
          */
         const val PREFERRED_CHUNK = 1024 * 1024

@@ -2,6 +2,8 @@ package com.yaoahos.mypureplayer.ui.play
 
 import com.yaoahos.mypureplayer.ui.PageMotion
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -45,7 +47,8 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -102,7 +105,9 @@ import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
 import com.yaoahos.mypureplayer.ui.components.appGlass
 import com.yaoahos.mypureplayer.ui.components.appGlassBar
 import com.yaoahos.mypureplayer.ui.components.appGlassSurface
@@ -194,6 +199,18 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var gridMode by remember { mutableStateOf(appSettings.playlistGrid) }
     LaunchedEffect(appSettings.playlistGrid) { gridMode = appSettings.playlistGrid }
+    // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与其它五个列表页同语义）。
+    // 宫格与列表两种容器各一个状态，按当前模式复位。
+    val playlistGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+    val playlistListState = remember { androidx.compose.foundation.lazy.LazyListState() }
+    var lastSortPlaylist by remember { mutableStateOf(sortKey) }
+    var lastAscPlaylist by remember { mutableStateOf(ascending) }
+    LaunchedEffect(sortKey, ascending) {
+        if (sortKey == lastSortPlaylist && ascending == lastAscPlaylist) return@LaunchedEffect
+        lastSortPlaylist = sortKey
+        lastAscPlaylist = ascending
+        if (gridMode) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
+    }
     // 进入本页就清掉「取不出画面」的判定并恢复抽帧排队。
     //
     // 历史页早就这么做了，播放列表页一直没有 —— 同一批网络视频在这里永远只剩图标，
@@ -204,6 +221,10 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         withContext(Dispatchers.IO) {
             Thumbnails.allowRetry(context, allMembers)
             Thumbnails.resumeRemoteThumbs()
+            // **播放列表不做进页预热**（2026-12-16 用户定调，与历史页一致）：
+            // 「出图也应该像目录中一样，滑到界面才加入出图队列，否则几百上千条时
+            // 队列就太长了」。这里只唤醒失败封面 / 恢复网络抽帧；真正出图由卡片
+            // 滚到可见时自己调 load()，按已登记序号入全局 FIFO，先见先得。
         }
     }
     // 离开页面时**不取消**已经排队的抽帧（与 SMB 目录页同一口径，2026-12-09 真机修正）。
@@ -215,6 +236,9 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     // 所以这里不再主动取消。见 `SmbBrowserScreen` 里同一处改动的完整说明。
     var previewSort by remember { mutableStateOf<Pair<SortKey, Boolean>?>(null) }
     var previewGrid by remember { mutableStateOf<Boolean?>(null) }
+    // 全站统一的排序面板语义：打开时记下滚动位置，取消时连排序带位置一起还原。
+    // 与其它五页共用同一套 snapshot 模式，不再让本页成为「另一套机制」。
+    var sortScrollSnapshotPlaylist by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var addSheetOpen by remember { mutableStateOf(false) }
     var serverPickerOpen by remember { mutableStateOf(false) }
 
@@ -229,6 +253,14 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         }
     }
     val shownMembers = previewSort?.let { (k, asc) -> sortedVideos(members, k, asc) } ?: members
+    // **按列表顺序注册缩略图排队序号**（2026-12-14）。
+    //
+    // 与网络浏览页、历史页同一套机制：卡片各自的 LaunchedEffect 启动先后
+    // 与列表顺序无关，必须在这里（子项组合之前）按 index 登记，
+    // 出图才会从上到下一张张来，而不是谁抢到连接谁先出。
+    remember(shownMembers) {
+        Thumbnails.registerQueueOrder(shownMembers)
+    }
     val selectedItems = remember(shownMembers, selection.ids) {
         shownMembers.filter { selection.contains(it.id) }
     }
@@ -272,7 +304,13 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         IconButton(onClick = { pendingClear = true }) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空")
                         }
-                        IconButton(onClick = { sortSheetOpen = true }) {
+                        IconButton(onClick = {
+                            sortScrollSnapshotPlaylist = if (gridMode)
+                                playlistGridState.firstVisibleItemIndex to playlistGridState.firstVisibleItemScrollOffset
+                            else
+                                playlistListState.firstVisibleItemIndex to playlistListState.firstVisibleItemScrollOffset
+                            sortSheetOpen = true
+                        }) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                         }
                     } else if (selection.active) {
@@ -280,7 +318,15 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                             if (selectedItems.size == members.size) selection.clear()
                             else selection.replaceAll(members.map { it.id })
                         }) {
-                            Icon(Icons.Rounded.SelectAll, contentDescription = "全选")
+                            Icon(
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (selectedItems.size == members.size) Icons.Filled.CheckBox
+                                else Icons.Outlined.SelectAll,
+                                contentDescription = if (selectedItems.size == members.size) "取消全选" else "全选",
+                                tint = if (selectedItems.size == members.size) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
+                            )
                         }
                     }
                 },
@@ -466,7 +512,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         }
                         if (useGrid) {
                             LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                                columns = adaptiveMediaGridCells(),
+                                state = playlistGridState,
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
                                     start = PageMetrics.HPad,
@@ -505,6 +552,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         } else {
                             LazyColumn(
                                 Modifier.fillMaxSize(),
+                                state = playlistListState,
                                 contentPadding = PaddingValues(
                                     start = PageMetrics.HPad,
                                     end = PageMetrics.HPad,
@@ -594,23 +642,26 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                             }
                                         }
                                         Spacer(Modifier.size(8.dp))
-                                        // 缩略图不再写死 104×60：宽度定死、高度按 104:60 的比例保底，
-                                        // 行被 2 行标题撑高时图不再被拉伸，大字号下也不会把标题挤扁。
-                                        // 不能只用 heightIn(min = 60.dp)：列表 item 的高度是不设上限的，
+                                        // 图位与本地 / 网络文件夹一致：复用 ListRowThumbWidth/Height
+                                        // （120×72），避免以后改文件夹时这里漏改。宽度定死、高度按
+                                        // 120:72 的比例保底，行被 2 行标题撑高时图不再被拉伸，
+                                        // 大字号下也不会把标题挤扁。
+                                        // 不能只用 heightIn：列表 item 的高度是不设上限的，
                                         // 上下没有边界时 VideoThumb 内部 fillMaxSize 的图会量到 0 高，
                                         // 所以比例仍然要给，heightIn 只负责保底。
                                         VideoThumb(
                                             item,
                                             Modifier
-                                                .width(104.dp)
-                                                .heightIn(min = 60.dp)
-                                                .aspectRatio(104f / 60f),
+                                                .width(ListRowThumbWidth)
+                                                .heightIn(min = ListRowThumbHeight)
+                                                .aspectRatio(ListRowThumbWidth.value / ListRowThumbHeight.value),
                                             cornerRadius = PageMetrics.ThumbRadius,
                                         )
                                         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                                             Text(
-                                                item.title,
-                                                style = MaterialTheme.typography.titleSmall,
+                                                // 统一换行规则（见 TextWrap.kt）
+                                                text = wrapText(item.title),
+                                                style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
@@ -666,17 +717,44 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         }
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotPlaylist ?: return@LaunchedEffect
+        if (gridMode) playlistGridState.scrollToItem(index, offset)
+        else playlistListState.scrollToItem(index, offset)
+        sortScrollSnapshotPlaylist = null
+    }
+
     // 排序面板：预览实时生效，确定后整体写回成员顺序
     if (sortSheetOpen) {
         SortLayoutSheet(
-            onDismiss = { sortSheetOpen = false; previewSort = null; previewGrid = null },
+            onDismiss = {
+                // 全站统一：取消清掉独立预览态（排序自动回到持久化的 sortKey），
+                // 并按打开面板前的快照还原滚动位置，不留在页首。
+                previewSort = null
+                previewGrid = null
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshotPlaylist != null) sortRestoreToken++
+                sortSheetOpen = false
+            },
             title = "排列与排序",
             showLayout = true,
             initialGrid = gridMode,
             initialSort = sortKey,
             initialAscending = ascending,
             entries = listOf(SortKey.NAME, SortKey.DATE, SortKey.DURATION, SortKey.SIZE),
-            onPreview = { grid, key, asc -> previewSort = key to asc; previewGrid = grid },
+            onPreview = { grid, key, asc ->
+                previewSort = key to asc
+                previewGrid = grid
+                // 全站统一：预览即跳页首；按刚选中的布局模式选对应 state。
+                scope.launch {
+                    if (grid) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
+                }
+            },
             onApply = { grid, key, asc ->
                 val ordered = sortedVideos(allMembers, key, asc)
                 sortKey = key
@@ -684,7 +762,13 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                 gridMode = grid
                 previewSort = null
                 previewGrid = null
+                sortScrollSnapshotPlaylist = null
                 sortSheetOpen = false
+                // 全站统一：确定保留新序并停在页首（预览已跳过，这里再兜一次防止
+                // 用户点选项后先滚动、再点确定的边界情况）。
+                scope.launch {
+                    if (grid) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
+                }
                 scope.launch {
                     Graph.settings.setPlaylistGrid(grid)
                     Graph.settings.setPlaylistSort(key.name, asc)
@@ -865,8 +949,9 @@ private fun NowPlayingHero(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    current.title,
-                    style = MaterialTheme.typography.titleSmall,
+                    // 统一换行规则（见 TextWrap.kt）
+                    text = wrapText(current.title),
+                    style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )

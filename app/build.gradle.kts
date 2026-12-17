@@ -22,7 +22,7 @@ val keystoreProperties = Properties().apply {
 
 // 产物命名与版本号共用同一份常量：AGP 9 移除了旧 Variant API，
 // 拿不到 variant.versionName，这里自己持有一份，避免两处不同步。
-val appVersionName = "1.1.2"
+val appVersionName = "1.1.4"
 
 android {
     namespace = "com.yaoahos.mypureplayer"
@@ -31,15 +31,17 @@ android {
     // 首发版本不引入新的系统行为变更。
     compileSdk = 37
     buildToolsVersion = "37.0.0"
+    // hevc 软解兜底的静态库由本机 NDK 27.2 编出，版本必须一致
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.yaoahos.mypureplayer"
         minSdk = 24
         targetSdk = 36
-        // 正式版本号与 versionName 对齐（1.0.0 = 1，1.0.1 = 2，1.0.2 = 3，1.0.3 = 4，1.0.4 = 5，1.0.5 = 6，1.0.6 = 7，1.0.7 = 8，1.0.8 = 9，1.0.9 = 10，1.1.0 = 11，1.1.1 = 12，1.1.2 = 13）。
+        // 正式版本号与 versionName 对齐（1.0.0 = 1，1.0.1 = 2，1.0.2 = 3，1.0.3 = 4，1.0.4 = 5，1.0.5 = 6，1.0.6 = 7，1.0.7 = 8，1.0.8 = 9，1.0.9 = 10，1.1.0 = 11，1.1.1 = 12，1.1.2 = 13，1.1.3 = 14，1.1.4 = 15）。
         // 调试包是独立包名（.debug 后缀）、独立的应用，不需要抬高版本号来覆盖；
         // 需要拿真机验证新改动时直接 assembleDebug 即可，与正式版并存。
-        versionCode = 13
+        versionCode = 15
         versionName = appVersionName
         // 桌面名称：正式版用 app_name，debug 构建在 buildTypes 里换成「调试版」
         manifestPlaceholders["appLabel"] = "@string/app_name"
@@ -117,6 +119,14 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    // hevc 软解兜底（2026-12-12）：把预编译的 ffmpeg 静态库链成一个 .so。
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     packaging {

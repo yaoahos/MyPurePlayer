@@ -96,28 +96,61 @@ object SmbHandlePool {
      */
     fun isOpen(url: String): Boolean = map.containsKey(url)
 
-    fun acquire(url: String, server: SmbServer): Entry = synchronized(lock) {
+    /**
+     * 建连 + CREATE 文件句柄 + QUERY_INFO 长度 —— 全是网络往返，绝不能关在锁里。
+     *
+     * 原来这里在 `synchronized(lock)` 内调用 `SmbClient.randomAccess`，
+     * 与 `SmbConnection.diskShare` 踩的是同一个坑（2026-12-14 两次实测）：
+     * 播放历史视频退出后紧接着播下一条，预热 `warmUpSmbHandle` 与真正起播
+     * 会并发 acquire 同一个 url，先到的线程在锁内做几百毫秒~几秒的建连，
+     * 后到的线程干等 —— 表现就是「偶发连接超时」。
+     *
+     * smbj 的同一连接支持并发请求，句柄自带锁；这里只需用锁保护 map 的
+     * 读写与 refs 计数，网络操作放到锁外，用 putIfAbsent 处理并发竞争。
+     */
+    fun acquire(url: String, server: SmbServer): Entry {
         val now = SystemClock.elapsedRealtime()
-        // 3 分钟无引用且未访问的句柄回收，避免连接泄漏；正在使用的（refs>0）绝不回收
-        val itr = map.entries.iterator()
-        while (itr.hasNext()) {
-            val e = itr.next().value
-            if (e.refs <= 0 && now - e.lastAccess > 3 * 60 * 1000L) {
-                runCatching { e.raf.close() }
-                itr.remove()
+        // 空闲回收（纯本地判断）在锁内做
+        synchronized(lock) {
+            val itr = map.entries.iterator()
+            while (itr.hasNext()) {
+                val e = itr.next().value
+                if (e.refs <= 0 && now - e.lastAccess > 3 * 60 * 1000L) {
+                    runCatching { e.raf.close() }
+                    itr.remove()
+                }
             }
         }
-        val existing = map[url]
-        if (existing != null) {
-            existing.lastAccess = now
-            existing.refs++
-            existing
-        } else {
-            val entry = Entry(SmbClient.randomAccess(server, url), lastAccess = now)
-            entry.refs = 1
-            map[url] = entry
-            entry
+        val result = synchronized(lock) {
+            val existing = map[url]
+            if (existing != null) {
+                existing.lastAccess = now
+                existing.refs++
+                existing
+            } else {
+                // 锁内先放一个占位是不行的（SizeOf 会读到未建好的 raf）。
+                // 这里只记一个「待建」标记由下面建连；为避免两个线程同时建，
+                // 采用双重检查：建连在锁外，回来再 putIfAbsent。
+                null
+            }
         }
+        if (result != null) return result
+
+        // 网络往返在锁外
+        val created = Entry(SmbClient.randomAccess(server, url), lastAccess = now).also { it.refs = 1 }
+        val raced = synchronized(lock) {
+            val winner = map.putIfAbsent(url, created)
+            if (winner != null) {
+                // 并发下另一个线程先建好了：用它的，关掉自己这份
+                winner.lastAccess = now
+                winner.refs++
+                winner
+            } else {
+                created
+            }
+        }
+        if (raced !== created) runCatching { created.raf.close() }
+        return raced
     }
 
     /** DataSource 关闭时归还引用：降到 0 后句柄才参与空闲回收；已失效的此刻才真正关闭 */
@@ -131,10 +164,20 @@ object SmbHandlePool {
     }
 
     /** 缓存文件长度：命中后零网络往返，这是快进秒开的关键。 */
-    fun sizeOf(entry: Entry): Long = synchronized(lock) {
-        if (entry.size < 0L) entry.size = entry.raf.length()
-        entry.lastAccess = SystemClock.elapsedRealtime()
-        entry.size
+    fun sizeOf(entry: Entry): Long {
+        // QUERY_INFO 是网络往返，不能关在锁里（与 acquire 同一教训）。
+        // 先在锁外读缓存值，未缓存才去问服务端。
+        val cached = synchronized(lock) {
+            entry.lastAccess = SystemClock.elapsedRealtime()
+            entry.size
+        }
+        if (cached >= 0L) return cached
+        val length = runCatching { entry.raf.length() }.getOrDefault(-1L)
+        return synchronized(lock) {
+            if (entry.size < 0L && length >= 0L) entry.size = length
+            entry.lastAccess = SystemClock.elapsedRealtime()
+            if (entry.size >= 0L) entry.size else length
+        }
     }
 
     /**
@@ -255,7 +298,13 @@ class SmbExoDataSource : BaseDataSource(true) {
         url = SmbClient.nativeUrl(raw)
         sourceUri = dataSpec.uri
         val srv = SmbPlaybackRegistry.serverFor(raw) ?: SmbPlaybackRegistry.serverFor(url)
-            ?: throw IOException("SMB 会话已失效，请返回网络页重新打开视频")
+            ?: run {
+                // 这条日志是关键：命中它就说明「不是容器/extractor 的问题，
+                // 而是播放地址没在注册表里」—— 之前只报一句 Source error，
+                // 完全看不出是这个原因。
+                Log.w("MPPplay", "SMB 注册表未命中 raw=$raw url=$url")
+                throw IOException("SMB 会话已失效，请返回网络页重新打开视频")
+            }
         server = srv
         // 「文件已经被删掉、但播放句柄还开着」的拦截。
         //
@@ -327,6 +376,11 @@ class SmbExoDataSource : BaseDataSource(true) {
         // 1) 命中预读窗口：纯内存拷贝，零网络往返（快进落在窗口内时尤其明显）
         val buf = cache ?: ByteArray(READ_AHEAD_BYTES).also { cache = it }
         val hitOffset = absolutePos - cacheStart
+        // 首读留一行日志：排「点了播放没反应」这类问题时，
+        // 一眼能看出数据源到底有没有被打开、文件大小对不对。
+        if (absolutePos == 0L && cacheLength <= 0) {
+            Log.w("MPPplay", "首读 want=$want total=${SmbHandlePool.sizeOf(e)}")
+        }
         if (cacheLength > 0 && hitOffset >= 0 && hitOffset < cacheLength) {
             val n = minOf(want, cacheLength - hitOffset.toInt())
             System.arraycopy(buf, hitOffset.toInt(), buffer, offset, n)

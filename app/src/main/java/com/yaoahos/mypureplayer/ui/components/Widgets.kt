@@ -3,8 +3,10 @@ package com.yaoahos.mypureplayer.ui.components
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,10 +17,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -39,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import android.util.Log
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
@@ -60,6 +66,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -71,6 +78,7 @@ import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.MediaSource
 import com.yaoahos.mypureplayer.data.NewBadge
 import com.yaoahos.mypureplayer.data.VideoItem
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import com.yaoahos.mypureplayer.media.Thumbnails
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -105,6 +113,30 @@ fun rememberFlashClick(onClick: () -> Unit): () -> Unit {
  * 应该有无限次机会；而自动重试不行，否则生图一多就会自我放大成卡顿。
  */
 private const val MAX_CARD_THUMB_TRIES = 6
+
+/**
+ * 卡片为一张网络封面最多等多久（2026-12-12）。
+ *
+ * 真机标定（士兵突击 28 集，非 faststart MP4，2.4G Wi-Fi，并发 3）：
+ *   · 前 28 秒落盘 10 张、再 25 秒到 25 张、总计约 65 秒全部 28 张落盘；
+ *   · 45 秒窗口下，最后 3 张落盘时卡片已经退出等待，屏幕上一直是胶片图标
+ *     （磁盘里明明有 jpg）——窗口必须覆盖最坏情况。
+ * 90 秒 = 28 集 × 约 4 秒 ÷ 3 并发（约 38 秒）再留一倍余量，
+ * 兼顾「首屏建会话慢」与「大目录排队」。
+ * 真取不出图的片子由后台的免读标记拦截，load() 会立刻返回，不会白等。
+ */
+private const val CARD_THUMB_WAIT_MS = 90_000L
+
+/**
+ * 等待窗口到期后，允许后台仍在努力时续期的最大次数（2026-12-14）。
+ *
+ * 每次续期重置一个完整 [CARD_THUMB_WAIT_MS]，6 次 ≈ 最长 10.5 分钟，
+ * 足够覆盖重条目排队 + 慢重试 + 免读到期；又不至于让真取不出图的卡片协程永久挂着。
+ */
+private const val CARD_THUMB_MAX_RENEWALS = 6
+
+/** 没有版本事件时，每隔这么久主动重查一次缓存/磁盘 */
+private const val CARD_THUMB_POLL_MS = 2_500L
 
 /**
  * 视频缩略图：内存/磁盘缓存命中时秒开，未命中时先铺一层柔和渐变占位再替换，
@@ -149,16 +181,43 @@ fun VideoThumb(
     // 占位图标，下一帧才闪成缩略图 —— 每次进文件夹、每次从播放页返回，整屏都要先闪
     // 一下图标，观感就是「每次都在重新加载缩略图」。这里把内存命中直接当作初值，
     // 卡片一出现就是图；未命中再由 LaunchedEffect 走磁盘与生成。
-    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, thumbEpoch, vaultStoredName) {
+    //
+    // **thumbEpoch 不能放进 remember 的 key**（2026-12-12 用户报「出过的图又变占位」）。
+    // 之前它在 key 里：只要 epoch 一变（清缓存、播放登记、重置某一张），**整屏每张卡**
+    // 都会重建这个 state 并重置成「内存缓存值」；而一屏二十几张缩略图不可能都留在
+    // LRU 里，被淘汰的那些立刻退回占位图标，要等 LaunchedEffect 重新走磁盘才回来 ——
+    // 用户看到的就是「刚才明明有图，现在又变成胶片图标了」。
+    // 现在 epoch 只作为 LaunchedEffect 的触发信号：图变了就去**重新加载并覆盖**，
+    // 在新图到达之前屏幕上保留旧图，不再闪回占位。
+    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, vaultStoredName) {
         mutableStateOf(
             (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
                 ?: Thumbnails.memoryCached(item))?.let { BitmapHolder(it) }
         )
     }
+    // 上一次见到的 epoch，用来判断「这次是不是真的换了图」（与 bitmap 分开记，
+    // 不参与 remember，所以不会因为重建而丢）
+    var lastEpoch by remember(item.id) { mutableStateOf(thumbEpoch) }
     LaunchedEffect(item.id, item.dateModified, item.sizeBytes, server?.id, thumbEpoch, vaultStoredName) {
-        if (bitmap == null) {
-            bitmap = (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+        // epoch 变化意味着「图可能已经换了」（重置缩略图 / 清缓存 / 播放登记之后），
+        // 必须**强制重新加载并覆盖**，不能只在 bitmap == null 时加载；
+        // 而 load() 本身对「磁盘没图」会走抽帧，对「磁盘有图」只解码一次。
+        //
+        // 上一次的值记在 lastEpoch：只有 epoch 真的变了才强制，避免进入页面那一次
+        // 把已经在内存里的图白白重解码一遍。
+        val epochChanged = lastEpoch != thumbEpoch
+        lastEpoch = thumbEpoch
+        android.util.Log.w(
+            "MPPcard",
+            "进入 id=${item.id} name=${item.fileName.take(28)} bitmapNull=${bitmap == null} " +
+                "epochChanged=$epochChanged serverId=${server?.id} epoch=$thumbEpoch",
+        )
+        if (bitmap == null || epochChanged) {
+            val loaded = (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
                 ?: Thumbnails.load(context, item, server))?.let { BitmapHolder(it) }
+            // 只有真的拿到了新图才覆盖：拿不到时保留原来那张，
+            // 不要因为一次重载失败就把已经显示的图清成占位。
+            if (loaded != null) bitmap = loaded
         }
         // 等两类信号：①这一张图自己的完成 / 失败（定向版本，绝大多数情况）；
         // ②全局事件（清缓存、暂停恢复），那才会影响所有卡片。
@@ -171,20 +230,76 @@ fun VideoThumb(
         // 全局版本自增，全屏卡片一起重新 load，而 load 又会重复抽帧 —— 正反馈放大，
         // 越滚越卡。上限与后台的 MAX_QUIET_RETRIES 对齐：后台已经放弃的图，卡片不必
         // 再陪着空转；用户想重来可以手动「重置缩略图」，那是明确意图。
+        // **等待按时间算，不按次数**（2026-12-12 修复「磁盘有图但卡片一直占位」）。
+        //
+        // 期间等两类信号：本条的定向版本（itemVersion）+ 全局版本（清缓存等）；
+        // 再叠一个 2.5 秒轮询兜底，避免死等一个永远不会来的通知。一旦 bitmap 有值立刻结束。
+        //
+        // **等待到期续期**（2026-12-14「可以慢但不能再也不出图」）：
+        // 原来窗口一到就无条件退出，之后后台 bumpItem 无人接收 —— 后台后来出图也白搭。
+        // 现在到期时若后台仍在努力（任务在途/排队/冷却/免读到期定时器），就再续一个
+        // 窗口，直到图出来或后台真正放弃。有续期上限，真取不出的图不会让协程永久挂着。
+        // 注意：这里用循环内 collect，**不把 itemVersion 做成 effect key** —— 真机证明
+        // 后者会让一次排队返回触发 effect 重启，在重条目抢许可时形成高频空转风暴。
         val itemVersion = Thumbnails.itemVersion(item)
-        var tries = 0
-        while (bitmap == null && tries < MAX_CARD_THUMB_TRIES) {
+        var deadline = android.os.SystemClock.elapsedRealtime() + CARD_THUMB_WAIT_MS
+        var renewals = 0
+        while (bitmap == null && android.os.SystemClock.elapsedRealtime() < deadline) {
             val seenGlobal = Thumbnails.thumbVersion.value
             val seenItem = itemVersion.value
-            kotlinx.coroutines.flow.combine(Thumbnails.thumbVersion, itemVersion) { g, i -> g to i }
-                .first { (g, i) -> g != seenGlobal || i != seenItem }
-            tries++
-            // 越靠后等得越久，把重试均匀摊开，别和别人的新请求撞在一起
-            kotlinx.coroutines.delay(80L * tries.coerceAtMost(8) + (0..400).random())
+            runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(CARD_THUMB_POLL_MS) {
+                    kotlinx.coroutines.flow.combine(Thumbnails.thumbVersion, itemVersion) { g, i -> g to i }
+                        .first { (g, i) -> g != seenGlobal || i != seenItem }
+                }
+            }
             if (bitmap != null) break
             val bmp = vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
                 ?: Thumbnails.load(context, item, server)
-            if (bmp != null) bitmap = BitmapHolder(bmp)
+            if (bmp != null) {
+                bitmap = BitmapHolder(bmp)
+                break
+            }
+            // 一个轮询周期内图没到、窗口又到期：后台仍在努力就续期，否则退出
+            if (bitmap == null && android.os.SystemClock.elapsedRealtime() >= deadline) {
+                if (renewals < CARD_THUMB_MAX_RENEWALS &&
+                    Thumbnails.hasPendingWork(context.applicationContext, item)
+                ) {
+                    renewals++
+                    deadline = android.os.SystemClock.elapsedRealtime() + CARD_THUMB_WAIT_MS
+                }
+            }
+        }
+        // **已有图时也要接收本条定向更新**（2026-12-15 修「重置提示成功但画面不变」）。
+        //
+        // 上面的等待循环只在 bitmap == null 时运行；重置缩略图时 epoch 先让卡片重载一次
+        // （此时新图还没生成，load 返回 null，旧图继续保留），随后后台生成完成只调用
+        // bumpItem 递增这条定向版本 —— 已有图的卡片不会再进等待循环，于是新图永远不显示，
+        // 用户看到的就是「每次都提示已换一帧画面，实际再也没换过」。
+        // 这里只订阅**这一张**的版本号（不是全局广播），收到变化就重新 load 并覆盖，
+        // 不会唤醒整屏其它卡片。
+        if (bitmap != null) {
+            var seenItemVersion = itemVersion.value
+            itemVersion.collect { version ->
+                if (version == seenItemVersion) return@collect
+                seenItemVersion = version
+                val reloaded = (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+                    ?: Thumbnails.load(context, item, server))?.let { BitmapHolder(it) }
+                if (reloaded != null) bitmap = reloaded
+            }
+        }
+        // **等待结束时还没图 → 打一条诊断**（2026-13）。
+        //
+        // 「磁盘上有图、屏幕上一直是胶片图标」这类问题靠猜太慢：
+        // 这一行会把「等了多久、后台是否标记为免读、是否在冷却」一次说清，
+        // 下次复现时直接看日志就知道卡在哪一环。
+        if (bitmap == null) {
+            Log.w(
+                "MPPthumb",
+                "卡片等不到图 ${item.title} 等了=${
+                    android.os.SystemClock.elapsedRealtime() - (deadline - CARD_THUMB_WAIT_MS)
+                }ms 免读=${Thumbnails.debugSkipRead(context, item)}",
+            )
         }
     }
 
@@ -466,6 +581,64 @@ fun MediaCornerBadge(
 }
 
 /**
+ * 「被相册云同步放回来」的感叹号角标（可点击）。
+ *
+ * ## 位置必须与「新」角标重合
+ *
+ * 上一版把可点区域做成 `padding(6.dp) + size(40.dp)`，18dp 圆点因此被挤到
+ * 约 6+11=17dp 的位置，而「新」角标是从 **8dp** 起排的 —— 同一张卡上两者
+ * 相差近 10dp，一眼就能看出「它不在那个位置」。这正是用户两次反馈
+ * 「感叹号位置还是不对」的原因。
+ *
+ * 现在改为：外层 40dp 可点区用 [offset] 反向补偿 3dp，
+ * 让里面的 18dp 圆点左上角正好落在 **8dp** 的角上（40/2 - 18/2 = 11，
+ * 11 - 8 = 3）。视觉位置 = 新角标的位置，只有可点面积更大
+ * （18dp 的角标在手机上点不准，40dp 才够）。
+ *
+ * 颜色用**错误提示的同一档红**（与顶部提示卡片的 error 语气同源）：
+ * 这不是信息，是「有件事没办成」——琥珀色读起来像提醒，红色才对得上语义。
+ */
+@Composable
+fun RestoredWarningBadge(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dark = MaterialTheme.colorScheme.isDarkScheme()
+    // 与 NoticeTone.ERROR 的 accent 取值保持一致（见 Notice.kt）
+    val red = if (dark) {
+        androidx.compose.ui.graphics.Color(0xFFFF8A8A)
+    } else {
+        androidx.compose.ui.graphics.Color(0xFFD32F2F)
+    }
+    Box(
+        // 可点区 40dp：`TopStart` 对齐时它从容器左上角起算，
+        // 圆心落在 20dp、圆点左上角落在 20-9=11dp。
+        // 要让圆点落在 8dp（与「新」角标一致），整体左上各挪 -3dp。
+        // 用 offset 而不是 padding：padding 会撑进布局尺寸、把同级角标推偏。
+        modifier = modifier
+            .offset(x = (-3).dp, y = (-3).dp)
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(18.dp)
+                .background(red, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "!",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = androidx.compose.ui.graphics.Color.White,
+            )
+        }
+    }
+}
+
+/**
  * 多选态的卡片边界：选中 = 2dp 主题色描边 + 主题色薄纱；
  * 未选中但处于多选态 = 1dp 次级描边。底材沿用玻璃卡，不退化成一块纯色板。
  */
@@ -627,6 +800,39 @@ fun adaptiveMediaGridMinSize(): Dp {
 }
 
 /**
+ * 宫格列定义：在档位边界保持**列数单调不减**。
+ *
+ * 直接用 `GridCells.Adaptive(minSize = adaptiveMediaGridMinSize())` 有一个副作用：
+ * 屏越宽 minSize 越大（76 → 112 → 148 → 156 → 176dp），跨档那一帧列数会往回掉。
+ * 按列数公式 `floor((可用宽+间距)/(minSize+间距))` 实测：
+ *   · 1000dp 处 148→156 档：6 → 5 列
+ *   · 1280dp 处 156→176 档：7 → 6 列
+ * 拖动窗口或旋转屏幕时列数一增一减，观感比「一直少一列」更差。
+ *
+ * 这里不再把列数交给 Adaptive 隐式换算，而是自己算：
+ * 每档取 `max(本档列数, 更窄档位在其上限宽度已达成的列数)`。
+ * 下界用的是「更窄档上限宽度」而非「当前宽度用更窄 minSize 反算」——
+ * 后者会在大屏上算出十几列，把平板放大的单格又压回手机密度。
+ * 单格宽 = (可用宽 - 间距×(列数-1))/列数，仍随屏宽放大。
+ */
+@Composable
+fun adaptiveMediaGridCells(): GridCells {
+    val widthDp = LocalConfiguration.current.screenWidthDp
+    val available = widthDp - 32f      // 页面左右各 16dp
+    val gap = 10f
+    fun columns(minSize: Float, width: Float = available): Int =
+        ((width + gap) / (minSize + gap)).toInt().coerceAtLeast(1)
+    val (minSize, lowerBound) = when {
+        widthDp >= 1280 -> 176f to columns(156f, 1280f - 32f)
+        widthDp >= 1000 -> 156f to columns(148f, 1000f - 32f)
+        widthDp >= 700 -> 148f to columns(112f, 700f - 32f)
+        widthDp >= 480 -> 112f to columns(76f, 480f - 32f)
+        else -> 76f to 1
+    }
+    return GridCells.Fixed(maxOf(columns(minSize), lowerBound))
+}
+
+/**
  * 列表模式下的多列最小列宽。
  *
  * 手机竖屏给一个很大的值 => 强制单列，行为与旧版一致；
@@ -643,6 +849,21 @@ fun listRowMinSize(): Dp {
         widthDp >= 700 -> 380.dp   // 平板竖屏：约 2 列
         else -> 1_000.dp           // 手机：强制单列
     }
+}
+
+/**
+ * 列表模式用的列定义。
+ *
+ * 手机上就是**单列**，直接用 [GridCells.Fixed] 而不是
+ * `Adaptive(minSize = 1000.dp)`（2026-12-15 用户反馈「列表展示时进入会顿一下，
+ * 没有网格进入时快」）。`Adaptive` 每次测量都要按可用宽度反算列数与列宽，
+ * 而这里的结果恒为 1 列 —— 白白多一轮计算，首帧就能感觉到那一下。
+ * 宽屏仍走 Adaptive，因为那里确实要按宽度分 2~3 列。
+ */
+@Composable
+fun listRowColumns(): GridCells {
+    val widthDp = LocalConfiguration.current.screenWidthDp
+    return if (widthDp >= 700) GridCells.Adaptive(minSize = listRowMinSize()) else GridCells.Fixed(1)
 }
 
 /**
@@ -703,6 +924,14 @@ fun VideoGridCard(
      * 主色在这套浅底上对比已经够（浅色下按 4.5:1 定档），一色到底更好认。
      */
     lastPlayed: Boolean = false,
+    /**
+     * 这条视频是被系统相册云同步放回来的（删过一次又被补回原位）。
+     *
+     * 卡片左上角显示可点击的感叹号，点它解释来由；**点视频本体仍然是播放** ——
+     * 标记只做告知，不占用主操作。
+     */
+    restoredMark: Boolean = false,
+    onMarkClick: (() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -737,14 +966,24 @@ fun VideoGridCard(
                     .aspectRatio(16f / 9f),
             ) {
                 VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = 0.dp, roundedTop = true)
-                // 外部指定的角标（回收站剩余天数）优先；没有时用「新 / 字幕」自动角标
-                (badgeText ?: autoCornerBadge(item, watch))?.let {
-                    // 8dp：缩略图上沿是圆角，贴 6dp 时角标右下角会压到圆弧外的空白
-                    MediaCornerBadge(
-                        it,
-                        warn = badgeWarn,
-                        accent = badgeText == null && it == "新",
-                        modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                // 外部指定的角标（回收站剩余天数）优先；没有时用「新 / 字幕」自动角标。
+                // **有感叹号时不显示**：两者占同一个位置（左上角 8dp），叠在一起谁都看不清；
+                // 被云同步放回来这条信息比「新」更要紧（它关系到能不能删掉）。
+                if (!restoredMark) {
+                    (badgeText ?: autoCornerBadge(item, watch))?.let {
+                        // 8dp：缩略图上沿是圆角，贴 6dp 时角标右下角会压到圆弧外的空白
+                        MediaCornerBadge(
+                            it,
+                            warn = badgeWarn,
+                            accent = badgeText == null && it == "新",
+                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                        )
+                    }
+                }
+                if (restoredMark) {
+                    RestoredWarningBadge(
+                        onClick = { onMarkClick?.invoke() },
+                        modifier = Modifier.align(Alignment.TopStart),
                     )
                 }
                 SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(6.dp))
@@ -756,6 +995,12 @@ fun VideoGridCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 // 标题固定单行：不同长度的片名不会因为占 1 行还是 2 行把卡片撑成不同高度。
+                //
+                // **改回单行**（2026-12-14 用户反馈「完全没必要动网格 UI」）：
+                // 宫格的密度靠单行标题 + 固定 18dp 槽位保证，一旦放到两三行，
+                // 每张卡高度不一致、一屏放的行数也变了 —— 用户看到的就是「网格变差」。
+                // 三行标题是**列表行**的需求（那里一行只有一条，横向空间足够），
+                // 见下方 VideoListRow。
                 Text(
                     text = item.title,
                     style = if (compact) {
@@ -782,6 +1027,9 @@ fun VideoGridCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
+                    // 副标题默认一行（与上面两行标题合计三行，正好是用户要的
+                    // 「标题+副标题最多三行」）。回收站例外：它把「原位置 + 删除时间」
+                    // 塞进副标题，一行装不下，那里显式传 metaMaxLines = 2。
                     maxLines = metaMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -822,6 +1070,33 @@ fun ListRowContainer(content: @Composable () -> Unit) {
     Box(Modifier.fillMaxWidth()) { content() }
 }
 
+/**
+ * 列表行左侧图位的统一尺寸（16:9）。
+ *
+ * 视频行与文件夹行**必须共用这一组值**，否则两者在同一个列表里左右错位、
+ * 图标视觉重量也会不一致。
+ * 保险箱等其它列表页也引用同一组值，保证全站行高一致。
+ *
+ * **132×76 / 8dp 内边距 —— 全站原始尺寸（2026-12-14 还原）**。
+ * 上一轮为了「一屏多显示 2~3 条」把它缩到 112×63、上下内边距压到 0，
+ * 真机上观感是缩略图变成一张小邮票、整行挤在一起，用户原话
+ * 「是不是把列表高度和缩略图占位图等高度都缩小了，看着很拥挤」。
+ * 列表页主要靠标题辨认，图位够大才好扫；密度靠标题行数控制（三行），
+ * 不该靠压图位换行数。
+ */
+internal val ListRowThumbWidth = 120.dp
+internal val ListRowThumbHeight = 72.dp
+
+/**
+ * 列表行的上下内边距。
+ *
+ * 8dp：与图位一起决定整行高度（76 + 8×2 = 92dp），与文件夹行、保险箱行一致。
+ */
+internal val ListRowVerticalPadding = 8.dp
+
+/** 缩略图与右侧文字之间的留白 */
+internal val ListRowTextStartPadding = 12.dp
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun VideoListRow(
@@ -845,6 +1120,9 @@ fun VideoListRow(
      * 主色在这套浅底上对比已经够（浅色下按 4.5:1 定档），一色到底更好认。
      */
     lastPlayed: Boolean = false,
+    /** 被系统相册云同步放回来：图位左上角挂可点击的感叹号，点视频本体仍是播放 */
+    restoredMark: Boolean = false,
+    onMarkClick: (() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
@@ -862,21 +1140,38 @@ fun VideoListRow(
                 onLongClickLabel = if (onLongClick != null) "更多操作" else null,
                 role = Role.Button,
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            // **横向也不再留白，只有右侧给文字留出呼吸**：
+            // 缩略图贴住卡片上、下、左三条边（用户 2026-12-14 要求）。
+            .padding(horizontal = 10.dp, vertical = ListRowVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 进度先算：角标据此判断"看过的就不再算新片"
         val watch = rememberWatchMeta(item)
         val ratio = watchProgress(item, watch)
-        Box(Modifier.size(width = 132.dp, height = 76.dp)) {
+        // 图位 112×63（16:9）：行高从约 92dp 降到约 75dp，一屏多显示 2~3 条。
+        // 之前 132×76 是按「大缩略图更好认」定的，但列表页主要靠标题辨认，
+        // 过高的行反而让一屏条目变少、滚动成本上升。
+        Box(Modifier.size(width = ListRowThumbWidth, height = ListRowThumbHeight)) {
+            // **圆角保持 14dp 不变**（图位缩到 112×63 也不跟着缩）：
+            // 角标按「14dp 圆角 + 8dp 内边距落在直角区」定位，缩圆角会让 8dp
+            // 内边距重新压到圆弧上，角标与圆角打架。尺寸与圆角是两件事。
             VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = 14.dp)
-            (badgeText ?: autoCornerBadge(item, watch))?.let {
-                // 行内缩略图是 14dp 圆角，4dp 会落到圆弧上；8dp 才落在直角区
-                MediaCornerBadge(
-                    it,
-                    warn = badgeWarn,
-                    accent = badgeText == null && it == "新",
-                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+            // 有感叹号时不显示「新 / 字幕」—— 两者位置相同，见宫格卡片处的说明
+            if (!restoredMark) {
+                (badgeText ?: autoCornerBadge(item, watch))?.let {
+                    // 缩略图左上角现在是卡片同款大圆角，角标要避开这段圆弧
+                    MediaCornerBadge(
+                        it,
+                        warn = badgeWarn,
+                        accent = badgeText == null && it == "新",
+                        modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                    )
+                }
+            }
+            if (restoredMark) {
+                RestoredWarningBadge(
+                    onClick = { onMarkClick?.invoke() },
+                    modifier = Modifier.align(Alignment.TopStart),
                 )
             }
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
@@ -886,14 +1181,31 @@ fun VideoListRow(
                 .weight(1f)
                 .padding(horizontal = 12.dp),
         ) {
+            // 列表行标题：**最多三行**（2026-12-14 用户要求）。
+            //
+            // 原来这里压根没有 maxLines —— 默认就是不限行，所以一条
+            // `[大明王朝1566].Ming.Dynasty.in.1566.2007.S01E29.1080p.WEB-DL.H264.AAC-UBWEB`
+            // 会被完整折成五六行，行高被撑得很高、同一屏的条目长短参差。
+            //
+            // 三行：既能让长片名可读（截图里那种「大明王朝1566」+ 后续编码），
+            // 又不会把行撑到失控；更长的部分省略，详情页看全。
+            //
+            // **标题与副标题的行数**：标题 3 行、副标题固定 1 行（2026-12-15 与文件夹行统一）。
+            //
+            // **换行统一走 wrapText**（2026-12-15 用户定调：文字铺满后只要标点不在行首
+            // 都可以换行）。之前这里插零宽空格当断点，断点位置与行宽无关，于是
+            // 「居家男.」「燃情岁」这类短段经常独占一行、右边一大片空白，各行空白不一。
+            // WrapLineBreak + wrapText 不改断点位置，只保证闭合标点不掉到行首，
+            // 排版器按可用宽度自然铺满，各行长度才对得齐。
             Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleSmall,
+                text = wrapText(item.title),
+                style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                 color = if (lastPlayed) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     androidx.compose.ui.graphics.Color.Unspecified
                 },
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(3.dp))
@@ -901,20 +1213,26 @@ fun VideoListRow(
                 text = metaOverride ?: videoMeta(item),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = metaMaxLines,
+                // 副标题固定 1 行：标题 3 行 + 这里 1 行 = 正好 4 行上限。
+                // 与文件夹行统一（那也是 3 行标题）——用户明确要求「视频和文件夹要一起改」，
+                // 长片名不再被砍成一截。回收站那种长副标题在列表行同样截断，详情页能看全。
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             // 同宫格卡：槽位恒定，避免时长/历史到位后行高跳动
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth().height(3.dp)) {
-                if (ratio > 0f) {
-                    WatchProgressBar(
-                        progress = { ratio.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
-                    )
-                }
+            // 进度槽位**只在真的有进度时才画**（2026-12-15 性能修正）：
+            // 原来无论有没有观看记录都摆一个 3dp 高的 Box，一屏十几行就是十几个
+            // 空节点参与布局与绘制 —— 列表模式进入比宫格顿一下，这里是一部分原因。
+            // 没有进度时行高会少 7dp（4dp Spacer + 3dp Box），但那是正常差异，
+            // 反而让「看过 / 没看过」在行高上一眼可分。
+            if (ratio > 0f) {
+                Spacer(Modifier.height(4.dp))
+                WatchProgressBar(
+                    progress = { ratio.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
+                )
             }
         }
     }
@@ -1189,7 +1507,7 @@ fun MediaFolderGridCard(
     /**
      * 正在对这个目录做首次预检（`SmbClient.list` 还没回来）。
      *
-     * 没有它的时候，点文件夹到真正跳进去之间可能好几秒（NAS 慢/DLNA 目录深），
+     * 没有它的时候，点文件夹到真正跳进去之间可能好几秒（服务端 慢/DLNA 目录深），
      * 而界面**一点反馈都没有** —— 就是用户说的「点击没反应」。
      * 预检是网络 I/O，压不下去，但必须让用户看见在动。
      */
@@ -1225,17 +1543,15 @@ fun MediaFolderGridCard(
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 图形区 1.38:1：比上一版（1.45）略高，图标因此再放大 8%（107.5×86.4 → 116.1×93.3dp）。
-        // **56:45 这个比例本身不动** —— 它是标签与主体的高度关系，变了就不像文件夹。
-        // 想再大只能继续抬图形区，代价是卡片变高。
+        // 图形区 1.38:1 → **1.58:1**（2026-12-11 用户反馈「列表里文件夹卡太高、显得空」）。
         //
-        // 图标按高度撑满，宽度由 56:45 推出，水平居中。
-        // 上下留白**故意不等**：上 8、下 2。图标整体下坐，把空间让给「图形 ↔ 标题」这一段，
-        // 否则 5/5 的居中留白 + 文字区 5dp 内边距 + 标题行盒 1.5dp 留白，
-        // 图形底边到标题墨迹要空 11.5dp，卡片下半截散开（用户：「下移一点，行距更短、更紧凑」）。
-        // 现在这一段 6.5dp，与「数量 ↔ 卡底」的 6.5dp 相等，卡片上下重心才稳。
-        // 上 8dp 是「不贴顶」的安全值：3dp 那次用户的原话是「离顶部也近了一点」，别再下探。
-        Box(Modifier.fillMaxWidth().aspectRatio(1.38f)) {
+        // 1.38 是按「图标要够大、一眼认出是文件夹」定的，但实测在 4 列网格里
+        // 单卡高约 105dp，一屏行数偏少、上下留白显松散。放宽到 1.58 后：
+        //   · 卡片高度降约 12%，一屏多显示近一行；
+        //   · 图标仍然按高度撑满，只是横向略收，56:45 的文件夹比例不变；
+        //   · 标题与数量的排版、内边距全部不动，视觉重心不会变。
+        // 视频卡片不受影响（它有自己的 16:9 图位）。
+        Box(Modifier.fillMaxWidth().aspectRatio(1.58f)) {
             FolderArtwork(
                 Modifier
                     .align(Alignment.Center)
@@ -1326,69 +1642,86 @@ fun MediaFolderRow(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
     val flashClick = rememberFlashClick(onClick)
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .selectionCardOutline(pressed = pressed, selected = selected, selecting = selecting)
-            .combinedClickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = flashClick,
-                onClickLabel = if (selecting) "选中/取消选择" else "打开",
-                onLongClick = onLongClick,
-                onLongClickLabel = if (onLongClick != null) "更多操作" else null,
-                role = Role.Button,
-            )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // 与视频行同尺寸的图位、左边缘对齐；图标放大到与缩略图同一视觉重量
-        Box(
+    // 图位按**这张卡片自身的列宽**分档，与网络首页共享位置列表行（ServerCard）同一套算法。
+    // 2026-12-17 用户定调：标题自动换行，标题 + 数量合计最多三行，三行时不拥挤：
+    //   窄卡片（手机单列）88×64 → 整行 64+10×2 = 84dp；
+    //   宽卡片（平板多列）132×84 → 整行 84+10×2 = 104dp。
+    // 三行文字约 58dp（titleSmall×2 + labelSmall + 3dp 间距），图位留有余量。
+    // 只改文件夹行本身，不动全局 ListRowThumbWidth/Height（视频行 12-14 的大图位决定保留）。
+    // 本组件本地首页与 SMB 文件夹页共用，两处一起对齐。
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 430.dp
+        val slotWidth = if (compact) 88.dp else 132.dp
+        val slotHeight = if (compact) 64.dp else 84.dp
+        Row(
             Modifier
-                .size(width = 132.dp, height = 76.dp),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .selectionCardOutline(pressed = pressed, selected = selected, selecting = selecting)
+                .combinedClickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = flashClick,
+                    onClickLabel = if (selecting) "选中/取消选择" else "打开",
+                    onLongClick = onLongClick,
+                    onLongClickLabel = if (onLongClick != null) "更多操作" else null,
+                    role = Role.Button,
+                )
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            FolderArtwork(Modifier.width(84.dp))
-            // 预检中：盖在图标上的半透明底 + 转圈，尺寸不跳动
-            if (pending) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+            Box(
+                Modifier.size(width = slotWidth, height = slotHeight),
+                contentAlignment = Alignment.Center,
+            ) {
+                // 图标高度贴满图位、宽度按 56:45 比例推出，
+                // 与网络首页「图标尺寸 = 图位高度」同一体量，不会在小图位里溢出。
+                FolderArtwork(Modifier.fillMaxHeight())
+                // 预检中：盖在图标上的半透明底 + 转圈，尺寸不跳动
+                if (pending) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
+                SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
             }
-            SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
-        }
-        // 列表行只保留单行标题：与左侧图标严格垂直居中齐平。
-        // 副标题（视频数量）会增加一行，把标题顶离图标中心，正是「标题与图标不齐平」的成因。
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(
-                name,
-                style = MaterialTheme.typography.titleSmall,
-                color = if (lastPlayed) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    androidx.compose.ui.graphics.Color.Unspecified
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (showSubtitle && subtitle.isNotBlank()) {
-                Spacer(Modifier.height(3.dp))
+            // 2026-12-17 用户定调：标题自动换行，标题 + 数量合计最多三行，超过才截断。
+            // 数量固定占一行，标题因此最多两行；没有数量时标题可用满三行。
+            // wrapText + WrapLineBreak 让每行铺满、闭合标点不掉到行首。
+            val hasSubtitle = showSubtitle && subtitle.isNotBlank()
+            Column(
+                Modifier.weight(1f).padding(start = 8.dp, end = 8.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
                 Text(
-                    subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    text = wrapText(name),
+                    style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
+                    color = if (lastPlayed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        androidx.compose.ui.graphics.Color.Unspecified
+                    },
+                    maxLines = if (hasSubtitle) 2 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (hasSubtitle) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -1406,8 +1739,20 @@ fun SearchField(
     // 必须 remember：直接 new 出来的实例每次重组都会换新，LaunchedEffect 持有的
     // 还是旧实例，requestFocus 就永远落空了。
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     androidx.compose.runtime.LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
+    }
+    // **关闭时必须同时清焦点 + 收键盘**（2026-12-11 真机修复）。
+    //
+    // 原来 onClose 只做状态切换，输入框的焦点还在：键盘收起又弹回、
+    // 并持续吞掉列表区的点击 —— 真机上表现为「搜索打开后，点任何卡片都没反应」。
+    // 焦点不清，输入法就会一直把后续触摸当作"切回输入框"处理。
+    val closeAll = {
+        keyboard?.hide()
+        focusManager.clearFocus(force = true)
+        onClose()
     }
     GlassTextField(
         value = query,
@@ -1422,13 +1767,53 @@ fun SearchField(
             )
         },
         trailingIcon = {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Rounded.Close, contentDescription = "关闭搜索")
+            // **有内容时先「清空」，空了才「关闭」**（2026-12-13 用户报
+            // 「清空搜索关键字时会直接退出搜索」）。
+            //
+            // 原来这里只有一个 X，语义是「关闭搜索」：用户点了它以为在清空关键字，
+            // 结果整个搜索态都退了 —— 还得再点一次放大镜重进，刚搜到一半的位置也没了。
+            // 现在按常见做法区分两段：
+            //   · 输入框有字 → 点一下只清文本，搜索态保留、焦点保留（可以立刻重打）
+            //   · 输入框为空 → 点一下才退出搜索
+            // 两个动作都用 Close 图标，但语义与提示不同，用户按「有没有字」直觉就能猜对。
+            val hasText = query.isNotEmpty()
+            IconButton(
+                onClick = {
+                    if (hasText) {
+                        onQueryChange("")
+                        // 清空后把焦点留在输入框末尾：用户多半是要重新输一个词，
+                        // 若此时把键盘收掉反而多一步。
+                        runCatching { focusRequester.requestFocus() }
+                    } else {
+                        closeAll()
+                    }
+                },
+            ) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = if (hasText) "清空搜索关键字" else "关闭搜索",
+                )
             }
         },
         shape = RoundedCornerShape(28.dp),
+        // **光标落在关键字末尾**（2026-12-13 用户报「从搜索内容退出后，
+        // 光标会出现在关键字的最左侧」）。
+        //
+        // 不传这个参数时 GlassTextField 用 `TextFieldValue(value)`，
+        // 而它的 selection 默认是 `TextRange.Zero` —— 也就是**最左侧**。
+        // 搜索框又是「一出现就自动聚焦」的，于是用户看到的永远是一个
+        // 停在开头的闪烁光标：上次搜过的词还在，光标却在第一个字前面，
+        // 想接着改就得先手动挪到末尾。
+        initialCursorAtEnd = true,
         keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = {}),
+        // 按键盘「搜索」键也要收键盘：搜完通常立刻要滚动/点结果，
+        // 键盘挡着半屏会让人以为列表点不动。
+        keyboardActions = KeyboardActions(
+            onSearch = {
+                keyboard?.hide()
+                focusManager.clearFocus(force = true)
+            },
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)

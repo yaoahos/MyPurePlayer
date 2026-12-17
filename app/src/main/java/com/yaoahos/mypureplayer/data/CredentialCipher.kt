@@ -13,7 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
  * SMB 凭据落盘加密。
  *
  * 用 Keystore 里一把固定 KEK（AES-256/GCM，不要求用户认证——否则冷启动无法自动
- * 还原已保存的共享）加密 NAS 密码。密文以 "CR:" 开头；空串和没有前缀的历史明文
+ * 还原已保存的共享）加密 服务端 密码。密文以 "CR:" 开头；空串和没有前缀的历史明文
  * 原样返回，保证从旧版本升级后已保存的服务器仍能连上。
  */
 class CredentialCipher(private val alias: String = DEFAULT_ALIAS) {

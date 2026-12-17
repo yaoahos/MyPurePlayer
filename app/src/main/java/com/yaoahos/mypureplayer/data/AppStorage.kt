@@ -20,9 +20,9 @@ import java.io.File
  *    这里只报告大小、给一个入口，绝不代删。
  */
 data class StorageParts(
-    /** 视频封面缓存（含 .dur 时长、.wh 宽高、抽帧片段、探针日志） */
+    /** 缩略图缓存（含 .dur 时长、.wh 宽高、抽帧片段、探针日志） */
     val thumbnails: Long = 0L,
-    /** 缩略图之外的缓存：下载的安装包、保险箱播放临时文件等 */
+    /** 缩略图之外的缓存：字幕缓存、下载的安装包、保险箱播放临时文件等 */
     val cache: Long = 0L,
     /** 崩溃日志 */
     val logs: Long = 0L,
@@ -32,12 +32,14 @@ data class StorageParts(
     /** 保险箱里的加密副本（用户内容，只报不删） */
     val vault: Long = 0L,
     val vaultCount: Int = 0,
+    /** 播放历史与进度数据文件大小（history.json + playback_marks.json），用于「播放历史」行右侧展示 */
+    val history: Long = 0L,
 ) {
     /** 应用实际占用的总量 */
-    val total: Long get() = thumbnails + cache + logs + trash + vault
+    val total: Long get() = thumbnails + cache + logs + trash + vault + history
 
     /** 可以就地清掉、且不会影响任何用户内容的部分 */
-    val reclaimable: Long get() = thumbnails + cache + logs
+    val reclaimable: Long get() = thumbnails + cache + logs + history
 }
 
 object AppStorage {
@@ -67,6 +69,10 @@ object AppStorage {
             trashCount = trashCount,
             vault = vaultSize,
             vaultCount = vaultCount,
+            history = listOf("history.json", "playback_marks.json").sumOf { name ->
+                val f = File(context.filesDir, name)
+                if (f.isFile) f.length() else 0L
+            },
         )
     }
 
@@ -76,10 +82,14 @@ object AppStorage {
     }
 
     /**
-     * 清掉缩略图之外的缓存：下载的安装包、保险箱播放时解密出来的临时文件。
+     * 清掉缩略图之外的缓存：字幕转换缓存、下载的安装包、保险箱播放时解密出来的临时文件。
      *
      * 只动 `cacheDir` 下不属于缩略图目录的内容 —— 那里的东西全部是可再生的，
      * 系统本身也会在存储吃紧时清掉，只是日常不会主动清。
+     *
+     * 为什么「没更新、没进保险箱」也会占用：播放带字幕的视频时，字幕转码 / 偏移 /
+     * 远程下载会落到 `cache/subs`。导出崩溃日志不再产生缓存：它在内存里拼装后直接
+     * 写入用户选择的位置（见 [exportLogs]），旧版本遗留的 `cache/exports` 一并清掉。
      */
     suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
         context.cacheDir.listFiles()?.forEach { f ->
@@ -96,15 +106,20 @@ object AppStorage {
     }
 
     /**
-     * 把崩溃日志合并成一个文本文件，交给系统分享面板导出。
+     * 把崩溃日志合并成一段文本，交给系统文件选择器写出。
      *
      * 合并而不是逐个分享：一次异常往往连着几条日志（主线程崩溃 + 随后的启动记录），
      * 分开导出用户还得自己找齐。按修改时间倒序拼，最新的排在最前面；
      * 总量截到 [EXPORT_LIMIT]，避免一个刷屏的日志把分享卡住。
      *
+     * 在内存里拼装、不再先写到 `cache/exports`（2026-12-17）：那个中间文件会被
+     * 「其它缓存」统计进去，界面上「其它缓存」和「崩溃日志」两处都出现日志，用户
+     * 分不清哪份在占空间；导出完还得留着等下次清缓存。改为直接返回字节由调用方
+     * 写入目标 Uri，顺手清掉旧版本遗留的 `cache/exports`。
+     *
      * 返回 null 表示没有可导出的内容，界面据此提示，不要给一个空文件。
      */
-    suspend fun exportLogs(context: Context): File? = withContext(Dispatchers.IO) {
+    suspend fun exportLogs(context: Context): ByteArray? = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, "logs")
         val files = dir.listFiles()
             ?.filter { it.isFile && it.length() > 0L }
@@ -112,37 +127,29 @@ object AppStorage {
             ?: return@withContext null
         if (files.isEmpty()) return@withContext null
 
-        val outDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        // 旧导出文件不再需要：每次导出都生成新名字，留着只会占缓存
-        outDir.listFiles()?.forEach { runCatching { it.delete() } }
+        // 旧版本导出遗留的临时文件：既不算崩溃日志，也不该继续占着其它缓存
+        runCatching { File(context.cacheDir, "exports").deleteRecursively() }
 
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
-        val out = File(outDir, "MyPurePlayer-日志-$stamp.txt")
+        val sb = StringBuilder()
+        sb.append("MyPurePlayer 日志导出\n")
+        sb.append("版本：${com.yaoahos.mypureplayer.BuildConfig.VERSION_NAME}\n")
+        sb.append("导出时间：$stamp\n")
         var written = 0L
-        out.bufferedWriter().use { w ->
-            w.write("MyPurePlayer 日志导出\n")
-            w.write("版本：${com.yaoahos.mypureplayer.BuildConfig.VERSION_NAME}\n")
-            w.write("导出时间：$stamp\n")
-            for (f in files) {
-                if (written >= EXPORT_LIMIT) {
-                    w.write("\n（日志过多，其余文件未包含）\n")
-                    break
-                }
-                w.write("\n===== ${f.name} =====\n")
-                f.bufferedReader().use { r ->
-                    val text = r.readText()
-                    val slice = if (text.length > (EXPORT_LIMIT - written)) {
-                        text.take((EXPORT_LIMIT - written).toInt())
-                    } else {
-                        text
-                    }
-                    w.write(slice)
-                    written += slice.length
-                }
+        for (f in files) {
+            if (written >= EXPORT_LIMIT) {
+                sb.append("\n（日志过多，其余文件未包含）\n")
+                break
             }
+            sb.append("\n===== ${f.name} =====\n")
+            val text = f.bufferedReader().use { it.readText() }
+            val left = (EXPORT_LIMIT - written).toInt()
+            val slice = if (text.length > left) text.take(left) else text
+            sb.append(slice)
+            written += slice.length
         }
-        out
+        sb.toString().toByteArray(Charsets.UTF_8)
     }
 
     /** 单次导出的文本上限：够看清一次崩溃的前因后果，又不至于让分享面板等太久 */

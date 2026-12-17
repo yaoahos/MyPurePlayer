@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.Alerts
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import androidx.compose.foundation.layout.Arrangement
@@ -38,7 +40,8 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +58,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -107,8 +111,9 @@ import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.SelectionAction
 import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
 import kotlinx.coroutines.Dispatchers
@@ -147,7 +152,7 @@ fun SmbBrowserScreen(
         if (items.isEmpty()) return
         // 与历史页、起播预检同一道口径：真查一遍再决定谁能进来。
         //
-        // 原来只查目录缓存，而缓存在「这目录没缓存」时是放行的 —— 于是刚在 NAS 上
+        // 原来只查目录缓存，而缓存在「这目录没缓存」时是放行的 —— 于是刚在 服务端 上
         // 删掉的视频还能被加进列表，且没有任何提示。这里按目录分组、每目录列一次，
         // 本次加入的条目本来就来自当前目录，实际就是复用刚列过的那一份。
         val blocked = withContext(Dispatchers.IO) { FileLocation.verifyBatch(items) }
@@ -213,7 +218,7 @@ fun SmbBrowserScreen(
     var pullReload by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
-    // 列目录是一次阻塞式网络调用：连续下拉会让多次 list 同时打 NAS，
+    // 列目录是一次阻塞式网络调用：连续下拉会让多次 list 同时打 服务端，
     // 谁最后结束谁清 spinner，转圈就被拖到最慢那次。同一时刻只允许一次在飞。
     //
     // **用 Mutex 而不是「mutableStateOf + while(delay(60))」**（2026-12-06）：
@@ -240,7 +245,7 @@ fun SmbBrowserScreen(
     var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
     var sortDraft by rememberSaveable(stateSaver = MediaSortDraftSaver) { mutableStateOf<MediaSortDraft?>(null) }
     var infoItem by remember { mutableStateOf<VideoItem?>(null) }
-    // 待确认的「删除历史」目标：只清观看记录，不动 NAS 文件
+    // 待确认的「删除历史」目标：只清观看记录，不动 服务端 文件
     var pendingHistoryDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
     var infoFolder by remember { mutableStateOf<Pair<SmbEntry, List<VideoItem>>?>(null) }
     // 长按只进入选择态，动作集中在顶栏 + 底部操作栏
@@ -286,7 +291,7 @@ fun SmbBrowserScreen(
         try {
             if (isPull) refreshing = true
             // 先用缓存把列表画出来：进出文件夹、从播放页返回都是瞬开，
-            // 后台再刷新（下拉刷新会带 force 真正去打一次 NAS）。
+            // 后台再刷新（下拉刷新会带 force 真正去打一次 服务端）。
             val cached = SmbClient.cachedList(srv, path)
             if (cached != null) {
                 entries = SmbClient.videoOnly(cached)
@@ -391,19 +396,12 @@ fun SmbBrowserScreen(
         activeServer?.let { SmbClient.toVideoItems(it, entries, path) } ?: emptyList()
     }
 
-    LaunchedEffect(entries, path, activeServer?.id) {
-        val srv = activeServer ?: return@LaunchedEffect
-        val items = videoItems
-        // 逐条算 key（MD5）+ 删失败标记都是文件操作，目录里几百个视频就是上千次
-        // 系统调用，占着主线程进目录会明显掉帧
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            Thumbnails.allowRetry(context, items)
-        }
-        // 首屏之外的封面在空闲时预热：滚下去时直接命中缓存，
-        // 不再出现「每翻一屏都要等十几秒才长图」。
-        // 跳过前 12 张 —— 它们就是首屏，卡片自己会请求，预热只会和它们抢许可。
-        Thumbnails.prefetch(context, items.drop(12).take(24), srv)
-    }
+    // 缩略图不再「整目录自启动」（2026-12-17 用户明确指出）。
+    // 旧实现进目录就把第 13 条起的全目录一次性塞进后台队列，没滑到的
+    // 下方卡片会提前出图 —— 正是用户反复纠正的「纯插队」。
+    // 现在只登记「已经滑到过」的条目（见下方基于滚动状态的 snapshotFlow），
+    // 且仍走同一条全局 FIFO，先见先得不变；已登记条目离页后继续跑，
+    // 不会回归「退首页后这批就再也不新增」。
 
     val sortKey = remember(sortName) { runCatching { SortKey.valueOf(sortName) }.getOrDefault(SortKey.NAME) }
     // 网络视频的时长靠抽帧补出来，补一条重排一次；其他排序方式不受影响
@@ -435,6 +433,31 @@ fun SmbBrowserScreen(
     // 文件夹与视频始终混排展示，不再区分浏览方式
     val visibleVideos = filteredVideos
 
+    // **按列表顺序注册缩略图排队序号**（2026-12-14 用户方案「按列表顺序依次出图」）。
+    //
+    // 为什么必须在这里做、且必须用 remember（同步）而不是 LaunchedEffect：
+    //
+    //  1. 卡片是在 `LazyGrid/Column` 里各自 `LaunchedEffect` 启动的，
+    //     Compose 不保证这些 effect 的执行先后与列表顺序一致；
+    //     而且一旦切到 `Dispatchers.IO` 就被线程池打散。
+    //     真机实测把序号分配放进 load 之后，出图顺序变成
+    //     E05→E02→E03→E06→E04→E01（完全乱序）。
+    //
+    //  2. 改用 LaunchedEffect 也不够：它的执行时机在**组合之后**，
+    //     此时卡片早已各自跑完兜底分配。真机日志确认卡片拿到的是
+    //     E01=1 / E05=7 / E04=8 / E06=9 / E02=10 / E03=11 ——
+    //     正是「卡片进入顺序」，不是列表顺序。
+    //
+    //  3. 组合是自上而下的：这个 remember 所在的位置在 LazyGrid 子项之前，
+    //     所以它**一定先于任何卡片执行**。配合 index 升序，序号就是视觉顺序。
+    //
+    // 每次列表变化（换目录、改排序、搜索）都会重新登记，因此滚动新增的条目
+    // 只拿到「当前最大 + 1」，天然排在已在排队的条目之后 —— 这正是用户要的
+    // 「后续下滑出现的视频依次按顺序排列」。
+    remember(visibleVideos) {
+        Thumbnails.registerQueueOrder(visibleVideos)
+    }
+
     // 「在文件夹中显示」的定位描边只在刚跳进来时有意义：它标的是"你要找的就是这一条"。
     // 播完这条视频再返回，描边还亮着会被误认成多选选中态（用户 2026-11-27 反馈）。
     // 路由参数不可变，这里留一份可清空的状态；以 focus 作 key，换目标重新跳转时重新生效。
@@ -463,6 +486,49 @@ fun SmbBrowserScreen(
             listState.scrollToItem((headerItems + focusIndex).coerceAtLeast(0))
         } else {
             gridState.scrollToItem((headerItems + focusIndex).coerceAtLeast(0))
+        }
+    }
+
+    // 切换排序 → **回到页面顶部**（2026-12-15 用户指出网络页漏了这一步）。
+    //
+    // 本地页早就有这套逻辑（LocalScreen 里同名实现），但网络页只在「在文件夹中显示」
+    // 定位时滚动，排序变化后仍停在原偏移：用户看到的是「中间某条被挪到顶上」，
+    // 第一屏不是排序结果的开头，动作像没生效。补上，语义与本地页保持一致。
+    //
+    // 只认「值真的变了」：首次组合时上一次等于当前值，自然不动；
+    // 用 scrollToItem(0) 而非动画 —— 排序是立刻生效的操作，让用户看一屏条目闪过没有意义。
+    // 回顶只在点「确定」时做（2026-12-17）：预览改排序值时不再隐式回顶，
+    // 否则取消后无法回到打开面板前的位置。
+    var sortScrollSnapshotNet by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+
+    // **只给滑到过的条目入队**（2026-12-17，替代整目录自启动预热）。
+    //
+    // 已登记条目只增不减：离页后 prefetchJobs 跑在 workScope，所以退首页 /
+    // 切目录时这批仍按原 FIFO 继续出图；没滑到的条目绝不入队，消除自启动。
+    // 上下各留 4~6 条缓冲，避免快速滑动时卡片先于队列冷启动而闪图标。
+    // allowRetry 必须对整批调用一次 —— 它内部每次调用都会自增 thumbVersion，
+    // 逐条调用会重演「全局版本广播引发的请求风暴」。
+    val warmedThumbs = remember(path, activeServer?.id) { mutableSetOf<String>() }
+    LaunchedEffect(visibleVideos, filteredFolders.size, activeServer?.id, addMode) {
+        val srv = activeServer ?: return@LaunchedEffect
+        snapshotFlow {
+            // 分支内分别读取，避免 if/else 被推断成共同父类型 ScrollableState
+            if (addMode) {
+                listState.firstVisibleItemIndex to listState.layoutInfo.visibleItemsInfo.size
+            } else {
+                gridState.firstVisibleItemIndex to gridState.layoutInfo.visibleItemsInfo.size
+            }
+        }.collect { (first, count) ->
+            val header = if (filteredFolders.isEmpty()) 0 else 2 + filteredFolders.size
+            val from = (first - header - 4).coerceAtLeast(0)
+            val to = (first + count - header + 6).coerceAtMost(visibleVideos.lastIndex)
+            if (from > to) return@collect
+            val fresh = (from..to).mapNotNull { visibleVideos.getOrNull(it) }
+                .filter { it.id !in warmedThumbs }
+            if (fresh.isEmpty()) return@collect
+            fresh.forEach { warmedThumbs.add(it.id) }
+            Thumbnails.allowRetry(context, fresh)
+            Thumbnails.prefetch(context, fresh, srv)
         }
     }
 
@@ -498,14 +564,15 @@ fun SmbBrowserScreen(
         selectedVideos.any { (it.id to it.source) in historyKeys }
     }
 
-    // 系统返回键：目录层级就是返回栈，无勾选时交给 NavHost 逐级 pop。
-    // 有勾选时先清空勾选（留在选择页），再按一次才退页 —— 与本地选择页同一口径。
-    BackHandler(enabled = selectedCount > 0) { selection.clear() }
+    // 系统返回键：选择态下**一次就退出**（2026-12-12 用户全局定调）。
+    //
+    // 原先是两步：有勾选先清空勾选、原地留在选择页，再按一次才退出。
+    // 用户明确要求去掉「先清空选择」那一步 —— 不管勾了几个（哪怕 0 个），
+    // 返回就是退出选择态，语义更直接。退出时勾选会一起清掉（selection.exit 内部处理）。
+    // 添加模式的选择态常驻（它的返回是退页），不走这条。
+    BackHandler(enabled = selection.active && !addMode) { selection.exit() }
 
-    // 浏览模式的选择态已无勾选时，返回键退出选择态；添加模式选择态常驻，不走这条。
-    BackHandler(enabled = selection.active && selectedCount == 0 && !addMode) { selection.exit() }
-
-    // 搜索框优先：写在最后才能压过上面两条。
+    // 搜索框优先：写在最后才能压过上面那条。
     BackHandler(enabled = searchOpen) {
         searchOpen = false
         query = ""
@@ -615,6 +682,10 @@ fun SmbBrowserScreen(
         onToggleSearch = { searchOpen = !searchOpen; if (!searchOpen) query = "" },
         onOpenSort = {
             sortDraft = MediaSortDraft(gridMode, sortName, ascending)
+            sortScrollSnapshotNet = if (addMode)
+                listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            else
+                gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
             sortSheetOpen = true
         },
         // 添加模式的选择态由页面自己控制，不走"多选态顶栏"
@@ -727,7 +798,7 @@ fun SmbBrowserScreen(
                                     //
                                     // 现在：
                                     //   ① 立刻说「正在重新生成」（已缓存清掉，卡片会先回到占位）
-                                    //   ② 6 秒内拿到结果就直接说结论
+                                    //   ② 重置任务给出结论就直接说结论（首档预算 15s，见 resetThumbnail）
                                     //   ③ 拿不到（大文件仍在后台跑）就说「还在处理，稍后自动刷新」，
                                     //      不再谎报失败 —— 后台跑完会自增 thumbVersion 换图。
                                     Notice.info("正在重新生成缩略图…")
@@ -745,7 +816,7 @@ fun SmbBrowserScreen(
                                 }
                             }
                         },
-                        // 只清观看记录，不动 NAS 上的文件；选中项没有历史时置灰。
+                        // 只清观看记录，不动 服务端 上的文件；选中项没有历史时置灰。
                         // 用 forceMore 收进「更多」，不挤占播放/详情/加入列表三个主操作。
                         // 文件夹没有观看记录：只选中文件夹时这一项不出现。
                         if (selectedVideos.isEmpty()) {
@@ -756,7 +827,7 @@ fun SmbBrowserScreen(
                                 "删除历史",
                                 enabled = canAct && hasHistory,
                             ) {
-                                // 只清观看记录，不动 NAS 上的文件；先确认再执行
+                                // 只清观看记录，不动 服务端 上的文件；先确认再执行
                                 val targets = selectedVideos
                                 if (targets.isNotEmpty()) pendingHistoryDelete = targets
                             }
@@ -854,7 +925,7 @@ fun SmbBrowserScreen(
                     }
 
                     gridMode -> LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                        columns = adaptiveMediaGridCells(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 28.dp),
@@ -924,7 +995,7 @@ fun SmbBrowserScreen(
                     }
 
                     else -> LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = listRowMinSize()),
+                        columns = listRowColumns(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 4.dp, bottom = 28.dp),
@@ -997,6 +1068,18 @@ fun SmbBrowserScreen(
         }
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotNet ?: return@LaunchedEffect
+        if (addMode) listState.scrollToItem(index, offset)
+        else gridState.scrollToItem(index, offset)
+        sortScrollSnapshotNet = null
+    }
+
     if (sortSheetOpen) {
         SortLayoutSheet(
             onDismiss = {
@@ -1007,6 +1090,8 @@ fun SmbBrowserScreen(
                     sortName = draft.key
                     ascending = draft.ascending
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshotNet != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -1018,13 +1103,21 @@ fun SmbBrowserScreen(
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
+                // 全站统一：预览即跳页首；取消时按 sortScrollSnapshot 还原位置。
+                scope.launch {
+                    if (addMode) listState.scrollToItem(0) else gridState.scrollToItem(0)
+                }
             },
             onApply = { grid, key, asc ->
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
                 sortDraft = null
-                scope.launch { Graph.settings.setSmbBrowserLayout(grid, key.name, asc) }
+                sortScrollSnapshotNet = null
+                scope.launch {
+                    if (addMode) listState.scrollToItem(0) else gridState.scrollToItem(0)
+                    Graph.settings.setSmbBrowserLayout(grid, key.name, asc)
+                }
             },
         )
     }
@@ -1036,6 +1129,9 @@ fun SmbBrowserScreen(
             videoCount = list.size,
             totalSize = list.sumOf { it.sizeBytes },
             source = "网络共享",
+            // 网络文件夹不显示总大小（2026-12-15 用户要求）：SMB 目录要递归遍历才准，
+            // 当前只统计本层文件；空目录时那一栏还会整行空白。
+            showTotalSize = false,
             onDismiss = { infoFolder = null },
         )
     }
@@ -1123,8 +1219,11 @@ private fun PageTopBarHost(
                     actions = {
                         IconButton(onClick = onToggleSelectAll) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected()) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected()) "取消全选" else "全选",
+                                tint = if (allSelected()) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     },
@@ -1138,8 +1237,11 @@ private fun PageTopBarHost(
                     actions = {
                         IconButton(onClick = onToggleSelectAll) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected()) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected()) "取消全选" else "全选",
+                                tint = if (allSelected()) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     },
@@ -1291,8 +1393,9 @@ private fun AddModeVideoRow(
                 .padding(horizontal = 12.dp),
         ) {
             Text(
-                item.title,
-                style = MaterialTheme.typography.titleSmall,
+                // 统一换行规则（见 TextWrap.kt）：铺满即换行，只禁止闭合标点落行首
+                text = wrapText(item.title),
+                style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )

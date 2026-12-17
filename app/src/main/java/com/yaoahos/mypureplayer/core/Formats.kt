@@ -17,12 +17,42 @@ object Formats {
      * 其中 wmv / rmvb / mxf / dv / amv 与裸流（h264 / hevc / vp9 / av1）没有对应提取器，
      * 会以「封装格式不受支持」失败。保留它们是为了让文件在界面上可见、可管理，
      * 并不表示一定能播。
+     *
+     * **TS 系（ts / m2ts / mts / m2t / tp / trp）已整体移除**（2026-13）。
+     *
+     * 原因不是「懒得修」，而是修不到能用：
+     *   · 蓝光原盘的 .m2ts 里 DoVi 信息在 TS 私有段里，Media3 的 `TsExtractor`
+     *     **不解析 dvcC box**，于是 DoVi 被当成普通 HEVC 解出来
+     *     （实测 `codecs=hvc1.2.4.H153.90 colorTx=6 hdrStatic=false`）；
+     *   · 那类片源多是 DoVi **P5**（基座用 ICtCp，没有 HDR10 兼容层），
+     *     普通 HEVC 解码器按 BT.709 输出 → **整片荧光绿**；
+     *   · 这个失败**不报任何错误**（`onPlayerError` 不触发、状态是 PLAYING、位置在涨），
+     *     只能靠人眼看出画面不对；
+     *   · 想靠软解兜住也不行：本项目的 FFmpeg AAR 是音频专用精简版
+     *     （`llvm-nm` 里只有 `FfmpegAudioDecoder_*`，零视频解码符号）。
+     *
+     * 所以按用户要求「解决不了就不要显示这个格式」：从白名单里摘掉，
+     * 扫描、SMB 浏览、播放列表都会一并过滤 —— 与 `iso` 的处理方式完全一致
+     * （`iso` 从来就不在这个集合里，所以它在界面上不存在）。
+     *
+     * ## 顺带记一下 `iso` 为什么从来就不支持（问过一次的地方）
+     *
+     * `.iso` 不是「视频格式」，是**光盘镜像**：里面装的是 UDF / ISO9660 文件系统，
+     * 真正的视频在 `BDMV/STREAM/` 下的 `.m2ts` 里。要播它必须先挂载（或解析）
+     * 那层文件系统、再从中取出视频流。
+     *   · Media3 没有 ISO 文件系统的 extractor —— 打开 `.iso` 连视频轨都找不到；
+     *   · 就算解析出来，里面装的基本就是 m2ts（蓝光原盘），**m2ts 本身也已不支持**；
+     *   · 真要做，得引入一套 UDF 解析器，为一个「容器套容器」的格式付出
+     *     比整个播放内核还复杂的代价，收益是零（内容与 m2ts 相同）。
+     *
+     * 所以 ISO 属于「原理上能做、但不值得做」，而 m2ts 是「做不了」——
+     * 两者在界面上的表现一致：不显示。
      */
     val VIDEO_EXTS: Set<String> = hashSetOf(
         "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv", "flv", "f4v",
-        "ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "mpe", "m2v", "m1v",
+        "mpg", "mpeg", "mpe", "m2v", "m1v",
         "vob", "ogv", "ogm", "3gp", "3g2", "asf", "rm", "rmvb", "divx",
-        "xvid", "dat", "mxf", "dv", "tp", "trp", "amv", "mj2", "mjpeg",
+        "xvid", "dat", "mxf", "dv", "amv", "mj2", "mjpeg",
         "h264", "h265", "hevc", "vp9", "av1", "f4p", "wtv", "dvr-ms",
     )
 
@@ -108,7 +138,9 @@ object Formats {
     }
 
     fun formatSize(bytes: Long): String {
-        if (bytes <= 0L) return ""
+        // 0 与负数返回「0 B」而不是空串（2026-12-15 用户反馈详情里「总大小」整行空白）。
+        // 空目录合计就是 0，返回空串会让这一栏看起来像没取到数据（还带一条空白行）。
+        if (bytes <= 0L) return "0 B"
         val units = arrayOf("B", "KB", "MB", "GB", "TB")
         var value = bytes.toDouble()
         var i = 0

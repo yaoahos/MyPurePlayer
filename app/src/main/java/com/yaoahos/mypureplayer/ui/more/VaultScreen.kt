@@ -45,7 +45,8 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -82,6 +83,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.CloudRestoreMarks
+import com.yaoahos.mypureplayer.data.CloudRestoreWatch
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.NaturalOrder
 import com.yaoahos.mypureplayer.data.SortKey
@@ -111,12 +114,16 @@ import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SelectionBadge
 import com.yaoahos.mypureplayer.ui.components.SelectionMoreSheet
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
 import com.yaoahos.mypureplayer.ui.components.appGlass
 import com.yaoahos.mypureplayer.ui.components.appGlassSurface
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
+import com.yaoahos.mypureplayer.ui.components.ListRowVerticalPadding
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.roundedBitmap
 import com.yaoahos.mypureplayer.ui.components.roundedBrush
@@ -173,6 +180,12 @@ fun VaultScreen(navController: NavHostController) {
         sortName = appSettings.vaultSort
         ascending = appSettings.vaultAscending
     }
+    // 列表滚动状态提升到页面作用域（2026-12-15）：
+    // 原来它在内容分支里 `remember`，每次重组都新建一个，滚动位置也就无法在排序
+    // 变化后主动复位 —— 用户切换排序时第一屏不是新顺序的开头。与回收站、本地页同语义。
+    val vaultGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+    // 回顶只在确定时做（2026-12-17），取消按打开面板前的快照恢复。
+    var sortScrollSnapshotVault by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     // 长按 = 选中 + 弹面板；关掉面板后点按其它条目继续加选。
     val selection = remember { ListSelection() }
@@ -227,7 +240,14 @@ fun VaultScreen(navController: NavHostController) {
         }
         val comparator: Comparator<VaultEntry> = when (sortKey) {
             SortKey.NAME -> compareBy(NaturalOrder) { it.title }
-            SortKey.DATE -> compareBy { it.addedAt }
+            // 保险箱的「日期」排序按**文件修改日期**，不按隐藏日期
+            // （2026-12-15 用户要求）。理由：日期排序在本应用的口径一直是
+            // 「影片本身的日期」（本地列表也按 dateTaken/dateModified），
+            // 而隐藏是一个操作动作 —— 按它排，用户看到的顺序与自己认知的
+            // 「这片子新旧」无关。隐藏日期仍在详情里可见（「隐藏时间」）。
+            // 旧条目可能没记 originalModified（0），这时退回隐藏日期，
+            // 避免它们全部挤到列表末尾。
+            SortKey.DATE -> compareBy { it.originalModified.takeIf { t -> t > 0L } ?: it.addedAt }
             SortKey.DURATION -> compareBy { it.durationMs }
             SortKey.SIZE -> compareBy { it.sizeBytes }
         }
@@ -346,8 +366,45 @@ fun VaultScreen(navController: NavHostController) {
             val failed = mutableListOf<String>()
             val total = targets.size.coerceAtLeast(1)
             val report = progressReporter()
+            // **还原时的三种情形**（2026-12-15 用户要求，与回收站同一口径）。
+            //
+            // 先看原路径上现在有没有同名同大的文件：
+            //  ① 没有（系统相册还没恢复）→ 正常还原，摘标记；
+            //  ② 有（系统相册已经恢复）→ 原位置已有一份，没必要再放一份进去：
+            //     彻底删掉保险箱里这条，只保留原位置那份，并摘标记；
+            //  ③ 同时发生 → 无法预判，还原后做一次事后收敛（见循环之后的处理）。
+            //
+            // 判据统一为「同名 + 大小相差 ≤ 4KB」；对不上就不动，
+            // 那可能是用户自己后来放的同名文件。
+            val alreadyThere = targets.filter { entry ->
+                val live = java.io.File(entry.originalPath)
+                live.isFile && entry.sizeBytes > 0L &&
+                    kotlin.math.abs(live.length() - entry.sizeBytes) <= 4_096L
+            }
+            if (alreadyThere.isNotEmpty()) {
+                // ② 情形：原位置已有一份，删掉保险箱里这条
+                Graph.vault.deletePermanently(alreadyThere)
+                alreadyThere.forEach { entry ->
+                    val path = entry.originalPath
+                    if (path.isNotBlank() && CloudRestoreMarks.isMarked(path)) {
+                        CloudRestoreMarks.clear(context, path)
+                    }
+                }
+            }
+            // **还原前先暂停这些路径的待观察条目**（2026-12-15，与回收站同一原因）：
+            // 隐藏保存的还原是把文件从 .vault 移回原路径，随后触发的本地扫描会把
+            // 这次写入误认为「系统相册写回」，在恢复后重新打上标记。
+            // 成功后删除条目，失败则重新放开观察。
+            val watchedPaths = targets.map { it.originalPath }.filter { it.isNotBlank() }
+            CloudRestoreWatch.suspendWatch(context, watchedPaths)
+            val succeededPaths = alreadyThere.map { it.originalPath }
+                .filter { it.isNotBlank() }.toMutableList()
+            val failedPaths = mutableListOf<String>()
+            val remaining = targets - alreadyThere.toSet()
+            val handledAlready = alreadyThere.size
+            ok += handledAlready
             try {
-                targets.forEachIndexed { index, entry ->
+                remaining.forEachIndexed { index, entry ->
                     progressTitle = "正在还原视频"
                     progressDetail = if (targets.size > 1) {
                         "第 ${index + 1}/${targets.size} 个 · ${entry.fileName}"
@@ -361,14 +418,32 @@ fun VaultScreen(navController: NavHostController) {
                         onProgress = { p -> report(((index + p) / total).coerceIn(0f, 1f)) },
                         deferScan = targets.size > 1,
                     ).fold(
-                        onSuccess = { ok++ },
-                        onFailure = { failed += it.message ?: entry.fileName },
+                        onSuccess = {
+                            ok++
+                            // 还原成功才摘标记：文件已回到原路径，重复不再成立。
+                            // 失败的原样不动，标记必须继续挂着。
+                            val path = entry.originalPath
+                            if (path.isNotBlank()) succeededPaths += path
+                            if (path.isNotBlank() && CloudRestoreMarks.isMarked(path)) {
+                                CloudRestoreMarks.clear(context, path)
+                            }
+                        },
+                        onFailure = {
+                            failed += it.message ?: entry.fileName
+                            if (entry.originalPath.isNotBlank()) failedPaths += entry.originalPath
+                        },
                     )
                 }
             } finally {
                 progressTitle = null
             }
             Graph.local.scan(silent = true)
+            // 成功（含原位置已有一份）的删除待观察条目；失败的重新放开观察：
+            // 成功的已经主动放回原路径，之后扫描再看到文件只可能是本次还原的产物。
+            if (succeededPaths.isNotEmpty()) {
+                CloudRestoreWatch.completeWatch(context, succeededPaths)
+            }
+            if (failedPaths.isNotEmpty()) CloudRestoreWatch.resumeWatch(context, failedPaths)
             message = when {
                 failed.isEmpty() && targets.size == 1 -> "已还原：${targets.first().fileName}"
                 failed.isEmpty() -> "已还原 $ok 个视频"
@@ -419,8 +494,13 @@ fun VaultScreen(navController: NavHostController) {
                             }
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     } else if (config.enabled && unlocked) {
@@ -431,6 +511,8 @@ fun VaultScreen(navController: NavHostController) {
                             }
                             IconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending)
+                                sortScrollSnapshotVault = vaultGridState.firstVisibleItemIndex to
+                                    vaultGridState.firstVisibleItemScrollOffset
                                 sortSheetOpen = true
                             }) {
                                 Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
@@ -585,7 +667,8 @@ fun VaultScreen(navController: NavHostController) {
                     // 以前这个空态是外层 when 的一个分支：一旦没有匹配，整块内容被它
                     // 顶掉，搜索框跟着消失、关键词却还在 —— 用户只看到「没有匹配的内容」，
                     // 想改关键词只能按返回键，而返回键又把整个搜索撤了。
-                    val vaultGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+                    // 列表状态已提升到页面作用域（见上方 vaultGridState），这里直接用，
+                    // 不再在分支里新建，否则每次重组滚动位置都会丢。
                     if (filtered.isEmpty()) {
                         val searching = query.isNotBlank()
                         EmptyState(
@@ -594,7 +677,7 @@ fun VaultScreen(navController: NavHostController) {
                         )
                     } else if (gridMode) {
                         LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                            columns = adaptiveMediaGridCells(),
                             state = vaultGridState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
@@ -625,7 +708,7 @@ fun VaultScreen(navController: NavHostController) {
                         }
                     } else {
                         LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = listRowMinSize()),
+                            columns = listRowColumns(),
                             state = vaultGridState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
@@ -1019,6 +1102,17 @@ fun VaultScreen(navController: NavHostController) {
         )
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotVault ?: return@LaunchedEffect
+        vaultGridState.scrollToItem(index, offset)
+        sortScrollSnapshotVault = null
+    }
+
     if (sortSheetOpen) {
         SortLayoutSheet(
             onDismiss = {
@@ -1028,6 +1122,8 @@ fun VaultScreen(navController: NavHostController) {
                     sortName = draft.key
                     ascending = draft.ascending
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshotVault != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -1039,13 +1135,19 @@ fun VaultScreen(navController: NavHostController) {
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
+                // 全站统一：预览即跳页首；取消时按 sortScrollSnapshotVault 还原位置。
+                scope.launch { vaultGridState.scrollToItem(0) }
             },
             onApply = { grid, key, asc ->
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
                 sortDraft = null
-                scope.launch { Graph.settings.setVaultLayout(grid, key.name, asc) }
+                sortScrollSnapshotVault = null
+                scope.launch {
+                    vaultGridState.scrollToItem(0)
+                    Graph.settings.setVaultLayout(grid, key.name, asc)
+                }
             },
         )
     }
@@ -1118,8 +1220,9 @@ private fun VaultGridCard(
                 Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                // 与本地网格卡一致：显示 title（不含扩展名），而非 fileName
                 Text(
-                    text = entry.fileName,
+                    text = entry.title.ifBlank { entry.fileName },
                     style = if (compact) {
                         MaterialTheme.typography.labelMedium
                     } else {
@@ -1131,7 +1234,8 @@ private fun VaultGridCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = vaultMeta(entry, compact = true),
+                    // 网格卡只显示时长（与本地网格同一规则）
+                    text = vaultMeta(entry, withSize = false),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -1179,16 +1283,20 @@ private fun VaultListRow(
                 onLongClickLabel = "更多操作",
                 role = Role.Button,
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = ListRowVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(width = 132.dp, height = 76.dp)) {
-            VaultArtwork(entry = entry, iconSize = 26.dp, radius = 14.dp)
+        Box(Modifier.size(width = ListRowThumbWidth, height = ListRowThumbHeight)) {
+            // 占位图标跟着图位一起放大（132×76 配 32dp；原来图位是 112×63、配 26dp）
+            VaultArtwork(entry = entry, iconSize = 32.dp, radius = 14.dp)
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
         }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            // 用 title 而不是 fileName：本地列表显示的也是 title（不含扩展名）。
+            // 原来这里直接放 fileName，同一部片子在保险箱里多一段 `.mp4`，
+            // 与用户要求的「与本地保持一致」不符。
             Text(
-                text = entry.fileName,
+                text = entry.title.ifBlank { entry.fileName },
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1262,23 +1370,25 @@ private fun VaultArtwork(
  * "30.2 KB · …"，等于什么都没说 —— 与本地页宫格保持一致：只留时长
  * （没有时长才退回大小），列表行空间足够，才把三段都写全。
  */
-private fun vaultMeta(entry: VaultEntry, compact: Boolean = false): String {
-    val duration = if (entry.durationMs > 0L) Formats.formatDuration(entry.durationMs) else ""
-    if (compact) {
-        return when {
-            duration.isNotBlank() -> duration
-            entry.sizeBytes > 0L -> Formats.formatSize(entry.sizeBytes)
-            else -> ""
-        }
-    }
-    return buildString {
-        if (duration.isNotBlank()) append(duration)
-        if (entry.sizeBytes > 0L) {
-            if (isNotEmpty()) append(" · ")
-            append(Formats.formatSize(entry.sizeBytes))
-        }
+/**
+ * 保险箱卡片副标题：**与本地视频完全一致**（时长 · 大小）。
+ *
+ * 2026-12-15 用户要求「回收站和保险箱中视频显示信息跟本地保持一致，无论是网格
+ * 还是列表，信息顺序也一样」。原来这里多挂了「· MM-dd」的加入日期，
+ * 导致同一屏里保险箱卡比本地卡多一项、顺序也不一致。
+ *
+ * 加入日期（现称「隐藏时间」）是**详情**层面的信息，不进列表副标题 ——
+ * 与本地列表不显示日期、只在详情里看修改时间的设计保持一致。
+ * 原来的 [compact] 参数（卡片只留时长）一并去掉：两种布局现在用同一份字符串，
+ * 网格与列表不会再出现同一部片子信息不同的情况。
+ */
+private fun vaultMeta(entry: VaultEntry, withSize: Boolean = true): String = buildString {
+    if (entry.durationMs > 0L) append(Formats.formatDuration(entry.durationMs))
+    // **网格卡片不带大小**，与本地网格完全一致（`videoMeta(withSize = false)`）：
+    // 窄卡一行放不下「时长 · 大小」，会被省略号切碎，本地早就因此只留时长。
+    if (withSize && entry.sizeBytes > 0L) {
         if (isNotEmpty()) append(" · ")
-        append(SimpleDateFormat("MM-dd", Locale.getDefault()).format(Date(entry.addedAt)))
+        append(Formats.formatSize(entry.sizeBytes))
     }
 }
 
@@ -1318,16 +1428,23 @@ private fun VaultInfoDialog(entry: VaultEntry, onDismiss: () -> Unit) {
                     else "未知",
                 )
                 InfoRow("大小", Formats.formatSize(entry.sizeBytes))
-                // 保险箱与本地 / 网络详情不同：这里保留「加入时间」，因为它说的是
-                // **什么时候移进保险箱**，是用户在这款应用里做过的一个动作，有实际意义，
-                // 与媒体库那个「收录时间」不是一回事。文件时间则统一只给「修改时间」。
+                // 保险箱与本地 / 网络详情不同：这里保留一个「移入动作」的时间戳，
+                // 它说的是**什么时候把这条移进保险箱**，是用户在本应用里做过的操作，
+                // 与媒体库那个「收录时间」不是一回事。文件时间统一只给「修改时间」。
+                //
+                // 措辞按 2026-12-15 用户要求：这个字段叫「隐藏时间」而不是「加入时间」——
+                // 用户执行的动作用的就是「隐藏」（本地按钮即此名，见项目约定），
+                // 叫「加入」是同一动作的两种叫法，读起来像两个不同的事。
                 if (entry.originalModified > 0L) {
                     InfoRow("修改时间", Formats.formatDateTime(entry.originalModified))
                 }
-                InfoRow("加入时间", added)
+                InfoRow("隐藏时间", added)
+                // 「状态」这个名字容易被读成「可用/损坏」，而这里表达的其实是
+                // **文件是怎么存的**（明文隐藏 还是 密文加密）。改为「保存方式」，
+                // 取值也同步简化为「隐藏 / 加密」（原「已隐藏 / 已加密」）。
                 InfoRow(
-                    "状态",
-                    if (Graph.vault.isPlainStored(entry)) "已隐藏" else "已加密",
+                    "保存方式",
+                    if (Graph.vault.isPlainStored(entry)) "隐藏" else "加密",
                 )
             }
         },

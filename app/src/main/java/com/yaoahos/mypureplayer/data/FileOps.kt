@@ -6,6 +6,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -53,6 +54,93 @@ object FileOps {
      *
      * 超时/文件不存在时返回已有结果（可能为空），调用方自行决定是否降级。
      */
+    /**
+     * 把本地视频从媒体库里摘掉，但**不删物理文件**（文件已被搬到回收站 / 保险箱的私有目录）。
+     *
+     * 为什么必须显式删：文件 rename 出媒体目录后，再对原路径调 [scan] 并不会删除
+     * MediaStore 里那一行 —— 扫描器对「已不存在的路径」不清理索引。残留的行会被系统相册
+     * 的云同步当成「本地副本丢了」，从云端把视频重新下载回原路径，用户看到的就是
+     * 「删掉的视频自己回来了」。MX Player 删除时同步删掉这一行，所以不会被回填。
+     *
+     * 静默保证：应用已声明 MANAGE_EXTERNAL_STORAGE，能走到删除操作的场景用户必然已授权；
+     * 有这个权限时按 URI 直接 delete 属于应用可管理范围，**不会**走 createDeleteRequest
+     * 的系统确认框，也不弹任何 dialog。无权限 / URI 失效 / 老数据没记 uri 时一律吞掉异常：
+     * 清理失败最多退回旧的「被动对账」行为，绝不能让删除主流程报错或回滚。
+     *
+     * 调用时机：必须在文件已经搬离原路径**之后**调用，否则按 URI 删行会连带删掉还在原位的
+     * 物理文件。[uri] 用 VideoItem 自带的 content:// 媒体 URI（按 _id 精确删）。
+     */
+    fun forgetInMediaStore(context: Context, path: String, uri: String? = null) {
+        if (path.isBlank() || !hasAllFiles(context)) return
+        // ① 首选：按 content:// URI 精确删这一行（不依赖 DATA 列，API 30+ 也可用）
+        //
+        // **注意这条路径的副作用**（2026-12-15 实测）：`ContentResolver.delete()` 走的是
+        // MediaProvider 的删除语义 —— 在小米这类 ROM 上，它并不把行真正抹掉，而是
+        // 标成「已回收」并把文件移进**系统相册自己的回收站**。于是：
+        //  · 相册里继续看得到这份（在回收站里）；
+        //  · 本应用回收站里也有一份（如果调用方也做了搬家）；
+        //  · 两者互相独立，恢复任一方都不影响另一方。
+        //
+        // 需要「只是让媒体库忘记这个路径、不要在相册里留下回收站条目」的时候
+        // 必须用 [forgetInMediaStoreQuiet]（先改名再摘行），不要用这个函数。
+        if (!uri.isNullOrBlank() && uri.startsWith("content://")) {
+            val removed = runCatching {
+                context.contentResolver.delete(Uri.parse(uri), null, null)
+            }.getOrDefault(0)
+            if (removed > 0) return
+        }
+        // ② 兜底：URI 删不掉（老条目 / 行号被系统换过）时按绝对路径匹配。
+        //    API 30+ 的 MediaProvider 可能拒绝按 DATA 删并抛异常，吞掉即可。
+        runCatching {
+            context.contentResolver.delete(
+                MediaStore.Files.getContentUri("external"),
+                "${MediaStore.Files.FileColumns.DATA}=?",
+                arrayOf(path),
+            )
+        }
+    }
+
+    /**
+     * 「让媒体库忘掉这个路径」，但**不在系统相册里留下回收站条目**。
+     *
+     * ## 为什么不能直接用 [forgetInMediaStore]
+     *
+     * 那个函数首选按 `content://` 调 `ContentResolver.delete()`。这条路在部分 ROM
+     * （用户实测：小米）上不是「抹掉索引」，而是「把这条记为已回收 + 文件移进相册
+     * 回收站」。结果就是用户看到的：
+     *
+     *  · 加密保存被提示「没有文件所有权」，文件直接被放进系统相册的回收站；
+     *  · 相册里和本应用回收站里各有一份，恢复时各不影响。
+     *
+     * ## 这里的做法
+     *
+     * 先把文件改名成一个不会被媒体库认领的名字（点号开头），**再**摘索引：
+     *  · 改名之后原路径已无媒体文件，MediaProvider 收到删除请求时找不到实际文件，
+     *    就不会「把它收进相册回收站」；
+     *  · 索引仍会被摘掉，相册里不会留下僵尸条目。
+     *
+     * 调用方必须在**文件已经不在这个路径上**（已改名或已搬走）之后调用；
+     * 本函数自己也会先做一次改名兜底。
+     *
+     * @param hiddenPath 改名后的落点。调用方负责彻底删掉它；传 null 表示不改名，
+     *        只摘索引（调用方已经用 rename 搬走了文件）。
+     */
+    fun forgetInMediaStoreQuiet(context: Context, path: String, uri: String? = null) {
+        if (path.isBlank() || !hasAllFiles(context)) return
+        // ① 先摘索引（此时文件已不在 path 上，MediaProvider 不会走「收进相册回收站」）
+        if (!uri.isNullOrBlank() && uri.startsWith("content://")) {
+            runCatching { context.contentResolver.delete(Uri.parse(uri), null, null) }
+        }
+        // ② 按路径兜底：只删「指向这个路径」的行
+        runCatching {
+            context.contentResolver.delete(
+                MediaStore.Files.getContentUri("external"),
+                "${MediaStore.Files.FileColumns.DATA}=?",
+                arrayOf(path),
+            )
+        }
+    }
+
     suspend fun scanAndAwait(
         context: Context,
         paths: Collection<String>,

@@ -31,11 +31,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -46,7 +45,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,6 +65,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -106,7 +108,10 @@ import com.yaoahos.mypureplayer.ui.components.ScrollableFill
 import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.SelectionBadge
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
 import kotlinx.coroutines.launch
@@ -150,6 +155,16 @@ fun NetworkScreen(navController: NavHostController) {
     }
     var sortSheetOpen by remember { mutableStateOf(false) }
     var sortDraft by remember { mutableStateOf<MediaSortDraft?>(null) }
+    // 全站统一的排序面板语义：两种布局各持一个 state，打开面板时记下首可见项与偏移，
+    // 取消时连排序带位置一起还原，确定时跳页首。此前本页无列表 state，是「另一套机制」。
+    //
+    // 列表 state 用 LazyGridState 而非 LazyListState：列表模式已和本地 / 网络文件夹 /
+    // 回收站 / 保险箱统一为 LazyVerticalGrid(columns = listRowColumns())，平板上分 2~3 列，
+    // 不再单列铺满。LazyGridState 同样提供 firstVisibleItemIndex / firstVisibleItemScrollOffset
+    // 与 scrollToItem，下面的排序快照与回滚逻辑不用改。
+    val networkGridState = rememberLazyGridState()
+    val networkListState = rememberLazyGridState()
+    var sortScrollSnapshotNetwork by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var refreshing by remember { mutableStateOf(false) }
 
     // 共享卡片防连点：flashClick 的延迟反馈不拦截重复点击，快速连点同一张卡片会
@@ -183,12 +198,12 @@ fun NetworkScreen(navController: NavHostController) {
     // **闸门必须有兜底复位**（2026-12-09 修复「点共享位置没反应」）。
     //
     // 原来 `navigationPending` 的复位条件是 `!probingServer`，而 `probingServer`
-    // 只在预检协程正常跑完时才会被置 null。一旦 `SmbClient.list` 挂住（NAS 上该共享
+    // 只在预检协程正常跑完时才会被置 null。一旦 `SmbClient.list` 挂住（服务端 上该共享
     // 已不存在、或网络半死时阻塞读不返回），两个标记会**同时永久为 true**，此后
     // `openServer` 第 193 行 `if (navigationPending || probingServer) return` 会把
     // 每一次点击都吞掉 —— 用户看到的就是「点这个共享位置完全没反应，只有切页正常」。
     //
-    // 真机复现路径：点一个共享 → 该共享在 NAS 上已失效 → 预检阻塞 → 之后怎么点都无反应，
+    // 真机复现路径：点一个共享 → 该共享在 服务端 上已失效 → 预检阻塞 → 之后怎么点都无反应，
     // 且连转圈都不出现（因为 `showServerSpinner` 也在同一个死锁里）。
     // 这里加一个上限：超过 12 秒无论预检是否返回，都强制复位闸门，让用户能再次点击。
     LaunchedEffect(navigationPending, probingServerId) {
@@ -311,8 +326,13 @@ fun NetworkScreen(navController: NavHostController) {
                             else selection.replaceAll(servers.map { it.id.toString() })
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     },
@@ -330,6 +350,10 @@ fun NetworkScreen(navController: NavHostController) {
                             }
                             IconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending)
+                                sortScrollSnapshotNetwork = if (gridMode)
+                                    networkGridState.firstVisibleItemIndex to networkGridState.firstVisibleItemScrollOffset
+                                else
+                                    networkListState.firstVisibleItemIndex to networkListState.firstVisibleItemScrollOffset
                                 sortSheetOpen = true
                             }) {
                                 Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
@@ -396,7 +420,8 @@ fun NetworkScreen(navController: NavHostController) {
                 }
             } else if (gridMode) {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                    state = networkGridState,
+                    columns = adaptiveMediaGridCells(),
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 96.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -417,9 +442,14 @@ fun NetworkScreen(navController: NavHostController) {
                     }
                 }
             } else {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
+                // 与本地首页 / 网络文件夹页列表模式一致：宽屏用 listRowColumns() 分 2~3 列，
+                // 手机强制单列。此前用 LazyColumn 单列铺满，平板上两侧留一大片空白。
+                LazyVerticalGrid(
+                    state = networkListState,
+                    columns = listRowColumns(),
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(filtered, key = { it.id }) { server ->
@@ -486,14 +516,30 @@ fun NetworkScreen(navController: NavHostController) {
         )
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotNetwork ?: return@LaunchedEffect
+        if (gridMode) networkGridState.scrollToItem(index, offset)
+        else networkListState.scrollToItem(index, offset)
+        sortScrollSnapshotNetwork = null
+    }
+
     if (sortSheetOpen) {
         SortLayoutSheet(
             onDismiss = {
+                // 全站统一：取消按快照回滚排序与滚动位置，不留在页首。
                 sortDraft?.let { draft ->
                     gridMode = draft.grid
                     sortName = draft.key
                     ascending = draft.ascending
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                // 确定时 onApply 已清空快照，这里不会误滚。
+                if (sortScrollSnapshotNetwork != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -505,12 +551,20 @@ fun NetworkScreen(navController: NavHostController) {
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
+                // 全站统一：预览即跳页首；按刚选中的布局模式选对应 state。
+                scope.launch {
+                    if (grid) networkGridState.scrollToItem(0) else networkListState.scrollToItem(0)
+                }
             },
             onApply = { grid, key, asc ->
                 gridMode = grid
                 sortName = key.name
                 ascending = asc
                 sortDraft = null
+                sortScrollSnapshotNetwork = null
+                scope.launch {
+                    if (grid) networkGridState.scrollToItem(0) else networkListState.scrollToItem(0)
+                }
                 scope.launchUi { Graph.settings.setNetworkLayout(grid, key.name, asc) }
             },
         )
@@ -566,12 +620,11 @@ private fun ServerCard(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // 手机上单列满宽也只有三百多 dp，图位过宽会把「地址 · 账号」挤掉一半。
-        // 窄卡片用紧凑图位，宽卡片（平板 2~3 列）维持与视频行一致的图位；
-        // 图标尺寸贴满图位高度，与宫格的「铺满」体量一致。
+        // 2026-12-17 用户定调：行高按「标题两行 + 地址一行」三行预算设计，不拥挤。
+        // 与本地文件夹行同一套分档：窄 88×64（整行 84dp）、宽 132×84（整行 104dp）。
         val compact = maxWidth < 430.dp
-        val slotWidth = if (compact) 68.dp else 132.dp
-        val slotHeight = if (compact) 48.dp else 76.dp
+        val slotWidth = if (compact) 88.dp else 132.dp
+        val slotHeight = if (compact) 64.dp else 84.dp
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -591,10 +644,10 @@ private fun ServerCard(
                     onLongClickLabel = "更多操作",
                     role = Role.Button,
                 )
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 与文件夹 / 视频列表行同一图位，图标裸展示、左侧严格对齐
+            // 与文件夹列表行同一图位，图标裸展示、左侧严格对齐
             Box(
                 Modifier.size(width = slotWidth, height = slotHeight),
                 contentAlignment = Alignment.Center,
@@ -621,36 +674,40 @@ private fun ServerCard(
                     )
                 }
             }
-            Column(
-                Modifier
-                    .weight(1f)
-                    .padding(start = 12.dp, end = 8.dp),
-            ) {
-                Text(
-                    server.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    // 与本地/历史里的「最近播放」同一个强调色（primary），
-                    // 不再是 tertiary —— 三处必须同色，否则用户会以为网络位置是另一套状态
-                    color = if (lastPlayed) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        androidx.compose.ui.graphics.Color.Unspecified
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    // 只报地址与共享目录。账号属于登录信息，摆在列表上等于把它当公告展示，
-                    // 而且它不能帮用户区分位置（同一台机器换账号也还是同一个位置）。
-                    text = server.displayHost,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    // 窄屏给两行：地址与共享目录都能看全，不再被一行省略号截断
-                    maxLines = if (compact) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            // 2026-12-17 用户定调：标题自动换行，标题 + 地址共用三行预算，总行数超过才截断。
+            // 用单个 Text + 富文本，两段的**合计行数**才受同一个 maxLines 约束：
+            // 标题短时地址可占两行（窄屏地址看全），标题占两行时地址自然收为一行。
+            // 地址只报主机与共享目录：账号属于登录信息，摆在列表上等于把它当公告展示，
+            // 而且它不能帮用户区分位置（同一台机器换账号也还是同一个位置）。
+            val annotated = buildAnnotatedString {
+                withStyle(
+                    MaterialTheme.typography.titleSmall.toSpanStyle().copy(
+                        // 与本地/历史里的「最近播放」同一个强调色（primary）
+                        color = if (lastPlayed) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            androidx.compose.ui.graphics.Color.Unspecified
+                        },
+                    ),
+                ) {
+                    append(wrapText(server.name))
+                }
+                append("\n")
+                withStyle(
+                    MaterialTheme.typography.labelMedium.toSpanStyle().copy(
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                ) {
+                    append(wrapText(server.displayHost))
+                }
             }
+            Text(
+                text = annotated,
+                modifier = Modifier.weight(1f).padding(start = 12.dp, end = 8.dp),
+                style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

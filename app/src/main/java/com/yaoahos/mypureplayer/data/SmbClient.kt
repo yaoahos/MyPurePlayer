@@ -7,6 +7,7 @@ import com.hierynomus.protocol.transport.TransportException
 import com.hierynomus.smbj.common.SMBRuntimeException
 import com.yaoahos.mypureplayer.core.Formats
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -83,7 +84,7 @@ object SmbClient {
     /**
      * 取连接并在失效时重建一次。
      *
-     * NAS 休眠、Wi-Fi 切换、路由器重启都会让已有 TCP 静默失效，smbj 抛
+     * 服务端 休眠、Wi-Fi 切换、路由器重启都会让已有 TCP 静默失效，smbj 抛
      * TransportException / SMBRuntimeException。这类失败重连一次通常就好了；
      * 而「路径不存在」「拒绝访问」这类业务错误重试没有意义，直接抛给上层翻译。
      */
@@ -123,7 +124,7 @@ object SmbClient {
             conn = null
         }
         if (conn == null || !conn.isAlive) {
-            // 缓存的连接可能已被 NAS 单方面断开（休眠唤醒、Wi-Fi 切换）。
+            // 缓存的连接可能已被服务端单方面断开（休眠唤醒、Wi-Fi 切换）。
             // 拿这种「死连接」去做读写，要等满读写超时（几十秒）才抛 TransportException，
             // 表现就是历史里点开视频转圈很久。取用时先探活，死的直接换一条。
             val stale = conn
@@ -193,7 +194,7 @@ object SmbClient {
             if (current is TransportException) return true
             // smbj 在共享/连接已关闭时抛的是普通 SMBRuntimeException，
             // 消息里带 connection / closed / transport。这类错误不是业务错误：
-            // 多见于另一线程刚重建连接、或 NAS 休眠后连接被回收，重建一次即可。
+            // 多见于另一线程刚重建连接、或服务端休眠后连接被回收，重建一次即可。
             val msg = current.message.orEmpty().lowercase()
             if (current is SMBRuntimeException &&
                 (msg.contains("connection") || msg.contains("not connected") ||
@@ -254,7 +255,7 @@ object SmbClient {
     /**
      * 只丢连接，[invalidate] 的轻量版。
      *
-     * 预检超时说明这条 TCP 很可能已经是半开的（Wi-Fi 切换、路由器重启、NAS 休眠后
+     * 预检超时说明这条 TCP 很可能已经是半开的（Wi-Fi 切换、路由器重启、服务端 休眠后
      * 对端不再应答，但本机 socket 状态还是 ESTABLISHED，`isAlive` 照样返回 true）。
      * 不清掉的话，下一次点击仍然会复用这条死连接，再等满一次超时 ——
      * 用户看到的是「切了 Wi-Fi 之后怎么点都打不开」，只能杀掉应用才恢复。
@@ -279,7 +280,7 @@ object SmbClient {
         }
         connectionGeneration.clear()
         // 目录缓存也一起清：换了网络之后，同一路径下的可读内容可能完全不同
-        // （公司 Wi-Fi 与家里 NAS 撞了同一个 IP 时尤其明显）。
+        // （公司 Wi-Fi 与家里服务端撞了同一个 IP 时尤其明显）。
         dirCache.clear()
     }
 
@@ -328,7 +329,7 @@ object SmbClient {
                 val name = fi.fileName?.trimEnd('/')?.trim() ?: return@mapNotNull null
                 if (name.isEmpty() || name == "." || name == "..") return@mapNotNull null
                 val isDir = fi.isDirectoryEntry()
-                // 群晖/威联通/Windows 的系统目录（#recycle、@eaDir、$RECYCLE.BIN 等）
+                // 常见服务端的系统目录（#recycle、@eaDir、$RECYCLE.BIN 等）
                 // 不是用户的媒体目录：混在列表里既排在前面误触，点进去又是空的或几十万条
                 // 回收站条目，会被当成「反复进入同一个目录」。直接不进列表。
                 if (isDir && isSystemDir(name)) return@mapNotNull null
@@ -417,7 +418,7 @@ object SmbClient {
      * 带时限的 [existsNow]：超过 [timeoutMs] 一律当「判断不了」放行。
      *
      * 这一步站在起播的关键路径上。网络正常时它就是一次 QUERY_INFO（个位数毫秒），
-     * 但连接半死不活时（NAS 休眠、Wi-Fi 漫游）一次读写可能等满 60 秒——
+     * 但连接半死不活时（服务端 休眠、Wi-Fi 漫游）一次读写可能等满 60 秒——
      * 那比「删掉的文件还能播」难受得多。所以宁可放过一个幽灵文件，
      * 也不能让正常视频卡在起播页。
      */
@@ -451,7 +452,7 @@ object SmbClient {
     }
 
     /**
-     * 共享里的系统/回收站目录，逐个按 NAS 厂商与 Windows 的实际名字匹配。
+     * 共享里的系统/回收站目录，逐个按 服务端 厂商与 Windows 的实际名字匹配。
      *
      * 名字统一小写比较；`#recycle` 在每个共享根目录都有一份，而且里面往往还能再看到
      * 上一层的影子条目，用户点开一次后返回列表它会再次排在最前面（以 # 开头按字典序最前），
@@ -460,9 +461,9 @@ object SmbClient {
      */
     private fun isSystemDir(name: String): Boolean {
         val n = name.trim().lowercase()
-        // 各家 NAS 的系统目录清一色用 # / @ / . 开头：
-        // 群晖 #recycle、#recycle.20240101、#snapshot、@eaDir、@Recently-Snapshot，
-        // 威联通 @Recycle，Windows $RECYCLE.BIN、System Volume Information。
+        // 各家服务端的系统目录清一色用 # / @ / . 开头：
+        // #recycle、#recycle.20240101、#snapshot、@eaDir、@Recently-Snapshot，
+        // 以及 @Recycle、$RECYCLE.BIN、System Volume Information。
         // 按前缀直接排除，比逐个枚举更完整（新增版本目录也不用再改代码）。
         if (n.isEmpty() || n.startsWith("#") || n.startsWith("@") || n.startsWith(".")) return true
         if (n.startsWith("${'$'}")) return true
@@ -695,12 +696,71 @@ object SmbClient {
      * **12 → 20 秒**（2026-12-10 全链路复查）。
      * 12 秒是按「一次最多 8MB」定的（实测同网段 8.5MB 约 1 秒）。
      * 但片段的读取量后来变成了 4~80MB（为了让一个片段跨过 4K 长 GOP）：
-     * 32MB 在 10~20MB/s 下要 2~3 秒，但 NAS 刚唤醒、机械盘寻道、
+     * 32MB 在 10~20MB/s 下要 2~3 秒，但 服务端 刚唤醒、机械盘寻道、
      * 或 Wi-Fi 抖一下就可能到 8~12 秒 —— 正好卡在原来那条线上，
      * 结果是「读了一半被看门狗驱逐」，上层只看到 IOException，
      * 表现跟「读不动」一样。放到 20 秒既给足余量，仍小于外层 30 秒。
      */
     private const val READ_WATCHDOG_MS = 20_000L
+
+    /**
+     * 缩略图预览读的全局带宽闸门（2026-12-17 用户实测诉求）。
+     *
+     * 真机对照：mx 每次网络请求 ≤5MB/s 出图依然顺畅；本应用多路并发最高冲到 ~50MB/s，
+     * 反而把列目录 / 首帧 / 抽帧挤在一条 SMB 会话里互相排队、超时重试，出图更慢且进目录卡。
+     * 根因不是带宽不够，而是瞬时洪峰让控制面请求（列目录）排在十几个大块读后面。
+     *
+     * 这里对**预览读**（[readRange]，仅缩略图抽帧/探测使用，播放走独立的 SmbDataSource，
+     * 不受限）做令牌桶限速：
+     *  - 稳态 7.5MB/s（2026-12-17 从 5MB/s 上调 50%，用户授权上限）：仍远低于此前打满
+     *    链路的 50MB/s 洪峰，列目录 / 首帧的控制面请求不会被大块读淹没；单张 21MB
+     *    片段约 2.8s（原 4.2s），提速约三分之一，且在看门狗预算内；
+     *  - 允许 [PREVIEW_BURST_BYTES] 的突发，让首屏前几张的小探测（256KB）毫秒级通过，
+     *    不被前面排队的额度卡住；突发保持 2MB 不变，避免首屏突发过大重新挤占控制面；
+     *  - 按本次请求的读长度预扣令牌（不是实际读到的字节），命中内存/缓存不进
+     *    [readRange]，自然不占额度。
+     *
+     * 等待放在 [readRange] 入口、拿句柄锁与起看门狗之前 —— ① delay 是挂起函数，持
+     * ReentrantLock 期间挂起可能换线程恢复，非持有线程 unlock 会抛异常；② 让看门狗
+     * 只计量真实 IO 阻塞，不被限速等待占用预算。令牌按本次读长度预扣，多路并发共享，
+     * 7.5MB/s 下单个片段 21MB 约 2.8s，远小于 [READ_WATCHDOG_MS] 的 20s，安全。
+     */
+    private const val PREVIEW_RATE_BYTES_PER_SEC = 7L * 1024 * 1024 + 512L * 1024
+    private const val PREVIEW_BURST_BYTES = 2L * 1024 * 1024
+
+    /** 令牌桶状态：单调消耗、按墙钟补充，全局共享一条 SMB 会话的预览带宽 */
+    private val previewRateLock = Any()
+    private var previewTokens = PREVIEW_BURST_BYTES.toDouble()
+    private var previewLastRefillNs = System.nanoTime()
+
+    /**
+     * 按本次请求的读长度预扣令牌，返回需要额外等待的毫秒数（0 表示无需等待）。
+     *
+     * 调用方在 [readRange] 入口、拿句柄锁之前 `delay(waitMs)`，等待期间协程挂起、不占线程；
+     * 令牌按所有预览读的总吞吐补充，天然把多路并发的总带宽压在 [PREVIEW_RATE_BYTES_PER_SEC]。
+     */
+    private fun chargePreviewBandwidth(bytes: Int): Long {
+        if (bytes <= 0) return 0L
+        return synchronized(previewRateLock) {
+            val now = System.nanoTime()
+            val elapsedSec = (now - previewLastRefillNs) / 1_000_000_000.0
+            previewLastRefillNs = now
+            previewTokens = minOf(
+                PREVIEW_BURST_BYTES.toDouble(),
+                previewTokens + elapsedSec * PREVIEW_RATE_BYTES_PER_SEC,
+            )
+            if (previewTokens >= bytes) {
+                previewTokens -= bytes
+                0L
+            } else {
+                // 令牌不够：把欠款折算成等待时间，令牌扣到 0。
+                // 用负余额记账，后续补充会先还债，避免多路并发各自以为「可以立即读」。
+                val deficit = bytes - previewTokens
+                previewTokens = 0.0
+                maxOf(1L, (deficit * 1000.0 / PREVIEW_RATE_BYTES_PER_SEC).toLong())
+            }
+        }
+    }
 
     /**
      * 等同一句柄读锁的最长时间（毫秒）。
@@ -872,6 +932,13 @@ object SmbClient {
         length: Int,
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (length <= 0) return@withContext null
+        // 全局带宽闸门（7.5MB/s + 2MB 突发）：按本次读长度预扣令牌。
+        // 必须放在拿句柄锁、起看门狗之前 —— ① delay 是挂起函数，若持 ReentrantLock
+        // 期间挂起，恢复时可能换到别的线程，非持有线程 unlock 会抛异常；② 让看门狗
+        // 只计量真实 IO 阻塞，不被限速等待占用预算。多路并发各自预扣，令牌池按
+        // 7.5MB/s 补充，天然把总吞吐压在 7.5MB/s，避免 50MB/s 洪峰挤占列目录/首帧。
+        val waitMs = chargePreviewBandwidth(length)
+        if (waitMs > 0) delay(waitMs)
         val key = previewHandleKey(server, url)
         val handle = try {
             acquirePreviewHandle(server, url)
@@ -976,6 +1043,17 @@ object SmbClient {
      * 只读取文件头部，用于网络视频抽帧。
      * 抽帧只需要片头几秒的画面，读固定长度（默认 3MB）比让解码器一路 seek 便宜得多。
      */
+    /**
+     * 主动中断某条预览读（重置缩略图时先取消旧任务）。
+     *
+     * 旧自动任务可能正阻塞在同一条句柄的 `read()` 上，只取消协程打不断阻塞读；
+     * 强制驱逐并关闭句柄能让它立刻抛异常退出、及时归还顺序闸槽位，
+     * 否则手动重置会排在旧任务后面空等十几秒，旧结果还可能回写覆盖新图。
+     */
+    fun abortPreviewRead(server: SmbServer, url: String) {
+        evictPreviewHandle(previewHandleKey(server, url), force = true)
+    }
+
     suspend fun readHead(server: SmbServer, url: String, maxBytes: Int): ByteArray? =
         readRange(server, url, 0L, maxBytes)
 }

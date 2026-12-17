@@ -18,6 +18,7 @@ import android.Manifest
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -53,9 +54,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -145,8 +146,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.PlatformTextStyle
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,6 +173,7 @@ import com.yaoahos.mypureplayer.data.PlayerUiState
 import com.yaoahos.mypureplayer.ui.components.Alerts
 import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.GlassIconButton
+import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.glassPressable
 import com.yaoahos.mypureplayer.ui.components.roundedBitmap
 import java.io.File
@@ -226,6 +226,50 @@ private val BarActionIcon = 22.dp
  * 顶栏与底栏的首尾按钮落在同一条竖线上。
  */
 private val BarSideInset = 8.dp
+/**
+ * 时间/进度条这一行贴到屏幕边缘的留白。
+ *
+ * **与 [TimeBarGap] 取同值**（2026-12-16 用户要求「时间与进度条之间再近一点，
+ * 时间与屏幕边缘再远一点，使得两者之间的空隙正好相等」）。
+ *
+ * 空隙相等的前提是两列宽度贴合文字（不设固定列宽、列内不留多余空间），
+ * 这样「时间到进度条」恒等于 TimeBarGap、「时间到屏幕边缘」恒等于本值，
+ * 两段永远相等，且与读数长短无关。
+ */
+private val TimeRowInset = 4.dp
+/**
+ * 进度条行与下方按钮行之间的垂直间距。
+ *
+ * 用户反馈（2026-12-15）：进度条与底部控制栏之间留白太大。进度条行本身有 44dp
+ * 触摸热区（可视线条只有 6dp，上下各留约 19dp 空白），若再加行间距就是双重空白，
+ * 所以这里取 0，让两行直接贴住；留白只由触摸热区提供。
+ */
+private val TimeBarToControlGap = 0.dp
+/**
+ * 进度条与两侧时间之间的空隙。
+ *
+ * 与 [TimeRowInset] 同值，两者共同保证左右两段空隙相等。
+ */
+private val TimeBarGap = 4.dp
+
+/**
+ * 进度条两侧时间列的固定宽度（左右同值）。
+ *
+ * **这是「切换时间时进度条不收缩」与「两处空隙相等」能同时成立的组合**：
+ *
+ * 1. 列宽固定 ⇒ 轨道两端的像素位置恒定，切换「剩余」时进度条一点都不动；
+ * 2. 文字在列内**居中** ⇒ 列内余白平均分到左右两侧，
+ *    于是「时间到进度条」与「时间到屏幕边缘」两段恒等：
+ *        空隙 = TimeRowInset + (列宽 - 文字宽)/2
+ *    左右两段同式，必然相等，且与读数长短无关。
+ *    （之前用「文字靠进度条一侧对齐」时，余白全堆在外侧，
+ *     导致离边缘 17~36dp 乱飘，那才是空隙看起来不一致的原因。）
+ *
+ * 50dp 的取法：12sp 下最宽读数「-1:02:15」约 49.7dp，刚好容得下；
+ * 再小会挤字，再大则常态读数（12:34，33.4dp）的两侧余白过大、显得空。
+ */
+private val TimeColumnWidth = 50.dp
+
 
 /** 手动旋转方向；null 表示按视频比例自动决定，按钮只在横屏 / 竖屏之间切换 */
 private enum class RotationMode { LANDSCAPE, PORTRAIT }
@@ -280,10 +324,52 @@ private fun PlayerActionButton(
 ) {
     val tint = if (active) playerGlass().accent else Color.White
     PlayerIconButton(onClick = onClick, modifier = Modifier.size(BarActionSize)) {
-        val glyph = action.glyph
-        if (glyph != null) {
-            // 「AB」用字本身当图标：比再借一个环形箭头清楚，一眼就是「区间循环」
-            ActionGlyph(glyph, tint, BarGlyphStyle)
+        if (action == PlayerAction.AB) {
+            // **A-B 用字母本身，跟 VLC 一致**（2026-12-16 用户要求：
+            // 「用 AB 字形图标，这样与其它图标尺寸也能保持一致」）。
+            //
+            // Material 里没有一个语义正确又好看的 A-B 图标：Abc 是小写「abc」，
+            // 会被读成「文本/字体」；Segment、CompareArrows、SwapHoriz、SyncAlt
+            // 表达的是区间或换向，看着像裁剪、镜像；Repeat 那一组又已被播放顺序占用。
+            // VLC 的做法就是直接显示字母（首次点击 A 亮、再次点击 B 亮），
+            // 这里照做：用 Text 在同一个图标格里画「AB」。
+            //
+            // **字号要大得多**（2026-12-16 用户反馈「还是太小了」）。
+            //
+            // 之前按「与 Material 图标占格比例相当」定成 13sp，但那是算错了：
+            // fontSize 描述的是整个 em 框，大写字母的帽高只有约 0.72em，
+            // 13sp 落到屏幕上只有 9.4dp 高，而 Material 图标在同样的格里
+            // 图形高约 16dp —— 视觉上自然只有图标的一半，显得又小又细。
+            //
+            // 现在按「帽高接近图标」反推：要 ~14dp 帽高需 fontSize ≈ 19sp，
+            // 但两个大写字母并排的宽度会用掉 26dp+，超出 22dp 图标格。
+            // 取 16sp：帽高 11.5dp、宽约 23.7dp。
+            // 宽度会略微超过 22dp 图标格，这没关系 ——
+            // 外层是 44dp 的按钮，容器用 fillMaxSize 不裁切，
+            // 稍微出格反而与两侧 24dp 的 Material 图标更等重。
+            // 字号不再往上加：17sp 起「AB」会逼近按钮内边距，视觉上挤到相邻按钮。
+            //
+            // **字重用 SemiBold 而不是 Bold**（2026-12-16 用户反馈「线条有点太粗了，稍微细一点」）：
+            // 同字号下 Bold 的笔画比 Material 图标的 2dp 描边粗一档，
+            // 放在一排细线条图标中间显得糊；SemiBold 的笔画宽度刚好与之相当。
+            //
+            // **字号 16sp → 18sp**（同日后续反馈「细了之后需要放大才能保持尺寸跟其它图标一样」）：
+            // 字重变细后视觉重量随之变轻，只能靠加大字号补回来。
+            // 18sp 的帽高约 13dp、宽约 25.9dp —— 44dp 按钮去掉约 8dp 内边距后
+            // 可用约 28dp，这个宽度留有余量；19sp 起（宽 27.4dp）就会顶到内边距。
+            //
+            // 同时**去掉 22dp 的尺寸限制**（用 fillMaxSize 而不是 size）：
+            // 文字在 44dp 按钮内居中，不会被图标格裁切，也不会撑大按钮。
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "AB",
+                    color = tint,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.sp,
+                    maxLines = 1,
+                )
+            }
         } else {
             Icon(
                 imageVector = action.iconFor(state),
@@ -295,41 +381,6 @@ private fun PlayerActionButton(
     }
 }
 
-/**
- * 用字符当图标的按钮字形（目前只有「AB」）。
- *
- * 关键是**字号/行高要与同一行里的文字同一套规格**：大写字形只占行框的上半段，
- * 若给它单独定一个字号，行框高度和 ascender 都跟旁边的标题不一样，居中之后基线就会
- * 差出好几个像素（实测差 9px，肉眼一眼看出「AB 与文字不平齐」）。
- * 所以这里不自己挑字号，由调用方把该行的文字样式传进来，只关掉字体自带的行内留白。
- */
-@Composable
-private fun ActionGlyph(text: String, color: Color, style: TextStyle) {
-    Text(
-        text,
-        color = color,
-        style = style.copy(platformStyle = PlatformTextStyle(includeFontPadding = false)),
-        maxLines = 1,
-        // 图标格只有 18dp，而两个 14sp 的字母略宽于 18dp：按约束量会被截成「A」。
-        // 放开宽度约束让它按自然尺寸排版，居中落在格子里（多出来的不到 1dp，看不出来）。
-        modifier = Modifier.wrapContentWidth(unbounded = true),
-    )
-}
-
-// 面板行里的字形：与行标题同一套 bodyMedium，只把字重提一档 —— 基线才会和中文标题齐平
-private val GlyphStyle: TextStyle
-    @Composable get() = MaterialTheme.typography.bodyMedium.copy(
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.sp,
-    )
-
-// 上下控制栏里没有相邻文字，只看与图标的观感：比面板里略大一点，字重同档
-private val BarGlyphStyle: TextStyle
-    @Composable get() = MaterialTheme.typography.labelLarge.copy(
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.sp,
-    )
 
 /**
  * 「更多」面板里一行的标题：带上当前取值，让人不用点进去就知道现在是什么状态。
@@ -481,7 +532,7 @@ private fun BarEditorSection(
             Text(
                 title,
                 style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 color = glass.accent,
             )
             Spacer(Modifier.width(8.dp))
@@ -512,10 +563,17 @@ private fun BarEditorSection(
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-                    val glyph = action.glyph
-                    if (glyph != null) {
-                        ActionGlyph(glyph, glass.onGlassSecondary, GlyphStyle)
+                Box(Modifier.requiredWidth(18.dp), contentAlignment = Alignment.Center) {
+                    // AB 与其它两处一致，用字母而不是矢量图标（原因见 PlayerAction.iconFor）
+                    if (action == PlayerAction.AB) {
+                        Text(
+                            text = "AB",
+                            color = glass.onGlassSecondary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.sp,
+                            maxLines = 1,
+                        )
                     } else {
                         Icon(
                             action.iconFor(state),
@@ -592,8 +650,11 @@ private fun MoreActionRow(
     active: Boolean,
     dragging: Boolean,
     onClick: () -> Unit,
-    glyph: String? = null,
     subtitle: String? = null,
+    // **AB 这一行不走 ImageVector**（2026-12-16）：
+    // Material 没有语义正确的 A-B 图标（Abc 是小写 abc，会被读成文本/字体），
+    // 因此改成像 VLC 那样直接显示字母。这里传字母，非空时优先于 icon 渲染。
+    iconText: String? = null,
 ) {
     val glass = playerGlass()
     val contentColor = if (active) glass.accent else glass.onGlass
@@ -617,10 +678,22 @@ private fun MoreActionRow(
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 图标格固定 18dp 宽：换成「AB」两个字时也不会把后面的标题推偏
-        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-            if (glyph != null) {
-                ActionGlyph(glyph, contentColor, GlyphStyle)
+        // 图标格固定 18dp 宽：所有动作的共同左边界，标题不会因为某个图标偏宽而错位
+        Box(Modifier.requiredWidth(18.dp), contentAlignment = Alignment.Center) {
+            if (iconText != null) {
+                // 字母型图标（只有 AB 用）。
+                // 字号 13sp：18dp 格内两个大写字母的实际上限（宽约 19.2dp，略出格）。
+                // 再小会明显小于周围图标 —— 「太小了」就是这么来的
+                // （12sp 时帽高只占格的 48%，而图标约占 70%）。
+                // 允许略出格：外层是行内 Box，不会被裁切，视觉重量才与图标接近。
+                Text(
+                    text = iconText,
+                    color = contentColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.sp,
+                    maxLines = 1,
+                )
             } else {
                 Icon(
                     icon,
@@ -744,6 +817,29 @@ fun PlayerScreen(navController: NavHostController) {
         }
         Alerts.error(err, Alerts.Title.PLAYBACK)
     }
+    // **解码方式被自动切换 / 手动切换被拒 → 顶部轻提示**（2026-12-13）。
+    //
+    // 这不是错误，是「换了个方式播」或「不让你切」，所以走 Notice 顶部卡，
+    // 不走 Alerts 居中弹窗（后者语义是「操作被阻断/失败」）。
+    // 用 key 只认 note 内容：同一条只提示一次，重建播放器不会重复弹。
+    LaunchedEffect(state.decodeFallbackNote, state.error) {
+        val note = state.decodeFallbackNote
+        if (note.isBlank()) return@LaunchedEffect
+        // **播放失败时不要再弹解码提示**（2026-12-13 用户报「切换解码方式时
+        // 解码提示与打不开提示会重叠」）。
+        //
+        // 两个提示的宿主不同（Notice 是顶部卡、Alerts 是居中弹窗），
+        // 同时出现时顶部卡会压在弹窗上沿，看起来像两张叠在一起。
+        // 有 error 时用户最需要知道的是「打不开」，解码方式这件事往后放：
+        // 清掉这条 note，等错误处理完（下次起播）自然不会再提示。
+        if (state.error != null) {
+            Playback.clearDecodeFallbackNote()
+            return@LaunchedEffect
+        }
+        Notice.info(note)
+        Playback.clearDecodeFallbackNote()
+    }
+
     // currentEverPlayed / playedIds 保留：其它逻辑（如错误态是否显示重试）仍可能用到。
 
     val audioManager = remember(context) {
@@ -934,9 +1030,65 @@ fun PlayerScreen(navController: NavHostController) {
             else configuration.screenWidthDp > configuration.screenHeightDp
         }
     }
+    /**
+     * **控制栏布局专用的朝向**：直接取窗口实际朝向，不用推算出的 [landscape]。
+     *
+     * 用户反馈（2026-12-15，第三次）：「控制栏重叠问题没有解决」。
+     *
+     * 前两次都错在同一个点上：拿 [landscape]（按视频比例 / 手动旋转目标**提前**算出）
+     * 去摆控制栏。旋转过程中窗口还没转完，控制栏却已经按目标朝向排好了 ——
+     * 播放组被摆到"横屏该在的中间"，而此时窗口仍是竖屏、宽度只有一半，
+     * 摆动后的播放组正好压在工具按钮上，就是用户看到的重叠。
+     *
+     * 加多少时间窗都没用：问题不是"显示得太早"，而是**布局依据本身超前于窗口**。
+     *
+     * 这里另给一个只给控制栏用的朝向量，直接读 [configuration]：
+     * 窗口是竖的它就按竖屏排，窗口转过来它才按横屏排。它与系统旋转动画同一时刻变化，
+     * 因此在任何一帧里，控制栏的布局都与容器尺寸一致，物理上不可能重叠。
+     *
+     * 内容区（画面、侧边面板）继续用 [landscape]：那里提前按目标朝向布版是对的，
+     * 能让第一帧就是正确比例，避免"先竖一屏再转横"。
+     */
+    // **窗口实际朝向**（与系统旋转动画同一时刻变化），控制栏布局只用它
+    val windowOrientationIsLandscape =
+        configuration.screenWidthDp > configuration.screenHeightDp
+    val barLandscape = windowOrientationIsLandscape
     // 竖屏时「默认布局」会收起一部分动作（后台播放、解码、比例、小窗）。
     // 用户自己排过序之后这个开关不参与计算 —— 尊重用户显式的选择。
     val portraitDefault = !landscape
+    /**
+     * 竖屏下上下两栏**按钮总数**的统一上限（含顶栏那个「更多」）。
+     *
+     * 用户原话（2026-12-15）：「顶部底部按钮数量相同是包括了更多按钮，
+     * 所以不用去除底部按钮」。即：
+     * - 顶栏显示的是 `平铺动作 + 1（更多）`，那个「更多」也是栏上一个实实在在的按钮，
+     *   必须计入数量；
+     * - 底栏没有自己的「更多」（溢出统一进口那个），显示的是 `平铺动作` 本身。
+     *
+     * 所以两边要相等的是**可见按钮的个数**：
+     *   顶栏动作数 + 1  ==  底栏动作数
+     *
+     * 上一版的错误：把「顶栏动作数」和「底栏动作数」直接拉平，于是顶栏视觉上永远比
+     * 底栏多一个「更多」；为了迁就这一点又把底栏动作砍掉一个 ——
+     * 用户要的恰恰是**不要砍底栏**。
+     *
+     * 现在按上面的等式反推：底栏能放几个由宽度决定；顶栏则最多放
+     * `底栏数量 - 1` 个动作（剩下的自动进「更多」，那个「更多」正好补齐差值）。
+     */
+    val portraitBarCap: Int = run {
+        val w = configuration.screenWidthDp
+        val bar = (w - 2 * 8).dp  // 两侧 BarSideInset
+        // 底栏：播放组实际占用（含播放键 padding）+ 两侧安全间距，能放几个动作
+        val playBtn = if (w < 500) 48.dp else 52.dp
+        val playGroupReal = 48.dp + 4.dp + playBtn + 8.dp + 4.dp + 48.dp
+        val bottomSlots = ((bar - playGroupReal - 8.dp) / (BarActionSize + 2.dp)).toInt()
+        // 顶栏：返回 44 + 标题 84 + 「更多」44 之后，还能放几个动作
+        val topSlots = ((bar - BarActionSize * 2 - 84.dp) / (BarActionSize + 2.dp)).toInt()
+        // 两栏按钮总数取小：底栏受宽度限制更紧，所以以 bottomSlots 为准。
+        // 顶栏最多平铺 bottomSlots - 1 个（第 bottomSlots 个由「更多」占位），
+        // 但不能超过它自身宽度允许的 topSlots。
+        minOf(bottomSlots, topSlots + 1).coerceAtLeast(1)
+    }
     var scrubbing by remember { mutableStateOf<Float?>(null) }
     // 时间码显示口径：默认已播时长，点一下切成「剩余」
     var showRemaining by remember { mutableStateOf(false) }
@@ -1040,8 +1192,14 @@ fun PlayerScreen(navController: NavHostController) {
     }
 
     fun switchDecode(hardware: Boolean) {
-        if (state.hardwareDecode != hardware) Playback.toggleHardwareDecode()
-        seekHint = if (hardware) "已切换为硬件解码" else "已切换为软件解码"
+        if (state.hardwareDecode != hardware) {
+            // **不在点击瞬间弹「已切换成功」**（2026-12-14 用户感知统一）。
+            // 切换到底成不成，要等解码器真正出首帧（成功）或报错回退（失败）才知道。
+            // Playback 统一通过 decodeFallbackNote 弹两种结果文案：
+            //   成功「已切换为 X 解码」/ 失败「X 解码切换失败」。
+            // 当前文件 748 行那段 LaunchedEffect 会把 decodeFallbackNote 转成顶部卡。
+            Playback.toggleHardwareDecode()
+        }
     }
 
     fun cycleScale() {
@@ -1127,6 +1285,7 @@ fun PlayerScreen(navController: NavHostController) {
         PlayerAction.MIRROR -> state.mirrored
         else -> false
     }
+
 
     /**
      * 编辑面板的落盘入口：三栏一起写，避免先后到达导致中间态丢条目。
@@ -1241,23 +1400,22 @@ fun PlayerScreen(navController: NavHostController) {
         if (pipActive) return@LaunchedEffect
         val requested = when (rotationMode) {
             null -> when {
-                // 横屏视频允许 180° 翻转（USER_LANDSCAPE）：跟随用户的方向偏好，
-                // 自动旋转开着时等同感应翻转，关着（方向锁定）时直接用锁定值。
-                // 不用 SENSOR_LANDSCAPE：它无视方向锁，手机稍微倾斜就会被判成反向横屏、
-                // 随姿态稳定再翻回正向 —— 用户看到的是「方向不对、转了两次」。
-                // 系统自动旋转关闭时，USER_LANDSCAPE 会跟随系统锁定值（竖屏），
-                // 横屏视频就转不过去。改为按系统开关决定：关着用 LANDSCAPE 强制横屏。
-                // 竖屏视频走下面的 PORTRAIT 分支，不受影响。
+                // 横屏视频是否跟随设备翻转 180°（2026-12-15 修正：设置开了却不生效）。
+                //
+                // **原来的判断依赖系统自动旋转开关**：
+                //   if (landscapeFlip && autoRotate) USER_LANDSCAPE else LANDSCAPE
+                // 系统开关关掉时（大量用户常年锁着自动旋转）就永远走 LANDSCAPE ——
+                // 强制横屏、画面钉死在一个方向，App 里那个「横屏时允许翻转」开关
+                // 开了也完全没反应。用户在 App 内显式开的选项，不该被系统开关否决。
+                //
+                // 改为 `SENSOR_LANDSCAPE`：它只允许横屏的两个方向（不会翻成竖屏），
+                // 并跟随重力在正向/反向之间切换，正是这个开关的含义。
+                // 至于「倾斜会被误判成反向」——那是 `FULL_SENSOR` 才会有的问题，
+                // SENSOR_LANDSCAPE 限定在横向姿态内，稳定得多。
+                // 关掉开关时仍用 LANDSCAPE：钉死正向，躺床上看不会倒过来。
                 orientedWidth > orientedHeight -> {
-                    val autoRotate = runCatching {
-                        android.provider.Settings.System.getInt(
-                            context.contentResolver,
-                            android.provider.Settings.System.ACCELEROMETER_ROTATION,
-                            0,
-                        ) != 0
-                    }.getOrDefault(false)
-                    if (appSettings.landscapeFlip && autoRotate) {
-                        ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
+                    if (appSettings.landscapeFlip) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                     }
@@ -1453,6 +1611,21 @@ fun PlayerScreen(navController: NavHostController) {
         if (controlsVisible && state.playing && !locked) {
             delay(CONTROLS_AUTO_HIDE_MS)
             controlsVisible = false
+        }
+    }
+    // **播放结束 / 暂停时自动展开控制栏**（2026-12-15 用户要求：
+    // 「播完暂停时应该自动展开控制栏而不是隐藏」）。
+    //
+    // 原来只有「播放中且显示 → 超时隐藏」这一条单向规则：
+    // 播完时 `state.playing` 变 false，计时器停了，但控制栏**不会自己回来** ——
+    // 它在播放中被自动隐藏过，播完就停在这个隐藏状态，用户看着画面结束却没有任何
+    // 可点的控件，必须手动点一下屏幕才唤出。对「播完了」这个需要用户做决定的时刻，
+    // 这是最不该隐藏的时候：他要选下一集、要重播、要退出。
+    //
+    // 所以补一条反向规则：一旦不在播放（播完、暂停、出错），只要没有手动收起，就展开。
+    LaunchedEffect(state.playing, state.ended, locked) {
+        if (!state.playing && !locked && !modalOpen) {
+            controlsVisible = true
         }
     }
 
@@ -1981,7 +2154,26 @@ fun PlayerScreen(navController: NavHostController) {
                 // 间距与排布里的 2dp horizontalArrangement 对齐，否则最后一位会被挤出屏幕
                 val fit = ((maxWidth - BarActionSize * 2 - 84.dp) / (BarActionSize + 2.dp))
                     .toInt().coerceAtLeast(0)
-                val visibleActions = topActions.take(fit)
+                // 竖屏：两栏**可见按钮总数**对齐（见 portraitBarCap）。
+                // 顶栏这一行除了动作还要摆「更多」，所以动作只能放 cap-1 个 ——
+                // 加上「更多」正好等于底栏的 cap 个。上一版把动作数直接拉平，
+                // 结果顶栏视觉上永远比底栏多一个「更多」，还把底栏动作砍掉一个，
+                // 用户明确说了「不要去除底部按钮」。
+                // 横屏两栏都宽裕，按各自实际宽度。
+                val cap = if (portraitDefault) {
+                    minOf(fit, (portraitBarCap - 1).coerceAtLeast(0))
+                } else {
+                    fit
+                }
+                // **竖屏唯一的一处特殊处理**：把字幕与音轨从平铺里摘掉，让它落进「更多」。
+                // 除此之外一律按原始逻辑走 —— 顺序原样保留
+                // （2026-12-15 用户明确：只让隐藏顶栏字幕，其它不用动）。
+                val list = if (portraitDefault) {
+                    topActions.filter { it != PlayerAction.SUBTITLE }
+                } else {
+                    topActions
+                }
+                val visibleActions = list.take(cap)
                 // 同值写入会被 Snapshot 跳过，不会引起额外重组
                 SideEffect { shownTopActions = visibleActions }
                 Row(
@@ -2078,7 +2270,7 @@ fun PlayerScreen(navController: NavHostController) {
                 Brush.verticalGradient(
                     listOf(
                         Color.Transparent,
-                        Color.Black.copy(alpha = if (landscape) 0.80f else 0.72f),
+                        Color.Black.copy(alpha = if (barLandscape) 0.80f else 0.72f),
                     ),
                 ),
             )
@@ -2091,39 +2283,57 @@ fun PlayerScreen(navController: NavHostController) {
                     // 系统栏刚从"可见"切成"隐藏"，inset 会从导航栏高度跳到 0，
                     // 于是控制条整体下沉一截 —— 用户看到的就是「底部进度条会下沉一下」。
                     // 这里改成固定安全底距，位置一次算定，不随系统栏显隐跳动。
-                    // 与顶栏同一个刘海避让 + 同一档左右内边距：两栏的首尾按钮
-                    // 才会落在同一条竖线上（用户反馈的就是右边对不齐）
-                    .displayCutoutPadding()
+                    //
+                    // **左右内缩拆到各自的行走**（2026-12-15 用户要求）：
+                    // 时间/进度这一行要贴到屏幕边缘，按钮行要留住 8dp 与顶栏对齐，
+                    // 两行诉求不同，不能再共用一个 padding。
                     .padding(
-                        start = BarSideInset,
-                        end = BarSideInset,
-                        top = if (landscape) 2.dp else 8.dp,
-                        // 手势条一般 16dp 上下，这里留出安全距，既不压手势区也不会离底边太远
-                        bottom = if (landscape) 10.dp else 14.dp,
+                        // 顶部内边距 8dp：整行（时间 + 轨道 + 圆点）一起下移，
+                        // 这是「进度条往下一点」的实现方式 —— 只动内部对齐会让
+                        // 轨道和圆点错开（上一版就是这么坏的），整行下移则保持整体。
+                        top = 8.dp,
+                        // 控制条贴到屏幕底边（2026-12-15 用户反馈「离底部还有空隙」）。
+                        // 按钮本身在 56dp 行内垂直居中，最下缘仍留一截可点区域，
+                        // 不会把触摸目标直接压在手势条上。
+                        bottom = 0.dp,
                     ),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // ------------------------------------------------ 时间 + 进度条
+                // 这一行不参与刘海避让：两种朝向都用 TimeRowInset 贴边，
+                // 左侧「已播」与右侧「总时长」在屏幕上的左右留白才一样宽。
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = TimeRowInset),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
                         // 左侧固定显示已播时长。切换成「剩余」的开关移到右侧总时长上：
                         // 这两个读数本来就在一起，点右边换口径比点左边更顺手
                         Formats.formatDuration(shownPosition),
                         color = Color.White,
-                        // 固定最小宽度：1:02:15 这样的时长比 0:00 宽，不占位就会把
-                        // 进度条挤窄再弹回，读起来像"时长显示不全"
-                        modifier = Modifier.widthIn(min = 52.dp),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Start,
-                        style = if (landscape) {
+                        // 固定列宽 + **文字居中**：列内余白平分到两侧，
+                        // 两段空隙因此恒等（见 [TimeColumnWidth] 的推导）；
+                        // 列宽固定则切换「剩余」时进度条一点都不动。
+                        modifier = Modifier.width(TimeColumnWidth),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        style = if (barLandscape) {
                             MaterialTheme.typography.labelSmall
                         } else {
                             MaterialTheme.typography.labelMedium
                         },
                     )
                     BoxWithConstraints(
-                        // 触摸热区 44dp，可视线条仍然只有 6dp。
-                        // 原来 32dp：轨道本身 6dp，手指要精确落在它上下十几个像素里才接得住，
-                        // 落在旁边就会被判成"单击画面"把控制条收起。加高后上下各多 6dp，
-                        // 视觉比例没变（Canvas 与圆点都在 Box 内居中），点击效率明显提高。
-                        Modifier.weight(1f).height(44.dp).padding(horizontal = 8.dp),
+                        // 时间、轨道、圆点必须在同一条水平线上（2026-12-15 用户反馈：
+                        // 「进度条与两端时间还有显示圆点是一个整体」）。
+                        // 上一版把 contentAlignment 改成 BottomCenter 让轨道贴底，
+                        // 而圆点仍垂直居中 —— 那个悬在轨道上方的白点就是这么来的。
+                        // 现在改回 Center：三者共用同一条中线，也与两侧时间对齐。
+                        // 「往下一点」由外层整行统一下移实现，相对关系不变。
+                        Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .padding(horizontal = TimeBarGap),
                         contentAlignment = Alignment.Center,
                     ) {
                         // 轨道与进度自己画，不再用 LinearProgressIndicator。
@@ -2199,13 +2409,14 @@ fun PlayerScreen(navController: NavHostController) {
                         },
                         color = if (durationReady) Color.White else Color.White.copy(alpha = 0.6f),
                         modifier = Modifier
-                            .widthIn(min = 52.dp)
+                            // 与左列同一套规则：固定列宽 + 文字居中，两段空隙恒等。
+                            .width(TimeColumnWidth)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                             ) { if (durationReady) showRemaining = !showRemaining },
-                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                        style = if (landscape) {
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        style = if (barLandscape) {
                             MaterialTheme.typography.labelSmall
                         } else {
                             MaterialTheme.typography.labelMedium
@@ -2213,20 +2424,31 @@ fun PlayerScreen(navController: NavHostController) {
                     )
                 }
 
-                // 播放控制与右下角工具放在同一行；±10s 已移除，进度拖动即可定位
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                // ------------------------------------------------ 播放控制 + 工具
+                // 行高从 56dp 收到 52dp（2026-12-15 用户反馈「进度条与底部控制栏之间
+                // 留白太多」）：按钮本身是 48/52dp，56dp 行在上下又各多出 2~4dp，
+                // 叠加进度条行原先 44dp 的余量就是一大段空。52dp 时与最高的播放键齐平，
+                // 按钮仍完整可点，整条控制栏也贴近屏幕底边。
+                //
+                // **结构已还原为改动前的原始设计**（2026-12-15 用户明确要求）：
+                // 竖屏播放组靠左（与顶栏返回键、标题同一起点），横屏播放组居中；
+                // 工具组贴右端，右端留 BarSideInset，与顶栏「更多」右端严格对齐 ——
+                // 上一版自作主张改成「居中 + 左右两段分包」是错的，已撤回。
+                //
+                // 右端内缩必须显式加在这一行：控制栏外层已经去掉了左右 padding
+                // （时间行要贴屏幕边缘），不加就贴到物理右边缘，横屏时最右侧
+                // 那块就成了「凭空多出来的空白」且与顶栏错位。
+                BoxWithConstraints(
+                    Modifier.fillMaxWidth().padding(end = BarSideInset, start = BarSideInset),
+                ) {
                     val narrow = maxWidth < 500.dp
                     // Box 内部拿不到 BoxWithConstraints 的隐式接收者，先在这里取好
                     val barWidth = maxWidth
-                    // 播放控制一律靠左，和顶栏（返回 + 标题也从左边起）对齐。
-                    // 之前只有横屏居中、竖屏靠左，两条控制条的内容起点一左一中，
-                    // 加上右侧内边距也不一样，整屏看着就是歪的（用户反馈「布局不对称」）。
                     Box(Modifier.fillMaxWidth().height(56.dp)) {
                         Row(
-                            // 横屏居中、竖屏左起。
-                            // 横屏左右两侧各有一组工具，播放控制落在正中读起来最稳；
-                            // 竖屏控制条窄，居中和左右工具挤在一起，仍靠左与顶栏对齐。
-                            Modifier.align(if (landscape) Alignment.Center else Alignment.CenterStart),
+                            // 横屏居中、竖屏左起：横屏左右原本各有一组工具，播放控制落在正中
+                            // 读起来最稳；竖屏控制条窄，居中会和右侧工具挤在一起，仍靠左。
+                            Modifier.align(if (barLandscape) Alignment.Center else Alignment.CenterStart),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlayerIconButton(
@@ -2243,8 +2465,6 @@ fun PlayerScreen(navController: NavHostController) {
                             }
                             PlayerIconButton(
                                 onClick = { Playback.togglePlay() },
-                                // 圆形底在玻璃控制条上看起来像一圈阴影，去掉后与上一个/下一个统一为纯图标；
-                                // 按压反馈仍由 GlassIconButton 的圆形淡片提供。
                                 modifier = Modifier
                                     .padding(horizontal = 4.dp)
                                     .size(if (narrow) 48.dp else 52.dp),
@@ -2278,22 +2498,49 @@ fun PlayerScreen(navController: NavHostController) {
                         }
 
                         // 右下角工具：与顶栏同一套按钮尺寸，也同一套「可配置 + 按宽度自动收起」。
-                        // 左侧播放控制固定占约 156dp（48 + 4 + 52 + 4 + 48），剩下的是工具区。
-                        // 下栏不再有自己的「更多」：被挤出去的动作统一进上栏那个「更多」，
-                        // 入口只有一个，找起来不用先想「刚才那个按钮属于哪一栏」。
+                        // 下栏不再有自己的「更多」：被挤出去的动作统一进上栏那个「更多」。
                         val bottomActions = remember(appSettings.playerBottomActions, portraitDefault) {
                             PlayerAction.parse(appSettings.playerBottomActions, BarSlot.BOTTOM, portraitDefault)
                         }
-                        val bottomFit = ((barWidth - 156.dp) / (BarActionSize + 2.dp))
+                        // 播放组**实际**占用（2026-12-15 修正：以前只扣 156dp，漏算了播放键
+                        // 自身的 horizontal padding(4dp)×2）。
+                        // 上一个 48 + 间距 4 + 播放键(48/52 + padding 8) + 间距 4 + 下一个 48。
+                        val playGroupReal = 48.dp + 4.dp +
+                            (if (narrow) 48.dp else 52.dp) + 8.dp + 4.dp + 48.dp
+                        // **避让策略**（2026-12-15 用户明确要求，之前根本没做避让）：
+                        // 工具按钮先占播放组右侧；右侧排满后**继续往左排**，
+                        // 用上播放组左侧那一段（竖屏播放组贴左，左段为 0；横屏居中，左右都有）；
+                        // 两侧都排满才把剩下的送进顶栏「更多」。
+                        // 这样按钮再多也不会压到播放组，而是「先向左让，再进更多」。
+                        val rightSpace = (if (barLandscape) {
+                            // 横屏：播放组居中，右段 = 半宽 - 半个播放组
+                            (barWidth - playGroupReal) / 2f
+                        } else {
+                            // 竖屏：播放组贴左，右段 = 全宽 - 播放组
+                            barWidth - playGroupReal
+                        }).coerceAtLeast(0.dp)
+                        val leftSpace = (if (barLandscape) {
+                            (barWidth - playGroupReal) / 2f
+                        } else {
+                            0.dp
+                        }).coerceAtLeast(0.dp)
+                        // 两段各能放几个（各留 8dp 与播放组隔开，避免视觉上贴在一起）
+                        val rightSlots = ((rightSpace - 8.dp) / (BarActionSize + 2.dp))
                             .toInt().coerceAtLeast(0)
+                        val leftSlots = ((leftSpace - 8.dp) / (BarActionSize + 2.dp))
+                            .toInt().coerceAtLeast(0)
+                        // 总数 = 右段 + 左段，而不是只看右段。
+                        val bottomFit = rightSlots + leftSlots
+                        // 竖屏两栏可见按钮总数对齐（见 portraitBarCap）：底栏就是 cap 个。
+                        val fitCap = if (portraitDefault) minOf(bottomFit, portraitBarCap) else bottomFit
                         // 宽度不够时按顺序截断，但「旋转屏幕」必须留在栏上。
                         //
                         // 竖屏控制条比横屏窄一大截（左右还要让给播放/进度），
                         // 按顺序取前 N 个时排在末尾的旋转最容易被挤出去 ——
                         // 而竖屏恰恰是最需要它的场景（视频是横的、手机是竖的）。
                         // 所以截断后如果旋转掉出去了，就用它顶掉当前最靠后的那一个。
-                        val visibleBottom = remember(bottomActions, bottomFit) {
-                            val slots = bottomFit.coerceAtLeast(if (bottomActions.isEmpty()) 0 else 1)
+                        val visibleBottom = remember(bottomActions, fitCap) {
+                            val slots = fitCap.coerceAtLeast(if (bottomActions.isEmpty()) 0 else 1)
                             val fitted = bottomActions.take(slots).toMutableList()
                             val rotate = PlayerAction.ROTATE
                             if (fitted.isNotEmpty() &&
@@ -2304,18 +2551,50 @@ fun PlayerScreen(navController: NavHostController) {
                             fitted.toList()
                         }
                         SideEffect { shownBottomActions = visibleBottom }
+                        // 工具按钮分两段渲染（2026-12-15 用户要求「先避让到最左侧，
+                        // 再避让到更多」）：
+                        // - rightActions 贴右端，紧接播放组右侧；
+                        // - 右侧放不下的部分转到 leftActions，贴屏幕左端（横屏播放组居中时
+                        //   左侧本来就有一段空位，正好用上）；
+                        // - 还放不下的已经不在 visibleBottom 里，自动落进顶栏「更多」。
+                        // 两段之间不会互相覆盖：界面上播放组居左/居中，两段各自贴边，
+                        // 中间隔着播放组，不可能重叠。
+                        val rightActions = remember(visibleBottom, rightSlots) {
+                            visibleBottom.take(rightSlots)
+                        }
+                        val leftActions = remember(visibleBottom, rightSlots, leftSlots) {
+                            visibleBottom.drop(rightSlots).take(leftSlots)
+                        }
+                        // 右段：贴右端（与顶栏「更多」右端对齐）
                         Row(
                             Modifier.align(Alignment.CenterEnd),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            visibleBottom.forEach { action ->
+                            rightActions.forEach { action ->
                                 PlayerActionButton(
                                     action = action,
                                     state = state,
                                     active = actionActive(action),
                                     onClick = { performAction(action) },
                                 )
+                            }
+                        }
+                        // 左段：贴左端，出现在播放组左侧
+                        if (leftActions.isNotEmpty()) {
+                            Row(
+                                Modifier.align(Alignment.CenterStart),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                leftActions.forEach { action ->
+                                    PlayerActionButton(
+                                        action = action,
+                                        state = state,
+                                        active = actionActive(action),
+                                        onClick = { performAction(action) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -2377,7 +2656,8 @@ fun PlayerScreen(navController: NavHostController) {
         ) { action, dragging ->
             MoreActionRow(
                 icon = action.iconFor(state),
-                glyph = action.glyph,
+                // AB 用字母显示（与 VLC 一致），其余仍用矢量图标
+                iconText = if (action == PlayerAction.AB) "AB" else null,
                 title = actionRowTitle(action, state, abRange, landscape),
                 active = actionActive(action),
                 dragging = dragging,
@@ -2784,6 +3064,7 @@ fun PlayerScreen(navController: NavHostController) {
         item = state.item,
         landscape = landscape,
         dynamicRange = state.dynamicRange,
+        videoDecode = state.videoDecode,
         audioOutput = state.audioOutput,
         onDismiss = { showInfo = false },
     )
@@ -2840,13 +3121,14 @@ private fun PlayerInfoSheet(
     item: VideoItem?,
     landscape: Boolean,
     dynamicRange: String,
+    videoDecode: String,
     audioOutput: String,
     onDismiss: () -> Unit,
 ) {
     // 横竖屏统一右侧滑入，不再一处底部面板、一处右侧侧栏
     PlayerSidePanel(visible = visible, landscape = landscape, onDismiss = onDismiss) {
         // 滑出动画还在播时 item 依然是这一条，内容不会先变空再滑走。
-        item?.let { InfoSheetBody(it, dynamicRange, audioOutput, onDismiss) }
+        item?.let { InfoSheetBody(it, dynamicRange, videoDecode, audioOutput, onDismiss) }
     }
 }
 
@@ -2854,6 +3136,7 @@ private fun PlayerInfoSheet(
 private fun InfoSheetBody(
     item: VideoItem,
     dynamicRange: String,
+    videoDecode: String,
     audioOutput: String,
     onDismiss: () -> Unit,
 ) {
@@ -2870,8 +3153,14 @@ private fun InfoSheetBody(
         if (it > 0L) it else item.durationMs
     }
     val streamUrl = safeStreamUrl(item)
-    // 本地视频展示的是设备上的文件路径，不该叫「串流地址」
-    val addressLabel = if (item.source == MediaSource.LOCAL) "文件地址" else "串流地址"
+    // 本地视频展示的是设备上的文件路径，不该叫「串流地址」；
+    // SMB 是网络共享文件、不是「串流」功能里可添加的地址（串流只收 http/https/rtsp/rtsps），
+    // 叫「串流地址」会让用户以为可以把这条 smb:// 填进串流列表。
+    val addressLabel = when (item.source) {
+        MediaSource.LOCAL -> "文件地址"
+        MediaSource.SMB -> "共享地址"
+        MediaSource.STREAM -> "串流地址"
+    }
     val sourceText = when (item.source) {
         MediaSource.LOCAL -> "本地文件"
         MediaSource.SMB -> "网络共享 (SMB)"
@@ -2903,6 +3192,8 @@ private fun InfoSheetBody(
         // 动态范围与声音输出方式来自实时解析出的 Format，不是列表项缓存：
         // 起播后才会有值，解析不出来时整行不显示，不猜 SDR。
         if (dynamicRange.isNotBlank()) InfoItem("画面", dynamicRange)
+        // 写实际解码路径（硬件解码 / 软件解码），不只写用户选的偏好。
+        if (videoDecode.isNotBlank()) InfoItem("视频解码", videoDecode)
         if (audioOutput.isNotBlank()) InfoItem("声音", audioOutput)
 
         Spacer(Modifier.height(18.dp))
@@ -3483,7 +3774,7 @@ private fun TrackSheet(
 private fun SubtitleSectionLabel(text: String) {
     Text(
         text,
-        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
         color = playerGlass().onGlass,
         // 与 SheetRow 文字对齐：外层 12dp + 这里 4dp = 16dp（见 SheetRow 的注释）
         modifier = Modifier.padding(start = 4.dp),
@@ -3501,7 +3792,7 @@ private fun SubtitleSectionLabel(text: String) {
 private fun SubtitleRowLabel(text: String) {
     Text(
         text,
-        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
         // 行首标签**不跟随置灰**：它说明这一行调的是什么，置灰的只有右边不可点的选项。
         // 标签一起压暗，整块会读成「这一节都不存在」，用户反而找不到自己在哪一行。
         color = playerGlass().onGlass,
@@ -3969,7 +4260,7 @@ private fun QueueSheet(
                             item.title,
                             style = MaterialTheme.typography.bodyMedium,
                             color = tint,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             maxLines = if (titleExpanded) 8 else 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.pointerInput(item.id) {

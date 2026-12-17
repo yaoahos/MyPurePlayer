@@ -7,6 +7,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.PageMotion
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.flashClick
 import com.yaoahos.mypureplayer.ui.components.PullRefreshBox
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -36,7 +38,8 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -109,7 +112,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
-import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridMinSize
+import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
+import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -154,6 +159,13 @@ fun HistoryScreen(navController: NavHostController) {
     // 打开面板时的快照（排列 + 排序键 + 方向）；取消 / 遮罩 / 返回键按它回滚。
     // 缺了这一步就会出现「没点确定也生效了」——预览改的是真状态，不回滚就等于保存。
     var sortDraft by remember { mutableStateOf<Triple<Boolean, SortKey, Boolean>?>(null) }
+    // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与本地/网络/回收站/保险箱同语义）。
+    // 宫格与列表是两种容器，各自一个状态，按当前模式复位。
+    val historyGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
+    val historyListState = remember { androidx.compose.foundation.lazy.LazyListState() }
+    // 回顶只在确定时做（2026-12-17）：面板预览会实时改排序值，
+    // 隐式回顶会让取消丢掉打开面板前的位置。
+    var sortScrollSnapshotHistory by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val selectedEntries = remember(history, selection.ids) {
         history.filter { selection.contains(it.id.toString()) }
     }
@@ -172,6 +184,18 @@ fun HistoryScreen(navController: NavHostController) {
             SortKey.SIZE -> compareBy { it.sizeBytes }
         }
         filtered.sortedWith(if (historyAscending) by else by.reversed())
+    }
+
+    // **按列表顺序注册缩略图排队序号**（2026-12-14）。
+    //
+    // 与网络浏览页同一套机制（详见 SmbBrowserScreen 里的长注释）：卡片走
+    // LaunchedEffect 启动，其先后与列表顺序无关；必须在这里、在子项组合之前
+    // 按 index 登记，出图才会「从上到下一张张来」。
+    //
+    // 历史记录一屏也常有十几条网络条目，同样会抢同一条 SMB 连接，
+    // 不登记就又会乱序 + 叠超时。
+    remember(shown) {
+        Thumbnails.registerQueueOrder(shown.map { it.toStub() })
     }
 
     BackHandler(enabled = selection.active) { selection.exit() }
@@ -194,6 +218,23 @@ fun HistoryScreen(navController: NavHostController) {
         // 那个端口随进程消失，这类记录永远出不了缩略图、也定位不到目录。
         // 现在直连 smb://，所以按文件名去同名 SMB 目录找回并就地改正。
         withContext(Dispatchers.IO) { repairLoopbackHistory() }
+        // **进页必须唤醒失败过的封面**（2026-12-11 补齐，与本地/SMB/播放列表一致）。
+        //
+        // 此前只有下拉刷新才调 allowRetry，于是「上一次没出图」的条目在历史页
+        // **永远不会被重新尝试**：失败结论与冷却一路续着，用户看到的就是
+        // 「历史记录里基本全是占位图，只有手动下拉一次才动」。这里对齐其它三页。
+        withContext(Dispatchers.IO) {
+            val stubs = Graph.history.history.value.map { it.toStub() }
+            runCatching { Thumbnails.allowRetry(context, stubs) }
+            Thumbnails.resumeRemoteThumbs()
+            // **历史页不做进页预热**（2026-12-16 用户定调）：
+            // 「历史记录和播放列表里出图也应该像目录中一样，滑到界面才加入出图队列，
+            // 否则历史记录达到几百上千时出图队列就太长了」。
+            // 这里只唤醒失败过的封面 / 恢复网络抽帧；真正出图仍由卡片滚到可见时
+            // 自己调 load()，按已登记序号入全局 FIFO，先见先得。
+            // 与之对照：SMB 目录页的条目数受单目录约束（一屏到几百），才做整目录预热；
+            // 历史页动辄上千，不能照搬。
+        }
     }
 
     // 页面停留期间也可能被别的应用删文件：每次切回本页都按 File.exists 对账一次。
@@ -232,8 +273,13 @@ fun HistoryScreen(navController: NavHostController) {
                             else selection.replaceAll(shown.map { it.id.toString() })
                         }) {
                             Icon(
-                                Icons.Rounded.SelectAll,
+                                // 全选/取消全选用不同图形（2026-12-12 用户要求）
+                                if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
                                 contentDescription = if (allSelected) "取消全选" else "全选",
+
+                                tint = if (allSelected) MaterialTheme.colorScheme.primary
+
+                                else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     } else if (history.isNotEmpty()) {
@@ -244,6 +290,12 @@ fun HistoryScreen(navController: NavHostController) {
                         IconButton(onClick = {
                             // 打开面板时记快照：点取消 / 点遮罩 / 返回键都要按它回滚
                             sortDraft = Triple(historyGrid, historySort, historyAscending)
+                            sortScrollSnapshotHistory = if (historyGrid)
+                                historyGridState.firstVisibleItemIndex to
+                                    historyGridState.firstVisibleItemScrollOffset
+                            else
+                                historyListState.firstVisibleItemIndex to
+                                    historyListState.firstVisibleItemScrollOffset
                             sortSheetOpen = true
                         }) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
@@ -282,7 +334,7 @@ fun HistoryScreen(navController: NavHostController) {
                         ) {
                             // 先**真查一遍**再决定谁能加入，不再只看目录缓存。
                             //
-                            // 真机问题：Wi-Fi 正常、在 NAS 上把文件删了、应用这边还没重新
+                            // 真机问题：Wi-Fi 正常、在 服务端 上把文件删了、应用这边还没重新
                             // 列过目录（缓存 5 分钟内仍有效）时，条目照样进播放列表，
                             // 且全程没有任何提示 —— 点开才发现没了。
                             // 现在按目录分组、每目录强制列一次（见 verifyBatch），
@@ -396,7 +448,8 @@ fun HistoryScreen(navController: NavHostController) {
                 // 卡片直接复用 VideoGridCard（历史条目转成 VideoItem 视图模型），
                 // 进度条传观看进度，与列表行显示的信息一致。
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = adaptiveMediaGridMinSize()),
+                    columns = adaptiveMediaGridCells(),
+                    state = historyGridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
@@ -432,6 +485,7 @@ fun HistoryScreen(navController: NavHostController) {
             } else {
                 LazyColumn(
                     Modifier.fillMaxSize(),
+                    state = historyListState,
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
@@ -480,6 +534,18 @@ fun HistoryScreen(navController: NavHostController) {
         MediaInfoDialog(item = item, onDismiss = { infoTarget = null })
     }
 
+    // 排序面板取消后还原滚动位置：必须等回滚的排序重组提交后再滚。
+    // 原来在 onDismiss 里直接 scrollToItem(index, offset)，那时列表还是预览的
+    // 新排序、回滚尚未生效，index 指向的是错的 item —— 就是"经常还原不准"的根因。
+    var sortRestoreToken by remember { mutableStateOf(0) }
+    LaunchedEffect(sortRestoreToken) {
+        if (sortRestoreToken == 0) return@LaunchedEffect
+        val (index, offset) = sortScrollSnapshotHistory ?: return@LaunchedEffect
+        if (historyGrid) historyGridState.scrollToItem(index, offset)
+        else historyListState.scrollToItem(index, offset)
+        sortScrollSnapshotHistory = null
+    }
+
     if (sortSheetOpen) {
         // 历史只有列表一种呈现方式，所以不显示「宫格/列表」那一节；
         // 面板本身与其它页共用，排序方式与升降序保持一致的四项。
@@ -493,6 +559,8 @@ fun HistoryScreen(navController: NavHostController) {
                     historySort = key
                     historyAscending = asc
                 }
+                // 只请求还原，真正滚动交给上面的 LaunchedEffect，待回滚重组后执行。
+                if (sortScrollSnapshotHistory != null) sortRestoreToken++
                 sortDraft = null
                 sortSheetOpen = false
             },
@@ -506,7 +574,11 @@ fun HistoryScreen(navController: NavHostController) {
                 historySort = key
                 historyAscending = asc
                 sortDraft = null
+                sortScrollSnapshotHistory = null
                 sortSheetOpen = false
+                scope.launch {
+                    if (grid) historyGridState.scrollToItem(0) else historyListState.scrollToItem(0)
+                }
                 scope.launchUi { Graph.settings.setHistoryLayout(grid, key.name, asc) }
             },
             // 预览：每次点选立刻重排列表，与其它页一致（确定之后才写回设置）。
@@ -514,6 +586,10 @@ fun HistoryScreen(navController: NavHostController) {
                 historyGrid = grid
                 historySort = key
                 historyAscending = asc
+                // 全站统一：预览即跳页首；取消时按 sortScrollSnapshotHistory 还原位置。
+                scope.launch {
+                    if (grid) historyGridState.scrollToItem(0) else historyListState.scrollToItem(0)
+                }
             },
         )
     }
@@ -588,7 +664,8 @@ private fun HistoryRow(
     val stub = remember(entry.id, entry.uri, entry.source) { entry.toStub() }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectPressedWithTap()
-    // 与回收站 / 保险箱 / 串流同一套：玻璃行卡 + 20dp 圆角 + 104×60 缩略图。
+    // 与本地 / 网络文件夹同一套：玻璃行卡 + 20dp 圆角 + 120×72 缩略图，
+    // 图位直接复用 ListRowThumbWidth/Height 常量，避免以后改文件夹时这里漏改。
     // 早先这里是「裸行」——没有卡片底，只有一条缩略图，切到隔壁页就像换了个 App。
     Row(
         modifier = Modifier
@@ -606,14 +683,15 @@ private fun HistoryRow(
             .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(width = 104.dp, height = 60.dp)) {
+        Box(Modifier.size(width = ListRowThumbWidth, height = ListRowThumbHeight)) {
             VideoThumb(stub, Modifier.fillMaxSize(), cornerRadius = PageMetrics.ThumbRadius)
             SelectionBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
         }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(
-                entry.title,
-                style = MaterialTheme.typography.titleSmall,
+                // 统一换行规则（见 TextWrap.kt）：铺满即换行，只禁止闭合标点落行首
+                text = wrapText(entry.title),
+                style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -715,15 +793,27 @@ private fun resume(
                 sortedVideos(folder, key, cfg.localAscending).ifEmpty { listOf(stub) }
             }
             MediaSource.SMB -> {
-                // 只用已缓存的同目录列表：cold 连接列目录可能要十几秒，不能堵在跳转前。
-                // 没缓存就单条播放这一集，进播放页后仍可从播放列表里看同目录队列。
+                // **无缓存也主动列一次目录**（2026-12-14 用户报「从历史播放，
+                // 第一次不加入同目录、第二次才加入」）。
+                //
+                // 原实现只读 cachedList：第一次点历史时目录缓存为空 → 单条播放；
+                // 那次播放/浏览填了缓存，第二次再点才有同目录 —— 用户看到的就是
+                // 「同一个历史条目，两次点开行为不一样」。
+                //
+                // 现在缓存没有就现列，但用 3 秒超时兜住：局域网正常列目录几百毫秒，
+                // 3 秒足够；真遇到冷连接十几秒也不会堵死跳转，退回单条播放。
                 // 与起播、封面、详情同一条归属校验：网络位置被限制到子目录后，
                 // 目录之外的旧快照不能拿来连、也不该拿它的目录拼播放队列。
                 val server = Graph.servers.forSmbItemWithin(entry.serverId, entry.uri, entry.folderKey)
-                val cached = server?.let { SmbClient.cachedList(it, entry.folderKey) }
-                val remote = if (server != null && cached != null) {
-                    runCatching { SmbClient.toVideoItems(server, cached, entry.folderKey) }
-                        .getOrDefault(emptyList())
+                val remote = if (server != null) {
+                    val cached = SmbClient.cachedList(server, entry.folderKey)
+                    val entries = cached ?: kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                        runCatching { SmbClient.list(server, entry.folderKey) }.getOrNull()
+                    }
+                    if (entries != null) {
+                        runCatching { SmbClient.toVideoItems(server, entries, entry.folderKey) }
+                            .getOrDefault(emptyList())
+                    } else emptyList()
                 } else emptyList()
                 remote.ifEmpty { listOf(stub) }
             }
@@ -748,7 +838,7 @@ private fun resume(
  * 把「指向本机中转地址」的历史还原成 SMB 条目。
  *
  * 只还原能找到同名文件的：旧记录里没存目录，只能按文件名在**服务器配置的根目录**下
- * 逐层找一层（再深的目录就要全盘遍历，NAS 上代价太大）。命中即停；找不到就原样留着，
+ * 逐层找一层（再深的目录就要全盘遍历，服务端 上代价太大）。命中即停；找不到就原样留着，
  * 宁可少修一条，也不能把用户的历史改坏。
  *
  * 全程静默：这是后台修复，不该在用户翻历史时弹提示；失败只写日志。
@@ -789,7 +879,7 @@ private suspend fun repairLoopbackHistory() {
 /**
  * 在服务器的根目录下按文件名找一条视频。
  *
- * 只扫根目录一层：旧中转地址记不下目录，全盘递归在 NAS 上可能要几十秒到几分钟，
+ * 只扫根目录一层：旧中转地址记不下目录，全盘递归在 服务端 上可能要几十秒到几分钟，
  * 为了修一条封面不值得。找不到就返回 null，记录原样保留（用户可以照旧点播放）。
  */
 private suspend fun findRemoteByName(

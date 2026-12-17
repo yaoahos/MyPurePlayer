@@ -90,6 +90,17 @@ data class AppSettings(
     val themePalette: String = "blue",
     val autoLoadSubtitle: Boolean = true,
     val hardwareDecode: Boolean = true,
+    /**
+     * 缩略图总开关（2026-12-12 用户要求）。
+     *
+     * 关闭时：清空所有缩略图缓存、取消全部出图后台任务、后续浏览不再抽帧，
+     * 本地视频一律退回系统缩略图（`loadThumbnail` 那条 path）。
+     *
+     * 为什么要这个开关：网络抽帧本身就是「用带宽换观感」——
+     * 一屏 28 集要读上百 MB，2.4G 链路上还会挤到浏览和播放。
+     * 有人只想要个能认片的图标，不该被强迫付这份带宽。
+     */
+    val thumbnails: Boolean = true,
     val autoPlayNext: Boolean = true,
     /**
      * 播放顺序：0 不连播 / 1 顺序播放 / 2 列表循环 / 3 单集循环 / 4 随机播放。
@@ -270,6 +281,7 @@ class SettingsRepo(private val context: Context) {
         val themePalette = stringPreferencesKey("theme_palette")
         val autoSubtitle = booleanPreferencesKey("auto_subtitle")
         val hwDecode = booleanPreferencesKey("hw_decode")
+        val thumbnails = booleanPreferencesKey("thumbnails")
         val autoNext = booleanPreferencesKey("auto_next")
         val playMode = intPreferencesKey("play_mode")
         val exitPlayerWhenDone = booleanPreferencesKey("exit_player_when_done")
@@ -347,6 +359,7 @@ class SettingsRepo(private val context: Context) {
             themePalette = prefs[Keys.themePalette] ?: "blue",
             autoLoadSubtitle = prefs[Keys.autoSubtitle] ?: true,
             hardwareDecode = prefs[Keys.hwDecode] ?: true,
+            thumbnails = prefs[Keys.thumbnails] ?: true,
             autoPlayNext = prefs[Keys.autoNext] ?: true,
             playMode = prefs[Keys.playMode] ?: if (prefs[Keys.autoNext] == false) 0 else 1,
             exitPlayerWhenDone = prefs[Keys.exitPlayerWhenDone] ?: false,
@@ -422,6 +435,7 @@ class SettingsRepo(private val context: Context) {
             it[Keys.themePalette] = s.themePalette
             it[Keys.autoSubtitle] = s.autoLoadSubtitle
             it[Keys.hwDecode] = s.hardwareDecode
+            it[Keys.thumbnails] = s.thumbnails
             it[Keys.autoNext] = s.autoPlayNext
             it[Keys.playMode] = s.playMode
             it[Keys.exitPlayerWhenDone] = s.exitPlayerWhenDone
@@ -498,6 +512,16 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setHardwareDecode(value: Boolean) {
         context.settingsDataStore.edit { it[Keys.hwDecode] = value }
+    }
+
+    /**
+     * 缩略图总开关。
+     *
+     * 关闭时由调用方负责清缓存与取消后台任务（见 SettingsScreen 里的处理）：
+     * 这里只落盘状态，不碰 [Thumbnails] —— 数据层不该反向依赖媒体层。
+     */
+    suspend fun setThumbnails(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.thumbnails] = value }
     }
 
     suspend fun setAutoPlayNext(value: Boolean) {

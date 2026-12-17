@@ -732,12 +732,19 @@ fun AppRoot() {
     // 就会看到 tab 从 LOCAL 变成目标页、播一次 tabEnter(toRight=true) —— 表现正是
     // 「从内部页面或桌面返回时，底栏页面从右侧滑入」。本地页本就是 LOCAL、值不变，
     // 所以三栏里只有本地看着正常。首帧取对之后，返回时 tab 值稳定，只剩覆盖层侧滑退出。
-    var lastTab by remember {
-        mutableStateOf(MainTab.entries.firstOrNull { it.route == route } ?: MainTab.LOCAL)
+    // **用 rememberSaveable 保存**（2026-12-15）：旋转 / 进程重建时，若当时停在内层
+    // 页面（如从「更多」进的设置），仅靠首帧 route 推导会得到默认 LOCAL —— 内层页
+    // 下面垫着错误标签页，返回时底栏内容会从 LOCAL 直接跳回「更多」。保存 lastTab
+    // 后配置变化也能还原来源标签页。存枚举名（String）确保可被 Bundle 持久化。
+    var lastTabName by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(
+            (MainTab.entries.firstOrNull { it.route == route } ?: MainTab.LOCAL).name,
+        )
     }
+    val lastTab = MainTab.entries.firstOrNull { it.name == lastTabName } ?: MainTab.LOCAL
     val activeTab = MainTab.entries.firstOrNull { it.route == route }
     androidx.compose.runtime.SideEffect {
-        if (activeTab != null) lastTab = activeTab
+        if (activeTab != null) lastTabName = activeTab.name
     }
     val tab = activeTab ?: lastTab
 
