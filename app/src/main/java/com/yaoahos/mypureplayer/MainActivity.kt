@@ -88,6 +88,9 @@ class MainActivity : FragmentActivity() {
                 darkTheme = dark,
                 palette = ThemePalette.fromKey(settings.themePalette),
                 dynamicColor = settings.dynamicColor,
+                accentAdjustEnabled = settings.accentAdjustEnabled,
+                accentSaturation = settings.accentSaturation,
+                accentBrightness = settings.accentBrightness,
             ) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize()) {

@@ -175,6 +175,8 @@ import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.glassPressable
+import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
+import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.roundedBitmap
 import java.io.File
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
@@ -3218,8 +3220,8 @@ private fun InfoSheetBody(
                 .padding(12.dp),
         ) {
             Text(
-                streamUrl.ifBlank { "—" },
-                style = MaterialTheme.typography.bodySmall,
+                text = wrapText(streamUrl.ifBlank { "—" }),
+                style = MaterialTheme.typography.bodySmall.copy(lineBreak = WrapLineBreak),
                 color = glass.onGlass,
             )
         }
@@ -3274,8 +3276,9 @@ private fun InfoItem(label: String, value: String) {
             modifier = Modifier.width(72.dp),
         )
         Text(
-            value,
-            style = MaterialTheme.typography.bodyMedium,
+            // 换行规则见 TextWrap.kt：路径、长文件名一律按可用宽度自然折行
+            text = wrapText(value),
+            style = MaterialTheme.typography.bodyMedium.copy(lineBreak = WrapLineBreak),
             color = glass.onGlass,
             modifier = Modifier.weight(1f),
         )

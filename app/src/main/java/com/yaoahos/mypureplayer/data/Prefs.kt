@@ -18,6 +18,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 
+/** 主题色调节倍率范围：1f 为原样，0.5f 减半，1.5f 增半 */
+const val ACCENT_ADJUST_MIN = 0.5f
+const val ACCENT_ADJUST_MAX = 1.5f
+
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "settings",
     // 配置文件损坏时必须能自愈。没有这个 handler，DataStore 会抛 CorruptionException
@@ -88,6 +92,10 @@ data class AppSettings(
     val dynamicColor: Boolean = false,
     /** 固定主题色（见 ui.theme.ThemePalette），动态取色开启时被忽略 */
     val themePalette: String = "blue",
+    /** 主题色调节：只改主题色，不改页面底色；关闭时倍率不生效 */
+    val accentAdjustEnabled: Boolean = false,
+    val accentSaturation: Float = 1f,
+    val accentBrightness: Float = 1f,
     val autoLoadSubtitle: Boolean = true,
     val hardwareDecode: Boolean = true,
     /**
@@ -279,6 +287,9 @@ class SettingsRepo(private val context: Context) {
         val darkMode = intPreferencesKey("dark_mode")
         val dynamicColor = booleanPreferencesKey("dynamic_color")
         val themePalette = stringPreferencesKey("theme_palette")
+        val accentAdjust = booleanPreferencesKey("accent_adjust")
+        val accentSaturation = floatPreferencesKey("accent_saturation")
+        val accentBrightness = floatPreferencesKey("accent_brightness")
         val autoSubtitle = booleanPreferencesKey("auto_subtitle")
         val hwDecode = booleanPreferencesKey("hw_decode")
         val thumbnails = booleanPreferencesKey("thumbnails")
@@ -357,6 +368,15 @@ class SettingsRepo(private val context: Context) {
             darkMode = prefs[Keys.darkMode] ?: 0,
             dynamicColor = prefs[Keys.dynamicColor] ?: false,
             themePalette = prefs[Keys.themePalette] ?: "blue",
+            accentAdjustEnabled = prefs[Keys.accentAdjust] ?: false,
+            accentSaturation = (prefs[Keys.accentSaturation] ?: 1f).coerceIn(
+                ACCENT_ADJUST_MIN,
+                ACCENT_ADJUST_MAX,
+            ),
+            accentBrightness = (prefs[Keys.accentBrightness] ?: 1f).coerceIn(
+                ACCENT_ADJUST_MIN,
+                ACCENT_ADJUST_MAX,
+            ),
             autoLoadSubtitle = prefs[Keys.autoSubtitle] ?: true,
             hardwareDecode = prefs[Keys.hwDecode] ?: true,
             thumbnails = prefs[Keys.thumbnails] ?: true,
@@ -433,6 +453,15 @@ class SettingsRepo(private val context: Context) {
             it[Keys.darkMode] = s.darkMode
             it[Keys.dynamicColor] = s.dynamicColor
             it[Keys.themePalette] = s.themePalette
+            it[Keys.accentAdjust] = s.accentAdjustEnabled
+            it[Keys.accentSaturation] = s.accentSaturation.coerceIn(
+                ACCENT_ADJUST_MIN,
+                ACCENT_ADJUST_MAX,
+            )
+            it[Keys.accentBrightness] = s.accentBrightness.coerceIn(
+                ACCENT_ADJUST_MIN,
+                ACCENT_ADJUST_MAX,
+            )
             it[Keys.autoSubtitle] = s.autoLoadSubtitle
             it[Keys.hwDecode] = s.hardwareDecode
             it[Keys.thumbnails] = s.thumbnails
@@ -494,6 +523,20 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setThemePalette(key: String) {
         context.settingsDataStore.edit { it[Keys.themePalette] = key }
+    }
+
+    suspend fun setAccentAdjustEnabled(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.accentAdjust] = value }
+    }
+
+    suspend fun setAccentSaturation(value: Float) {
+        val v = value.coerceIn(ACCENT_ADJUST_MIN, ACCENT_ADJUST_MAX)
+        context.settingsDataStore.edit { it[Keys.accentSaturation] = v }
+    }
+
+    suspend fun setAccentBrightness(value: Float) {
+        val v = value.coerceIn(ACCENT_ADJUST_MIN, ACCENT_ADJUST_MAX)
+        context.settingsDataStore.edit { it[Keys.accentBrightness] = v }
     }
 
     suspend fun setAutoLoadSubtitle(value: Boolean) {

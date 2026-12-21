@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,12 +39,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,12 +54,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.ACCENT_ADJUST_MAX
+import com.yaoahos.mypureplayer.data.ACCENT_ADJUST_MIN
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
@@ -74,6 +81,7 @@ import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.ChoiceNoteGap
 import com.yaoahos.mypureplayer.media.Thumbnails
 import com.yaoahos.mypureplayer.ui.theme.ThemePalette
+import com.yaoahos.mypureplayer.ui.theme.adjustAccentColor
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.SectionLabel
@@ -254,6 +262,28 @@ fun SettingsScreen(navController: NavHostController) {
                             },
                         )
                     }
+                }
+                // 主题色调节放在动态取色下方：动态取色决定用哪套原色，
+                // 这里只在这套原色上做亮度/饱和度微调，页面底色不参与。
+                SettingsSwitchRow(
+                    title = "主题色调节",
+                    subtitle = "仅影响主题色，不改变页面底色",
+                    checked = settings.accentAdjustEnabled,
+                    onCheckedChange = {
+                        scope.launchUi { Graph.settings.setAccentAdjustEnabled(it) }
+                    },
+                )
+                if (settings.accentAdjustEnabled) {
+                    AccentAdjustControls(
+                        saturation = settings.accentSaturation,
+                        brightness = settings.accentBrightness,
+                        onSaturation = {
+                            scope.launchUi { Graph.settings.setAccentSaturation(it) }
+                        },
+                        onBrightness = {
+                            scope.launchUi { Graph.settings.setAccentBrightness(it) }
+                        },
+                    )
                 }
             }
 
@@ -748,6 +778,113 @@ private fun SettingsSwitchRow(
         }
         Spacer(Modifier.size(12.dp))
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+/**
+ * 主题色调节：预览块 + 两个倍率滑块。
+ *
+ * 预览用的是 ThemeRuntime.rawPrimary（动态取色生效时就是壁纸主色），
+ * 与 Theme.kt 里套到界面上的调节结果同源；关掉开关时倍率不生效。
+ */
+@Composable
+private fun AccentAdjustControls(
+    saturation: Float,
+    brightness: Float,
+    onSaturation: (Float) -> Unit,
+    onBrightness: (Float) -> Unit,
+) {
+    // 拖动必须用本地即时值：原来 Slider 的 value 直接读 settings 的 DataStore 回读，
+    // 每次 onValueChange 都 launch 一次写盘，回读比手指慢一步，连续拖动时旧值把滑块
+    // 拉回去 —— 就是"不灵敏、有时不动"。现在拖动只改本地 state，松手才写盘一次；
+    // 外部值（配置恢复）变化时再把本地值同步回来。
+    var satDraft by remember { mutableFloatStateOf(saturation) }
+    var briDraft by remember { mutableFloatStateOf(brightness) }
+    var dragging by remember { mutableStateOf(false) }
+    LaunchedEffect(saturation) { if (!dragging) satDraft = saturation }
+    LaunchedEffect(brightness) { if (!dragging) briDraft = brightness }
+
+    val base = if (ThemeRuntime.rawPrimary != Color.Unspecified) {
+        ThemeRuntime.rawPrimary
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+    // 预览也用草稿值：拖动当场看到颜色变化，不等写盘回读（与 MyFileBox 一致）。
+    val preview = adjustAccentColor(base, satDraft, briDraft)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("预览", style = MaterialTheme.typography.labelMedium)
+        Spacer(Modifier.size(12.dp))
+        Box(
+            Modifier
+                .size(28.dp)
+                .background(preview, RoundedCornerShape(8.dp)),
+        )
+    }
+    AccentAdjustSlider(
+        label = "饱和度",
+        value = satDraft,
+        onValueChange = { satDraft = it; dragging = true },
+        onValueChangeFinished = {
+            dragging = false
+            onSaturation(satDraft)
+        },
+    )
+    AccentAdjustSlider(
+        label = "亮度",
+        value = briDraft,
+        onValueChange = { briDraft = it; dragging = true },
+        onValueChangeFinished = {
+            dragging = false
+            onBrightness(briDraft)
+        },
+    )
+    Spacer(Modifier.height(6.dp))
+}
+
+/**
+ * 主题色调节滑块。
+ *
+ * 用原生 M3 Slider：无障碍语义、键盘/滚轮与触摸边缘情况由官方维护。
+ * 热区只在 thumb 附近是 Material3 的既定行为，此处不做自绘替代。
+ */
+@Composable
+private fun AccentAdjustSlider(
+    label: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.width(48.dp),
+        )
+        // M3 Slider 默认取 colorScheme.primary，正好就是调节后的主题色，
+        // 不需要另写一套颜色参数；轨道与滑块都在同一色族。
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            valueRange = ACCENT_ADJUST_MIN..ACCENT_ADJUST_MAX,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            "${Math.round(value * 100)}%",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(42.dp),
+        )
     }
 }
 

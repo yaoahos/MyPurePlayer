@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -248,23 +250,24 @@ fun AboutScreen(navController: NavHostController) {
                 "开源协议",
                 "MIT 协议开源，可自由使用与修改，请保留版权声明。",
             )
-            // 第三方组件必须写清「谁、什么许可、全文在哪」：只说一句「用了 Media3 / FFmpeg」
-            // 并不满足 Apache-2.0 与 LGPL-2.1 的分发要求，用户（和审核）也无从核对。
+            // 组件明细、项目地址与许可全文都在「查看完整许可」里，这里只给分类结论，
+            // 避免在正文重复罗列一长串组件名（用户反馈读起来啰嗦）。
             SectionFrame("第三方组件", contentPadding = PaddingValues(0.dp)) {
                 Text(
-                    "Media3 / ExoPlayer、AndroidX、Compose、smbj 使用 Apache-2.0；" +
-                        "libass 使用 ISC；DTS / TrueHD 软件解码使用 FFmpeg 6.1.1" +
-                        "（LGPL-2.1+，未修改源码，可自行替换）。",
+                    "随包组件采用 Apache-2.0、MIT、ISC 与 LGPL-2.1+；明细、项目地址与许可全文见下方。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 18.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    // 说明文字与「查看完整许可」收紧：原来文字底部 8dp + 行顶部 14dp
+                    // 叠成 22dp，卡片里看着空一大截。行本身仍留 10dp 上下，
+                    // 按压高度约 40dp，不会变成难点的一小条。
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
                 )
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .glassPressable(onClick = { showLicenses = true })
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -602,8 +605,9 @@ private fun InfoCard(rows: List<Pair<String, String>>) {
                     modifier = Modifier.width(76.dp),
                 )
                 Text(
-                    value,
-                    style = MaterialTheme.typography.bodySmall,
+                    // 项目地址等长文本同样按全站换行规则折行（见 TextWrap.kt）
+                    text = wrapText(value),
+                    style = MaterialTheme.typography.bodySmall.copy(lineBreak = WrapLineBreak),
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -667,8 +671,10 @@ private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Uni
         listOf(
             "组件声明" to "licenses/THIRD-PARTY.txt",
             "Apache-2.0" to "licenses/Apache-2.0.txt",
+            "MIT" to "licenses/MIT.txt",
+            "Bouncy Castle" to "licenses/BouncyCastle.txt",
             "LGPL-2.1" to "licenses/LGPL-2.1.txt",
-            "libass ISC" to "licenses/libass-ISC.txt",
+            "ISC" to "licenses/libass-ISC.txt",
         )
     }
     // 四份文本一次读完并缓存：侧滑时不再重读文件，切换只是一次页面动画
@@ -697,16 +703,23 @@ private fun LicenseDialog(context: android.content.Context, onDismiss: () -> Uni
     val bodyMax = (windowHeight - 180.dp).coerceIn(120.dp, 560.dp)
     GlassPanelDialog(title = "开源许可", onDismiss = onDismiss) {
         Column(Modifier.fillMaxWidth()) {
-            // 四个标签在 1.0 号字下正好排满一行；系统字号放大后会溢出被面板裁掉
-            // （「libass ISC」只剩「lib」），所以让这一行自己横向滚，而不是缩字或换行。
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(bottom = 10.dp),
+            // 六个标签在系统字号放大后会溢出被面板裁掉，让这一行自己横向滚，
+            // 而不是缩字或换行。
+            //
+            // 用 LazyRow 而不是 Row + horizontalScroll：后者只是能手动滑，
+            // 左右拖正文翻页时标签行不会动，滑到后几页时当前标签一直藏在视野外
+            // （用户 2026-12-21 反馈）。LazyListState 能在 currentPage 变化时把
+            // 当前标签主动滚进来，手动滑这一行也照常。
+            val tabListState = rememberLazyListState()
+            LaunchedEffect(pagerState.currentPage) {
+                tabListState.animateScrollToItem(pagerState.currentPage)
+            }
+            LazyRow(
+                state = tabListState,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                docs.forEachIndexed { i, (label, _) ->
+                itemsIndexed(docs) { i, (label, _) ->
                     val on = i == pagerState.currentPage
                     Text(
                         label,

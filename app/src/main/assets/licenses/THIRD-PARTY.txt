@@ -1,85 +1,59 @@
 MyPurePlayer 第三方组件声明
 
-本应用以 MIT 协议开源（见项目仓库 LICENSE）。以下第三方组件随应用一起分发，
-各自遵循其许可协议。
+本应用以 MIT 协议开源。以下组件随包分发，各自遵循其许可；许可全文见 assets/licenses/，
+LGPL 组件的源码地址、编译参数与重新链接方式另见仓库 docs/LGPL.md。
 
---------------------------------------------------------------------------------
-1. AndroidX / Jetpack Compose / Media3 (ExoPlayer, Media3 UI, Media3 Session …)
-   版本：随 Gradle 依赖锁定（见 app/build.gradle.kts）
-   许可：Apache License 2.0
-   版权：Copyright (C) The Android Open Source Project
+1. AndroidX / Jetpack（Compose、Media3、WorkManager、Biometric、DataStore 等）
+   许可：Apache-2.0
+   项目地址：https://developer.android.com/jetpack
    文本：Apache-2.0.txt
+   用途：界面、播放与系统能力组件。
 
-2. smbj（SMB2/SMB3 客户端）
-   版本：0.15.0
-   许可：Apache License 2.0
-   版权：Copyright (C) 2016 Hierynomus
+2. Kotlin 运行时（stdlib、Coroutines、kotlinx.serialization）
+   许可：Apache-2.0
+   项目地址：https://kotlinlang.org
    文本：Apache-2.0.txt
+   用途：语言运行时与异步、序列化。
 
-3. slf4j-nop
-   版本：2.0.18
-   许可：MIT License
-   版权：Copyright (C) 2004-2022 QOS.ch
+3. smbj
+   许可：Apache-2.0
+   项目地址：https://github.com/hierynomus/smbj
+   文本：Apache-2.0.txt
+   用途：SMB2/SMB3 网络访问。
 
-4. libass（通过 io.github.peerless2012:ass-media 0.6.0-beta01 引入）
-   许可：ISC License
-   版权：Copyright (C) 2006-2016 libass contributors
+4. slf4j-nop
+   许可：MIT
+   项目地址：https://www.slf4j.org
+   文本：MIT.txt
+   用途：关闭 smbj 的日志输出。
+
+5. Bouncy Castle（bcprov-jdk18on，smbj 的依赖）
+   许可：MIT
+   项目地址：https://www.bouncycastle.org
+   文本：BouncyCastle.txt
+   用途：SMB 认证中的加密与摘要算法。
+
+6. ass-media / libass
+   许可：ISC
+   项目地址：https://github.com/libass/libass
    文本：libass-ISC.txt
+   用途：ASS/SSA 字幕排版与渲染。
 
-5. FFmpeg
+7. FFmpeg 音频解码（libffmpegJNI.so）
+   许可：LGPL-2.1+
+   项目地址：https://ffmpeg.org
    版本：6.1.1
-   许可：GNU Lesser General Public License v2.1 or later（LGPL-2.1+）
    文本：LGPL-2.1.txt
-   使用方式与合规说明：
+   用途：系统缺少 DTS / DTS-HD / TrueHD 等解码器时兜底。
+   未修改 FFmpeg 源码，未启用 GPL 组件；源码、编译参数与替换方法见 docs/LGPL.md。
 
-   - 仅使用 FFmpeg 的解码器：aac / ac3 / eac3 / dca / truehd / mlp / flac，
-     用于系统 MediaCodec 没有对应解码器时（主要是 DTS、DTS-HD、TrueHD 音轨）兜底。
-   - 编译时未开启 --enable-gpl、--enable-nonfree，也未启用任何 GPL 组件，
-     因此整体按 LGPL-2.1+ 分发。
-   - 未修改 FFmpeg 源码。JNI 胶水取自 AndroidX Media3 的 ffmpeg_jni.cc（Apache-2.0）。
-   - 编译参数（与本应用二进制一致）：
-       --disable-everything --disable-network --disable-avformat
-       --disable-avdevice --disable-swresample --disable-postproc
-       --disable-programs --disable-doc --disable-debug
-       --enable-decoder=aac,ac3,eac3,dca,truehd,mlp,flac
-       CFLAGS="-Oz"
-   - 源码获取：https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
-   - 重新链接：LGPL-2.1 第 6 条要求用户能够修改该库并重新链接本应用。
-     本应用以静态库方式把 FFmpeg 链入 libffmpegJNI.so，因此在此提供
-     完整的源码地址、上述编译参数与 JNI 胶水来源；按同样参数可重新生成
-     同名 .so 并替换安装包内的 lib/arm64-v8a/libffmpegJNI.so。
-     项目仓库同时保留了生成该 .so 的构建说明。
-
-6. FFmpeg（视频缩略图兜底，独立编译产物 libmppffmpeg.so）
+8. FFmpeg 缩略图取帧（libmppffmpeg.so）
+   许可：LGPL-2.1+
+   项目地址：https://ffmpeg.org
    版本：6.1.1
-   许可：GNU Lesser General Public License v2.1 or later（LGPL-2.1+）
    文本：LGPL-2.1.txt
-   使用方式与合规说明：
+   用途：系统取帧失败时解码一帧，覆盖 4K 10bit、HDR、杜比视界等片源。
+   与第 7 项独立编译、互不复用；未修改源码，未启用 GPL 组件。
+   源码、编译参数与替换方法见 docs/LGPL.md。
 
-   - 用途：为系统解码器取不出画面的片源（4K 10bit、HDR、杜比视界、蓝光原盘 .m2ts）
-     兜底解码一帧作为缩略图。与第 5 项是**两份独立编译、各自静态链接的产物**，
-     互不复用。
-   - 仅启用：demuxer matroska/mov/mpegts、parser hevc、decoder hevc、protocol file。
-     没有编码器、没有 muxer、没有滤镜、没有 swscale/swresample、没有网络模块。
-   - 编译时未开启 --enable-gpl、--enable-nonfree，也未启用任何 GPL 组件，
-     因此整体按 LGPL-2.1+ 分发。
-   - 未修改 FFmpeg 源码。JNI 胶水（app/src/main/cpp/ffmpeg_hevc_jni.cpp）
-     为本项目原创，以 MIT 协议随项目开源。
-   - 编译参数（与本应用二进制一致）：
-       --target-os=android --arch=aarch64 --cpu=armv8-a --enable-cross-compile
-       --disable-shared --disable-programs --disable-doc --disable-avdevice
-       --disable-avfilter --disable-swscale --disable-swresample
-       --disable-postproc --disable-network --disable-everything
-       --disable-autodetect --enable-demuxer=matroska,mov,mpegts
-       --enable-parser=hevc --enable-decoder=hevc --enable-protocol=file
-       --enable-small CFLAGS="-Os -fPIC"
-   - 源码获取：https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
-   - 重新链接：LGPL-2.1 第 6 条要求用户能够修改该库并重新链接本应用。
-     本应用以静态库方式把 FFmpeg 链入 libmppffmpeg.so，因此在此提供
-     完整的源码地址与上述编译参数；按同样参数可重新生成同名 .so 并替换
-     安装包内的 lib/arm64-v8a/libmppffmpeg.so。
-     注：FFmpeg 源码树根目录下那个内容为版本号的无扩展名文件 `version`
-     需先改名，否则它会被当作头文件参与编译而报错（不影响库本身的行为）。
-
---------------------------------------------------------------------------------
-本声明随应用版本更新。若发现遗漏或归属错误，请通过项目仓库的 Issue 反馈。
+本声明随应用版本更新。发现遗漏或归属错误请通过项目仓库 Issue 反馈。

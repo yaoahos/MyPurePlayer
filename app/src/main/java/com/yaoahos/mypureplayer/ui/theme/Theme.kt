@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -286,6 +287,62 @@ object ThemeRuntime {
     /** 动态取色不可用时实际沿用的配色，设置页用它拼提示文案 */
     var fallbackPalette: ThemePalette by mutableStateOf(ThemePalette.BLUE)
         internal set
+
+    /** 未调节的实际主色：设置页的主题色预览据此计算，与动态取色/固定配色同源 */
+    var rawPrimary: Color by mutableStateOf(Color.Unspecified)
+        internal set
+}
+
+/**
+ * 按倍率调节主题色：HSV 空间只缩放饱和度与明度，色相不动。
+ *
+ * 与 MyFileBox 用同一套浮点 RGB↔HSV 换算，而不是 android.graphics.Color 的
+ * 8bit 量化接口：后者先把 Color 压成 ARGB int 再反解，来回各丢一次精度，
+ * 同样的倍率两边调出来会差几级色阶（用户 2026-12-21 反馈"颜色不太一样"）。
+ * 这个纯函数不依赖 Android 平台，倍率 1f 时原样返回。
+ *
+ * 只用于 primary 相关槽位，页面底色仍由未调节的原色推导，不会跟着滑块漂移。
+ */
+internal fun adjustAccentColor(color: Color, saturation: Float, brightness: Float): Color {
+    if (saturation == 1f && brightness == 1f) return color.copy(alpha = 1f)
+    val hsv = color.toHsvFloat()
+    val s = (hsv[1] * saturation).coerceIn(0f, 1f)
+    val v = (hsv[2] * brightness).coerceIn(0f, 1f)
+    return hsvFloatToColor(hsv[0], s, v)
+}
+
+/** RGB→HSV，全程浮点；与 MyFileBox ui.theme.SemanticColors 的实现一致。 */
+private fun Color.toHsvFloat(): FloatArray {
+    val r = red
+    val g = green
+    val b = blue
+    val max = maxOf(r, g, b)
+    val min = minOf(r, g, b)
+    val delta = max - min
+    if (delta <= 0f) return floatArrayOf(0f, 0f, max)
+    val hue = when (max) {
+        r -> ((g - b) / delta) % 6f
+        g -> (b - r) / delta + 2f
+        else -> (r - g) / delta + 4f
+    }.let { if (it < 0f) it + 6f else it } * 60f
+    return floatArrayOf(hue, delta / max, max)
+}
+
+/** HSV→RGB，全程浮点；与 MyFileBox ui.theme.SemanticColors 的实现一致。 */
+private fun hsvFloatToColor(hue: Float, saturation: Float, value: Float): Color {
+    val c = value * saturation
+    val x = c * (1f - kotlin.math.abs((hue / 60f) % 2f - 1f))
+    val m = value - c
+    val sector = ((hue % 360f) + 360f) % 360f / 60f
+    val (r, g, b) = when {
+        sector < 1f -> Triple(c, x, 0f)
+        sector < 2f -> Triple(x, c, 0f)
+        sector < 3f -> Triple(0f, c, x)
+        sector < 4f -> Triple(0f, x, c)
+        sector < 5f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(r + m, g + m, b + m, alpha = 1f)
 }
 
 /** 动态取色结果的可用性：主色饱和度太低就视为"取不出颜色" */
@@ -301,18 +358,30 @@ fun MyPurePlayerTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     palette: ThemePalette = ThemePalette.BLUE,
     dynamicColor: Boolean = false,
+    accentAdjustEnabled: Boolean = false,
+    accentSaturation: Float = 1f,
+    accentBrightness: Float = 1f,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
 
-    val dynamicScheme = if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        runCatching {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }.getOrNull()
-    } else {
-        null
+    // 整套派生挂在根部，任何一次重组都会重跑；但真正影响配色的只有下面五个输入。
+    // 之前没有 remember：拖动主题色滑块、开关任意设置、甚至列表滚动引起的重组，
+    // 都会重新走一遍 dynamicLightColorScheme（壁纸色 IPC）+ schemeFrom 里十几次
+    // hsvForLuminance 二分（每次 18 轮）—— 这就是"页面切换一顿一顿"的主要来源。
+    // 与 MyFileBox 的 Theme.kt 同构：用 remember 把纯计算绑在输入上，输入不变直接复用。
+    val dynamicScheme = remember(context, darkTheme, dynamicColor) {
+        if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }.getOrNull()
+        } else {
+            null
+        }
     }
-    val dynamicUsable = dynamicScheme != null && dynamicScheme.primary.isUsableDynamicPrimary()
+    val dynamicUsable = remember(dynamicScheme) {
+        dynamicScheme != null && dynamicScheme.primary.isUsableDynamicPrimary()
+    }
 
     val status = when {
         !dynamicColor -> DynamicColorStatus.OFF
@@ -320,12 +389,47 @@ fun MyPurePlayerTheme(
         !dynamicUsable -> DynamicColorStatus.LOW_CHROMA
         else -> DynamicColorStatus.ACTIVE
     }
+    val baseScheme = remember(dynamicScheme, dynamicUsable, palette, darkTheme) {
+        if (dynamicUsable) dynamicScheme!! else schemeFrom(palette, darkTheme)
+    }
+    // 调节只作用于主题色相关槽位；background / surface 各档仍用未调节的原色，
+    // 所以滑块不会把整页底色拉亮或压暗（与 MyFileBox 的口径一致）。
+    val tunedPrimary = remember(baseScheme, accentAdjustEnabled, accentSaturation, accentBrightness) {
+        if (accentAdjustEnabled) {
+            adjustAccentColor(baseScheme.primary, accentSaturation, accentBrightness)
+        } else {
+            baseScheme.primary
+        }
+    }
+    val colorScheme = remember(
+        baseScheme, tunedPrimary, accentAdjustEnabled, accentSaturation, accentBrightness,
+    ) {
+        if (tunedPrimary == baseScheme.primary) {
+            baseScheme
+        } else {
+            baseScheme.copy(
+                primary = tunedPrimary,
+                // 明度被拉高时白字会糊在主题色上，按相对亮度换深色前景
+                onPrimary = if (tunedPrimary.relativeLuminance() > 0.35f) {
+                    Color(0xFF0B1220)
+                } else {
+                    Color.White
+                },
+                inversePrimary = adjustAccentColor(
+                    baseScheme.inversePrimary,
+                    accentSaturation,
+                    accentBrightness,
+                ),
+                surfaceTint = tunedPrimary,
+            )
+        }
+    }
+
     androidx.compose.runtime.SideEffect {
         ThemeRuntime.dynamicStatus = status
         ThemeRuntime.fallbackPalette = palette
+        ThemeRuntime.rawPrimary = baseScheme.primary
     }
-
-    val colorScheme = if (dynamicUsable) dynamicScheme!! else schemeFrom(palette, darkTheme)
 
     MaterialTheme(
         colorScheme = colorScheme,

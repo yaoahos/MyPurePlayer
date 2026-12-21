@@ -4,10 +4,10 @@ MyPurePlayer 是一个只做视频播放的 Android 客户端，使用 Kotlin + 
 
 - 项目名：`MyPurePlayer`
 - 包名：`com.yaoahos.mypureplayer`
-- 当前版本：`1.1.3`（versionCode 14）
+- 当前版本：`1.1.4`（versionCode 15）
 - 最低系统：Android 7.0（API 24）
 - 编译 SDK：Android SDK Platform 37；目标 SDK：Android 16（API 36）
-- 发布资产：`MyPurePlayer-1.1.3-release.apk`
+- 发布资产：`MyPurePlayer-1.1.4-release.apk`
 - 发布下载：[Releases](https://github.com/yaoahos/MyPurePlayer/releases)
 
 > 本项目为独立开发的播放器，与任何品牌厂商均无关联。
@@ -192,21 +192,26 @@ MyPurePlayer/
 
 ## 七、开源致谢
 
-MyPurePlayer 建立在这些开源项目之上，感谢它们的作者与维护者：
+随包分发的开源组件及项目地址：
 
-- **Jetpack Media3 / ExoPlayer**（Apache-2.0）— 播放内核与媒体会话
-- **ass-media / libass**（LGPL-2.1+）— ASS/SSA 字幕排版与渲染
-- **smbj**（Apache-2.0）— SMB2/SMB3 协议实现，单连接多路复用
-- **AndroidX / Jetpack Compose / Material 3**（Apache-2.0）— 界面框架与组件
-- **Kotlin / Coroutines / kotlinx.serialization**（Apache-2.0）— 语言与异步、序列化运行时
-- **FFmpeg**（LGPL-2.1+）— DTS / DTS-HD / TrueHD 音轨的软件解码
-- **Android 系统安全提供者**（平台自带）— 保险箱密钥派生的 HMAC 实现
+- [AndroidX / Jetpack](https://developer.android.com/jetpack)（含 Compose、Media3、WorkManager，Apache-2.0）— 界面、播放与系统能力
+- [Kotlin](https://kotlinlang.org) / Coroutines / kotlinx.serialization（Apache-2.0）— 运行时与异步、序列化
+- [smbj](https://github.com/hierynomus/smbj)（Apache-2.0）— SMB2/SMB3 访问
+- [slf4j](https://www.slf4j.org) / [Bouncy Castle](https://www.bouncycastle.org)（MIT）— 日志与 SMB 认证算法
+- [libass](https://github.com/libass/libass)（ISC）— ASS/SSA 字幕渲染
+- [FFmpeg](https://ffmpeg.org)（LGPL-2.1+）— 音轨软解与缩略图取帧兜底
 
-各组件遵循各自的许可协议，完整许可文本随依赖分发。LGPL 组件的源码获取、编译参数与重新链接方式见 [docs/LGPL.md](docs/LGPL.md)。
+许可全文与逐项声明随 APK 分发；LGPL 组件的源码、编译参数与替换方式见 [docs/LGPL.md](docs/LGPL.md)。
 
 ---
 
 ## 八、版本记录
+
+**2026/12/21 · 1.1.4**
+- 新增：「主题模式」中可调节主题色的饱和度与亮度
+- 优化：第三方组件声明精简并附项目地址，补全许可文本
+- 优化：播放详情、文件地址与项目地址等长文本统一换行
+- 优化：主题色调节与页面切换更流畅
 
 **2026/12/17 · 1.1.3**
 - 新增：「存储占用」中可一键清除播放历史
@@ -248,27 +253,5 @@ MyPurePlayer 建立在这些开源项目之上，感谢它们的作者与维护�
 - 修复：播放时视频方向错乱，包括竖屏按横屏铺开、换集后方向弹回、首次点旋转按钮不生效
 - 修复：视频时长显示成 00:00
 - 修复：播放网络视频后返回历史记录，封面一直不出现
-
-**2026/12/06 · 1.0.9**
-- 优化：打开网络位置、播放与加入列表前先确认当前网络与其在同一局域网，连错网络时直接说明原因
-- 优化：播放网络视频时连接较慢，顶部显示「正在连接〈服务器〉」与转圈，不再长时间没有反馈
-- 优化：网络与文件不可用的提示统一措辞，同一原因在列表、播放与加入时说法一致
-- 优化：历史与播放列表删除条目后，下方条目平滑补位
-- 优化：卡片、输入框与提示卡的顶部受光与底边亮线统一，输入框聚焦时底部增亮
-- 优化：设置页、排列与排序面板以及播放页面板的说明行与选项左缘对齐，去掉重复的面板标题
-- 变更：网络预检超时不再进入播放页，改为直接说明连接超时并作废该服务器的连接
-- 变更：断网时「加入列表」不再置灰，改为点击后说明原因
-- 修复：竖向视频起播先按横屏铺开再转正
-- 修复：播放页锁定朝向后换一个视频，新视频仍按上一个的方位显示
-- 修复：横屏视频返回列表时先横一屏再恢复竖屏
-- 修复：字幕自带描边时字号与颜色一并置灰，改为只灰描边并注明原因
-- 修复：历史中旧版网络条目保存的是中转地址，缩略图与「在文件夹中显示」长期失效，打开时自动还原
-- 修复：网络目录封面因一次网络抖动整目录失效，文件较多时抽帧等待不足，失败的文件还会反复重试拖慢进入目录
-- 修复：切换 Wi-Fi 或移动数据后，网络位置仍沿旧连接等待到超时
-- 修复：历史与播放列表里已删除的视频仍可点开，改为提示已删除并从历史清理
-- 修复：加入「正在播放」与播放列表前不确认视频是否还在，失效条目照样加入
-- 修复：进入播放列表详情不恢复网络缩略图，同一批视频只有图标
-- 修复：保险箱加密或解密中途失败时，临时文件可能留在原目录，解密失败的那份是明文
-- 修复：蓝光原盘的影片时长显示成十秒左右，与片长明显不符
 
 本处只列最近 5 个版本。更早的版本与完整日志见 [Releases](https://github.com/yaoahos/MyPurePlayer/releases)。
