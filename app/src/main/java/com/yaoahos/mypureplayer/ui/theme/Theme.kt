@@ -1,6 +1,5 @@
 package com.yaoahos.mypureplayer.ui.theme
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.ColorScheme
@@ -9,19 +8,23 @@ import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RippleConfiguration
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.yaoahos.mypureplayer.ui.components.isDarkScheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.pow
 
 /**
@@ -115,9 +118,14 @@ private fun hsvForLuminance(hue: Float, saturation: Float, target: Float): Color
  *   - background 带极淡的同色相（不是纯白/纯黑），页面才不会死板；
  *   - 各级 surfaceContainer 之间只差一小档明度，卡片叠上去才有层次。
  */
-private fun schemeFrom(palette: ThemePalette, dark: Boolean): ColorScheme {
+private fun schemeFrom(
+    palette: ThemePalette,
+    dark: Boolean,
+    /** 动态取色生效时传入壁纸种子；固定配色传 null。明度档位不随种子变化，玻璃层次稳定。 */
+    seedOverride: Color? = null,
+): ColorScheme {
     val hsvSeed = FloatArray(3)
-    android.graphics.Color.colorToHSV(palette.seed.toArgb(), hsvSeed)
+    android.graphics.Color.colorToHSV((seedOverride ?: palette.seed).toArgb(), hsvSeed)
     val h = hsvSeed[0]
     // 种子的色相固定，饱和度取一个"够鲜艳但不刺眼"的区间
     val sSeed = hsvSeed[1].coerceIn(0.55f, 0.90f)
@@ -270,6 +278,9 @@ enum class DynamicColorStatus {
     /** 开关是关的 */
     OFF,
 
+    /** 开关刚打开、壁纸色还在 IO 线程读取：先不报错，也不标"未生效" */
+    PENDING,
+
     /** 正常生效，界面跟随壁纸 */
     ACTIVE,
 
@@ -345,13 +356,17 @@ private fun hsvFloatToColor(hue: Float, saturation: Float, value: Float): Color 
     return Color(r + m, g + m, b + m, alpha = 1f)
 }
 
-/** 动态取色结果的可用性：主色饱和度太低就视为"取不出颜色" */
-private fun Color.isUsableDynamicPrimary(): Boolean {
-    val hsv = FloatArray(3)
-    android.graphics.Color.colorToHSV(toArgb(), hsv)
-    return hsv[1] >= 0.20f
+/** 壁纸种子读取状态：Pending 让首帧不误报"取不出主色"。 */
+private sealed interface SeedState {
+    data object Pending : SeedState
+    data object Unusable : SeedState
+    data class Ready(val color: Color) : SeedState
 }
 
+private fun seedStateOf(seed: Color?): SeedState =
+    if (seed == null) SeedState.Unusable else SeedState.Ready(seed)
+
+@Suppress("ProduceStateDoesNotAssignValue")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MyPurePlayerTheme(
@@ -364,33 +379,47 @@ fun MyPurePlayerTheme(
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
-
-    // 整套派生挂在根部，任何一次重组都会重跑；但真正影响配色的只有下面五个输入。
-    // 之前没有 remember：拖动主题色滑块、开关任意设置、甚至列表滚动引起的重组，
-    // 都会重新走一遍 dynamicLightColorScheme（壁纸色 IPC）+ schemeFrom 里十几次
-    // hsvForLuminance 二分（每次 18 轮）—— 这就是"页面切换一顿一顿"的主要来源。
-    // 与 MyFileBox 的 Theme.kt 同构：用 remember 把纯计算绑在输入上，输入不变直接复用。
-    val dynamicScheme = remember(context, darkTheme, dynamicColor) {
-        if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            }.getOrNull()
-        } else {
-            null
+    // 动态取色与壁纸读取共用 MIN_WALLPAPER_SDK（Android 12 / 31）。
+    val dynamicSupported = dynamicColor && wallpaperColorSupported()
+    val refreshScope = rememberCoroutineScope()
+    // 订阅 Application 层常驻的壁纸色总线：前后台换壁纸都能立刻拿到新种子。
+    // getWallpaperColors 走 IPC，首帧读取放 IO；key 带 dynamicSupported，拨开关
+    // 那一帧就重新取初值，不会拿着关闭时的 null。
+    val seedState by produceState<SeedState>(SeedState.Pending, context, dynamicSupported) {
+        if (!dynamicSupported) {
+            value = SeedState.Unusable
+            return@produceState
+        }
+        // 首帧只读一次，并把结果推入总线：既省掉一次 IPC，也保证随后 collect
+        // 拿到的是同一份种子（重新打开动态取色时不会退回上次会话的旧值）。
+        val initialSeed = withContext(Dispatchers.IO) { wallpaperSeedColor(context) }
+        value = seedStateOf(initialSeed)
+        WallpaperColorBus.publishSeed(initialSeed)
+        WallpaperColorBus.seed.collect { latest ->
+            value = seedStateOf(latest ?: withContext(Dispatchers.IO) { wallpaperSeedColor(context) })
         }
     }
-    val dynamicUsable = remember(dynamicScheme) {
-        dynamicScheme != null && dynamicScheme.primary.isUsableDynamicPrimary()
+    // 部分 ROM 不发 OnColorsChanged 回调，回前台再兜底重读一次（总线内部按色值去重）。
+    if (dynamicSupported) {
+        LifecycleResumeEffect(Unit) {
+            refreshScope.launch(Dispatchers.IO) { WallpaperColorBus.refresh(context) }
+            onPauseOrDispose { }
+        }
     }
+    val effectiveSeed = (seedState as? SeedState.Ready)?.color
 
     val status = when {
         !dynamicColor -> DynamicColorStatus.OFF
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> DynamicColorStatus.UNSUPPORTED
-        !dynamicUsable -> DynamicColorStatus.LOW_CHROMA
+        !wallpaperColorSupported() -> DynamicColorStatus.UNSUPPORTED
+        seedState is SeedState.Pending -> DynamicColorStatus.PENDING
+        effectiveSeed == null -> DynamicColorStatus.LOW_CHROMA
         else -> DynamicColorStatus.ACTIVE
     }
-    val baseScheme = remember(dynamicScheme, dynamicUsable, palette, darkTheme) {
-        if (dynamicUsable) dynamicScheme!! else schemeFrom(palette, darkTheme)
+    // 整套派生挂在根部，任何一次重组都会重跑；但真正影响配色的只有 palette / 明暗 / 种子。
+    // 壁纸种子进入 schemeFrom 只替换色相来源，饱和度与明度档位仍由本项目的同族配色
+    // 规则决定：底色不会随壁纸浓淡漂移，玻璃层次保持稳定。
+    val baseScheme = remember(palette, darkTheme, effectiveSeed) {
+        schemeFrom(palette, darkTheme, effectiveSeed)
     }
     // 调节只作用于主题色相关槽位；background / surface 各档仍用未调节的原色，
     // 所以滑块不会把整页底色拉亮或压暗（与 MyFileBox 的口径一致）。

@@ -22,6 +22,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -2630,6 +2631,11 @@ object Playback {
         // 起始位置写回成「上一条」。每次进入都自增，协程里每个挂起点之后都要核对一遍，
         // 只剩最后一次请求有权继续往下走。
         val requestSeq = ++playRequestSeq
+        // **在协程启动前捕获外部标记**：AppNav 一收到导航信号就会消费掉它，
+        // 异步预检里再读就晚了。捕获到局部变量才靠得住。
+        // 2026-12-21 起 networkGate 也要用（外部链接不在已保存服务器表里，
+        // 会被误判成「所属网络位置已移除」），所以捕获点再提前到两道闸之前。
+        val externalThisTime = openFromExternal
         // 网络条目先做两条「不发请求就能确定」的判断：断网、或当前网段里根本没有这台服务器。
         // 结论在发请求之前就成立，读本机状态只要毫秒级，所以放在同步段 —— 弹窗与点击
         // 同帧出现，这两种情况连转圈都不需要给。
@@ -2637,7 +2643,7 @@ object Playback {
         // 以前是直接进播放页：列表页先顿 2.5 秒（预检超时被当成「判断不了」放行），
         // 黑屏再转 3 秒（播放侧建连超时），最后才报错。同一段等待被拆成两截，
         // 中间还多赔上一次进出播放页。
-        networkGate(target)?.let { reason ->
+        networkGate(target, externalThisTime)?.let { reason ->
             Log.i("MPPplay", "起播被拦下（网络）：$reason · ${target.fileName}")
             Alerts.error(reason, Alerts.Title.PLAYBACK)
             return
@@ -2651,9 +2657,6 @@ object Playback {
         // 预热放在协程之前：这一句只是起个 IO 任务，不阻塞点击反馈，
         // 却能在导航转场那几百毫秒里把 SMB 建连/打开文件先做完
         warmUpSmbHandle(target)
-        // **在协程启动前捕获外部标记**：AppNav 一收到导航信号就会消费掉它，
-        // 异步预检里再读就晚了。捕获到局部变量才靠得住。
-        val externalThisTime = openFromExternal
         scope.launch {
             // 远程条目每次都要过一次预检（可达 + 文件还在不在）：局域网里命中已有连接
             // 是毫秒级，冷连接 200~600ms。只有超过 250ms 才出现「正在连接」——
@@ -2721,7 +2724,11 @@ object Playback {
      * 主机名、公网地址、VPN 一律放行，交给真实的连接去判断 —— 宁可多试一次，
      * 也不能把可用配置误判成不可用。
      */
-    private fun networkGate(item: VideoItem): String? {
+    private fun networkGate(item: VideoItem, fromExternal: Boolean = false): String? {
+        // 外部应用直接给的 smb:// 链接：服务器可能不在已保存列表里，也不在当前网段，
+        // 但连接参数（含临时 user:pass@）随 URI 一起带来，由 SmbDataSource 起播时自行建连。
+        // 这道闸只针对「应用内已保存的服务器」的离线判断，不该拦外部链接。
+        if (fromExternal) return null
         if (item.source != MediaSource.SMB) return null
         val server = serverFor(item) ?: return "${item.fileName} 所属网络位置已移除"
         // 与网络位置页、加入列表共用同一条合并判定，三处口径完全一致。
@@ -2867,7 +2874,15 @@ object Playback {
         // 这类文件的可读性由系统授予的 URI 权限保证；真的失效了，Media3 会在起播时
         // 报出来（那是播放过程中发生的错误，可以留在播放页）。标记在 consumeOpenPlayer()
         // 里复位，不会影响下一次普通播放。
-        if (fromExternal && item.source == MediaSource.LOCAL) return null
+        //
+        // 2026-12-21 修正：豁免不能只给 LOCAL。外部应用还会直接把 smb:// / http(s)://
+        // 链接交给本应用（network 文件管理器、磁力/在线播放器等），这些条目 source 是
+        // SMB / STREAM，原条件 `fromExternal && LOCAL` 不成立，于是照样走下面的网络存活
+        // 探测：服务器没在已保存列表里、凭据未存、或探测超时，就报「〈文件名〉已删除」。
+        // 用户 12-09 修的是本地 content:// 场景，这次复现是外部链接场景，两者同源。
+        // 外部链接同样不该用"应用内数据库/连接缓存"判活——它压根不在这些表里。
+        // 一律跳过预检，真打不开由播放页的错误态接管（与 LOCAL 口径一致）。
+        if (fromExternal) return null
         // **预检也要校验格式白名单**（2026-13）。
         //
         // 真机现象：历史记录里那条被移除支持的 .m2ts，
@@ -3857,7 +3872,10 @@ object Playback {
             .setAlbumTitle("MyPurePlayer")
             .setIsPlayable(true)
             .setIsBrowsable(false)
-        if (item.durationMs > 0L) builder.setDurationMs(item.durationMs)
+        // 外部条目在 MainActivity 里播种过时长；没播种的用本轮 state 里已解析的值，
+        // 让通知栏/系统媒体卡片也能显示总时长，不只是应用内控制条。
+        val duration = item.durationMs.takeIf { it > 0L } ?: _state.value.durationMs
+        if (duration > 0L) builder.setDurationMs(duration)
         // 封面走预压好的字节缓存（Thumbnails 在 IO 线程顺手压好），主线程零磁盘零解码；
         // 拿不到就退回应用图标，绝不为封面去读盘或读网络
         Thumbnails.cachedArtwork(item)?.let { bytes ->
@@ -5603,7 +5621,26 @@ object Playback {
         }
     }
 
+    /**
+     * 把内核后来解析出的时长同步给界面。
+     *
+     * 外部 content:// 视频尤其常见：READY 时 Timeline 还没给出长度（provider 不报 SIZE、
+     * 容器头在后面），过了几百毫秒才补上。以前只有 READY 那一瞬间抄一次，晚到的时长
+     * 永远进不了 state，控制条就一直停在 --:--、进度条分母为 0 不动。
+     */
+    private fun syncDurationFromPlayer(p: Player) {
+        val duration = p.duration
+        if (duration <= 0L || duration == C.TIME_UNSET) return
+        if (_state.value.durationMs == duration) return
+        Log.i(TAG, "时长就绪 ${duration}ms · ${_state.value.item?.fileName.orEmpty()}")
+        _state.update { it.copy(durationMs = duration) }
+    }
+
     private val playerListener = object : Player.Listener {
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            player?.let(::syncDurationFromPlayer)
+        }
+
         override fun onPlaybackStateChanged(state: Int) {
             when (state) {
                 // 延迟 400ms 再显示：seek 造成的瞬时重缓冲不应该每次都在屏幕上闪一个圈

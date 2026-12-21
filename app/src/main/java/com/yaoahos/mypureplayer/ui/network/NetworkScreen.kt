@@ -857,6 +857,9 @@ private fun ServerEditSheet(
     var password by remember { mutableStateOf(initial?.password.orEmpty()) }
     var testing by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
+    // 已保存的密码是否因本机密钥变化而读不出来：换机/还原后界面只能看到空密码，
+    // 不给诊断就会误以为自己记错了。保存成功后 Repo 会清掉这个标志，提示自动消失。
+    val credentialKeyLost by Graph.servers.credentialKeyLost.collectAsStateWithLifecycle()
 
     // **改用全站统一的 AppBottomSheet**（原来是全项目唯一残留的 M3 ModalBottomSheet）。
     //
@@ -965,6 +968,14 @@ private fun ServerEditSheet(
                 ),
                 keyboardActions = KeyboardActions(onDone = { runTest() }),
             )
+            if (initial != null && credentialKeyLost) {
+                Text(
+                    "原密码因本机密钥变化无法还原，请重新输入后保存",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = (-4).dp),
+                )
+            }
 
             // **与 SortLayoutSheet 的按钮区逐字对齐**（2026-12-09）：
             // 两边都是 AppBottomSheet，按钮样式不该有两套。原来这里混用了两个组件 ——

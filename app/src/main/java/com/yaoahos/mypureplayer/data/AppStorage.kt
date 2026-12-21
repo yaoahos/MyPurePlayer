@@ -145,11 +145,51 @@ object AppStorage {
             sb.append("\n===== ${f.name} =====\n")
             val text = f.bufferedReader().use { it.readText() }
             val left = (EXPORT_LIMIT - written).toInt()
-            val slice = if (text.length > left) text.take(left) else text
+            val rawSlice = if (text.length > left) text.take(left) else text
+            // 导出前脱敏：日志是交给用户/第三方排查用的，不能把完整文件路径带出去。
+            // 本地诊断仍看得到全路径（文件本身留在应用私有目录），只在交出的这一份替换。
+            val slice = redactLogPaths(rawSlice)
             sb.append(slice)
-            written += slice.length
+            written += rawSlice.length
         }
         sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * 导出脱敏：把「能定位到用户文件的完整路径」换成 `文件名@目录哈希`，
+     * 错误码、时长、来源等诊断字段原样保留，不影响判断是权限、系统出图还是解码失败。
+     *
+     * 覆盖两类入口：
+     *  - 缩略图诊断行里 `uri=` / `path=` 两个字段（见 Thumbnails.thumbDiag）；
+     *  - 崩溃堆栈异常 message 里夹带的本地路径（FileNotFoundException 等）。
+     * SMB URI 里的 `user:pass@` 一并去掉——即便写入端已剥过，导出端再兜一层。
+     */
+    private fun redactLogPaths(text: String): String {
+        // 用「下一个已知字段」作边界，path 含空格时才能整段取到，不会只脱敏前半截
+        val kv = Regex("""\b(uri|path)=(.+?)(?=\s+(?:sys|src|uri|path|dur|err)=|\s*$)""")
+        val bare = Regex("""(?:file://)?/storage/[^\s,;)"']+""")
+        val step1 = kv.replace(text) { m -> "${m.groupValues[1]}=${redactPath(m.groupValues[2])}" }
+        return bare.replace(step1) { m -> redactPath(m.value) }
+    }
+
+    private fun redactPath(raw: String): String {
+        if (raw.isEmpty() || raw == "-") return raw
+        val noCred = raw.replace(Regex("""//[^/@\s]+:[^/@\s]+@"""), "//")
+        val scheme = when {
+            noCred.startsWith("smb://", true) -> noCred.substring(0, 6)
+            noCred.startsWith("cifs://", true) -> noCred.substring(0, 7)
+            noCred.startsWith("file://", true) -> noCred.substring(0, 7)
+            noCred.startsWith("content://", true) -> noCred.substring(0, 10)
+            noCred.startsWith("https://", true) -> noCred.substring(0, 8)
+            noCred.startsWith("http://", true) -> noCred.substring(0, 7)
+            else -> ""
+        }
+        val body = noCred.substring(scheme.length).substringBefore('?').substringBefore('#')
+        val slash = body.lastIndexOf('/')
+        val name = if (slash >= 0) body.substring(slash + 1) else body
+        val dir = if (slash > 0) body.substring(0, slash) else ""
+        val tag = if (dir.isEmpty()) "-" else Integer.toHexString(dir.hashCode()).padStart(8, '0').take(6)
+        return "$scheme$name@$tag"
     }
 
     /** 单次导出的文本上限：够看清一次崩溃的前因后果，又不至于让分享面板等太久 */

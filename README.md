@@ -4,10 +4,10 @@ MyPurePlayer 是一个只做视频播放的 Android 客户端，使用 Kotlin + 
 
 - 项目名：`MyPurePlayer`
 - 包名：`com.yaoahos.mypureplayer`
-- 当前版本：`1.1.4`（versionCode 15）
+- 当前版本：`1.1.5`（versionCode 16）
 - 最低系统：Android 7.0（API 24）
 - 编译 SDK：Android SDK Platform 37；目标 SDK：Android 16（API 36）
-- 发布资产：`MyPurePlayer-1.1.4-release.apk`
+- 发布资产：`MyPurePlayer-1.1.5-release.apk`
 - 发布下载：[Releases](https://github.com/yaoahos/MyPurePlayer/releases)
 
 > 本项目为独立开发的播放器，与任何品牌厂商均无关联。
@@ -206,6 +206,12 @@ MyPurePlayer/
 ---
 
 ## 八、版本记录
+
+**2026/12/22 · 1.1.5**
+- 优化：导出的日志对文件路径脱敏，只保留文件名与目录哈希
+- 优化：SMB 与 WebDAV 保存的密码因本机密钥变化失效时给出说明
+- 修复：动态取色切换壁纸后主色不更新
+- 修复：从外部应用打开视频时没有播放进度与总时长
 
 **2026/12/21 · 1.1.4**
 - 新增：「主题模式」中可调节主题色的饱和度与亮度

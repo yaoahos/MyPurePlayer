@@ -125,6 +125,8 @@ fun BackupScreen(navController: NavHostController) {
     var davUser by remember { mutableStateOf(seed?.username.orEmpty()) }
     var davPassword by remember { mutableStateOf(seed?.password.orEmpty()) }
     var showDavPassword by remember { mutableStateOf(false) }
+    // 已保存的 WebDAV 密码是否因本机密钥变化读不出来（换机/还原后会看到空密码）
+    var davKeyLost by remember { mutableStateOf(false) }
     // 云端备份口令：落盘（Keystore 加密），定时任务在后台也要能取到
     var backupPassword by remember { mutableStateOf(seed?.backupPassword.orEmpty()) }
     var showBackupPassword by remember { mutableStateOf(false) }
@@ -209,6 +211,7 @@ fun BackupScreen(navController: NavHostController) {
         lastSyncAt = saved.lastSyncAt
         lastResult = saved.lastResult
         savedConfig = saved
+        davKeyLost = BackupPrefs.credentialKeyLost()
         // 所有字段一次性带上真实值再进场，标签不会从「居中」跳到「上浮」
         loaded = true
     }
@@ -307,7 +310,14 @@ fun BackupScreen(navController: NavHostController) {
             busyOp = null
             r.onSuccess {
                 savedConfig = config()
-                Notice.success("已保存")
+                davKeyLost = false
+                // http 仍可用，但 Basic 口令是 Base64 明文，同网段可嗅探：
+                // 保存成功时合并成一条警告，不与「已保存」分成两次（Notice 会去重）。
+                if (davUrl.trim().startsWith("http://", true) && davPassword.isNotBlank()) {
+                    Notice.warn("已保存；http 明文传输密码有泄露风险，建议改用 https")
+                } else {
+                    Notice.success("已保存")
+                }
             }.onFailure { Notice.error(IssueText.reason(it, "保存失败")) }
         }
     }
@@ -565,6 +575,14 @@ fun BackupScreen(navController: NavHostController) {
                     },
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
                 )
+                if (davKeyLost) {
+                    Text(
+                        "原密码因本机密钥变化无法还原，请重新输入后保存",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp),
+                    )
+                }
                 if (davUrl.trim().startsWith("http://", true)) {
                     Text(
                         "http 为明文传输，建议改用 https",

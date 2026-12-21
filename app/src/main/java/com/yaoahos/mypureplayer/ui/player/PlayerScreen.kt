@@ -792,7 +792,10 @@ fun PlayerScreen(navController: NavHostController) {
     var frozenPosition by remember { mutableStateOf(0L) }
     val switching = state.preparing && state.item?.id != shownItem?.id
     if (!switching) frozenPosition = playbackPosition.value
-    LaunchedEffect(state.item?.id, state.preparing) {
+    // durationMs 也要进 key：外部 content:// 的总时长可能在 READY 之后才由 Timeline
+    // 解析出来。只按 item/preparing 对齐的话，晚到的 durationMs 永远不会被 shownDuration
+    // 接住，右侧就一直是 --:--、进度条分母为 0，即使位置在走比例也恒为 0。
+    LaunchedEffect(state.item?.id, state.preparing, state.durationMs) {
         // 没有在换片窗口里（或本来就是同一条）就直接对齐
         if (!state.preparing || shownItem?.id == state.item?.id) {
             shownItem = state.item

@@ -50,6 +50,14 @@ class ServerRepo(context: Context) {
     private val _servers = MutableStateFlow<List<SmbServer>>(emptyList())
     val servers: StateFlow<List<SmbServer>> = _servers.asStateFlow()
 
+    /**
+     * 已保存的共享密码是否因本机 Keystore 钥匙丢失而无法还原。
+     * 用于编辑面板给出「不是你记错密码，是本机密钥变了，请重新输入」的诊断，
+     * 而不是让用户对着「认证失败」反复猜。
+     */
+    private val _credentialKeyLost = MutableStateFlow(false)
+    val credentialKeyLost: StateFlow<Boolean> = _credentialKeyLost.asStateFlow()
+
     private fun decryptAll(stored: List<StoredServer>): List<SmbServer> = stored.map { s ->
         // 老版本把地址与共享目录拼成一个字段（如 192.168.1.5Backup），这里在加载时拆回去，
         // 否则这条记录永远连不上，只能靠用户自己发现并手动改
@@ -71,6 +79,12 @@ class ServerRepo(context: Context) {
             password = cipher.encrypt(s.password),
             domain = s.domain, share = s.share,
         )
+    }
+
+    /** 保存成功后同步清除「钥匙丢失」诊断标志（encryptAll 已用当前钥匙重写全部密码） */
+    private fun commitCredentialRestored() {
+        cipher.clearKeyLost()
+        _credentialKeyLost.value = false
     }
 
     suspend fun load() {
@@ -95,6 +109,7 @@ class ServerRepo(context: Context) {
                 .onFailure { android.util.Log.w("ServerRepo", "凭据加密迁移失败，下次启动重试", it) }
         }
         _servers.value = unique
+        _credentialKeyLost.value = cipher.keyLost
     }
 
     suspend fun upsert(server: SmbServer): SmbServer = rw.withLock {
@@ -116,6 +131,7 @@ class ServerRepo(context: Context) {
         val stamped = next.toList()
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        commitCredentialRestored()
         // 账号密码改过之后，历史条目此前记下的认证失败结论必须立即失效，
         // 否则用户重新填好密码仍会被「已失效」拦在加入列表/定位之外。
         SmbClient.invalidate(target.id)
@@ -135,6 +151,7 @@ class ServerRepo(context: Context) {
         val stamped = items.toList()
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        commitCredentialRestored()
         // 恢复备份等于整组配置重写，旧的认证结论一律作废。
         stamped.forEach { SmbClient.invalidate(it.id) }
     }
@@ -143,6 +160,7 @@ class ServerRepo(context: Context) {
         val stamped = _servers.value.filterNot { it.id == id }
         store.write(encryptAll(stamped))
         _servers.value = stamped
+        commitCredentialRestored()
         SmbClient.invalidate(id)
     }
 

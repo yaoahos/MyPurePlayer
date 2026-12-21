@@ -2,8 +2,12 @@ package com.yaoahos.mypureplayer
 
 import android.app.Activity
 import android.app.Application
+import android.app.WallpaperManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.StrictMode
+import android.util.Log
 import com.yaoahos.mypureplayer.data.BackupPrefs
 import com.yaoahos.mypureplayer.data.CloudBackupScheduler
 import com.yaoahos.mypureplayer.data.Graph
@@ -11,6 +15,9 @@ import com.yaoahos.mypureplayer.data.UpdateChecker
 import com.yaoahos.mypureplayer.data.UpdateLog
 import com.yaoahos.mypureplayer.data.UpdatePrompt
 import com.yaoahos.mypureplayer.media.Thumbnails
+import com.yaoahos.mypureplayer.ui.theme.WallpaperColorBus
+import com.yaoahos.mypureplayer.ui.theme.isSystemWallpaperChange
+import com.yaoahos.mypureplayer.ui.theme.wallpaperColorSupported
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,8 +45,35 @@ class App : Application() {
         if (BuildConfig.DEBUG) installStrictMode()
         Graph.init(this)
         registerActivityWindowTracking()
+        attachWallpaperWatcher()
         prepareCloudBackup()
         autoCheckUpdate()
+    }
+
+    /**
+     * 动态取色的种子来源：应用进程存活期间常驻监听桌面壁纸色变化。
+     *
+     * 之前把监听放在 Composable 里，换壁纸发生在系统设置页时本应用退到后台，
+     * MIUI/HyperOS 不保证回调能投给后台组合；回到前台再重算也仍读的是 SystemUI
+     * 卡在旧值的 accent overlay。这里与 MyFileBox / MySafePass 同构：Application
+     * 收到系统回调就把新种子推给 [WallpaperColorBus]，主题层订阅后前后台都重算。
+     *
+     * 只认 FLAG_SYSTEM（桌面壁纸）；单独换锁屏壁纸不该改主色。监听跟随进程生命周期，
+     * 进程回收即消失，无轮询、无后台唤醒。
+     */
+    private fun attachWallpaperWatcher() {
+        if (!wallpaperColorSupported()) return
+        val app = this
+        val listener = WallpaperManager.OnColorsChangedListener { colors, which ->
+            if (!isSystemWallpaperChange(which)) return@OnColorsChangedListener
+            WallpaperColorBus.publish(app, colors)
+        }
+        runCatching {
+            WallpaperManager.getInstance(app)
+                .addOnColorsChangedListener(listener, Handler(Looper.getMainLooper()))
+        }.onFailure {
+            Log.w("MPP-THEME", "壁纸色监听注册失败：${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     /**

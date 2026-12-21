@@ -85,6 +85,12 @@ object BackupPrefs {
     @Volatile
     private var cachedDeviceId: String? = null
 
+    /** 已保存的 WebDAV 密码是否因本机 Keystore 钥匙丢失而无法还原 */
+    @Volatile
+    private var credentialKeyLostFlag = false
+
+    fun credentialKeyLost(): Boolean = credentialKeyLostFlag
+
     /** 页面首帧用；进程刚起、还没读过时是 null */
     fun cachedConfig(): WebDavConfig? = cached
 
@@ -117,6 +123,7 @@ object BackupPrefs {
             lastResult = prefs[Keys.lastResult].orEmpty(),
         )
         cached = config
+        credentialKeyLostFlag = cipher.keyLost
         return config
     }
 
@@ -132,6 +139,9 @@ object BackupPrefs {
             it[Keys.deviceName] = DeviceProfile.displayName(config.deviceName)
             it[Keys.autoHours] = config.autoHours
         }
+        // 两个密码字段已用当前钥匙重写，旧标志失效
+        cipher.clearKeyLost()
+        credentialKeyLostFlag = false
         cached = config
     }
 

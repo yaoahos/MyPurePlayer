@@ -219,13 +219,15 @@ fun SettingsScreen(navController: NavHostController) {
                             !settings.dynamicColor -> ThemePalette.fromKey(settings.themePalette).label
                             // 动态取色开了但没生效时，这里必须说实话：
                             // 否则用户看到"跟随壁纸"而界面还是靛蓝，会以为开关坏了
-                            ThemeRuntime.dynamicStatus == DynamicColorStatus.ACTIVE -> "跟随壁纸"
+                            ThemeRuntime.dynamicStatus == DynamicColorStatus.ACTIVE ||
+                                ThemeRuntime.dynamicStatus == DynamicColorStatus.PENDING -> "跟随壁纸"
                             else -> "未生效 · ${ThemePalette.fromKey(settings.themePalette).label}"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = if (
                             settings.dynamicColor &&
                             ThemeRuntime.dynamicStatus != DynamicColorStatus.ACTIVE &&
+                            ThemeRuntime.dynamicStatus != DynamicColorStatus.PENDING &&
                             ThemeRuntime.dynamicStatus != DynamicColorStatus.OFF
                         ) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )

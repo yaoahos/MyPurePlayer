@@ -11,9 +11,11 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Rational
 import androidx.core.app.ActivityCompat
@@ -46,9 +48,11 @@ import com.yaoahos.mypureplayer.ui.components.NoticeOverlay
 import com.yaoahos.mypureplayer.ui.components.UpdatePromptHost
 import com.yaoahos.mypureplayer.ui.theme.MyPurePlayerTheme
 import com.yaoahos.mypureplayer.ui.theme.ThemePalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -410,6 +414,16 @@ class MainActivity : FragmentActivity() {
             else -> queryName(data) ?: Uri.decode(data.lastPathSegment.orEmpty()).ifBlank { "视频" }
         }
         lifecycleScope.launch {
+            // 外部视频的条目是现造的，没有 MediaStore 扫描快照，又是临时播放不写历史，
+            // 若不在这里播种时长，播放页一开始就没有分母：右侧一直 --:--、进度条
+            // 即使位置在走也算不出比例。MediaStore 查询/文件头都在 IO 线程做，
+            // 并设 800ms 上限，慢 provider 不会拖住进播放页。
+            val externalDuration = when (scheme) {
+                "smb", "cifs", "http", "https", "ftp" -> 0L
+                else -> withTimeoutOrNull(800L) {
+                    withContext(Dispatchers.IO) { queryVideoDuration(data) }
+                } ?: 0L
+            }
             val item = when (scheme) {
                 "smb", "cifs" -> buildSmbIntentItem(data, name)
                 "http", "https", "ftp" -> VideoItem(
@@ -425,6 +439,7 @@ class MainActivity : FragmentActivity() {
                     fileName = name,
                     uri = data.toString(),
                     source = MediaSource.LOCAL,
+                    durationMs = externalDuration,
                     // file:// 入口必须带真实路径，否则同目录外挂字幕探测会落空
                     localPath = if (scheme == "file") data.path else null,
                 )
@@ -497,6 +512,51 @@ class MainActivity : FragmentActivity() {
             folderKey = folder,
             folderName = parsed.share.substringAfterLast('/', parsed.share),
         )
+    }
+
+    /**
+     * 外部条目起播前能拿到的时长：先查 MediaStore（纯数据库，最快），
+     * 再退到文件头解析。file:// 走真实路径；content:// 通过 ContentResolver，
+     * 兼容文件管理器等不暴露 MediaStore.DURATION 的 provider。
+     * 只用于填控制条分母，读不到就返回 0，由播放器的 Timeline 回调补上。
+     */
+    private fun queryVideoDuration(uri: Uri): Long {
+        val fromStore = runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Video.Media.DURATION),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getLong(idx) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+        if (fromStore > 0L) return fromStore
+
+        return when (uri.scheme?.lowercase().orEmpty()) {
+            "file" -> {
+                val path = uri.path
+                if (path.isNullOrBlank()) 0L
+                else retrieverDuration { it.setDataSource(path) }
+            }
+            "content" -> retrieverDuration { it.setDataSource(this@MainActivity, uri) }
+            else -> 0L
+        }
+    }
+
+    private fun retrieverDuration(setup: (MediaMetadataRetriever) -> Unit): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            setup(retriever)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun queryName(uri: Uri): String? = runCatching {
