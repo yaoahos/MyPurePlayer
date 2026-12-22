@@ -3110,7 +3110,11 @@ object Playback {
         persistQueue()
         when {
             index < playingIndex -> _state.update { it.copy(queueIndex = playingIndex - 1, queueSize = next.size) }
-            index == playingIndex -> requestStart(index.coerceAtMost(next.lastIndex))
+            // 删除的正是正在播的那一集，下一集补上来：同样接着它自己的进度，不从片头重播。
+            index == playingIndex -> {
+                val target = index.coerceAtMost(next.lastIndex)
+                requestStart(target, next.getOrNull(target)?.let(::resumePositionOf) ?: 0L)
+            }
             else -> _state.update { it.copy(queueSize = next.size) }
         }
     }
@@ -3193,7 +3197,9 @@ object Playback {
             // "我删了个视频，历史里多出一条不相干的新记录，扬声器还自己响了"。
             playing != null && predicate(playing) ->
                 if (_state.value.playing) {
-                    requestStart((playingIndex - removedBefore).coerceIn(0, kept.lastIndex))
+                    // 同上：下一集补上来时接着它自己的进度，别把看过的进度冲成片头
+                    val target = (playingIndex - removedBefore).coerceIn(0, kept.lastIndex)
+                    requestStart(target, kept.getOrNull(target)?.let(::resumePositionOf) ?: 0L)
                 } else {
                     stopInternal()
                     // 当前项的文件已经没了，界面不该再挂着一个播不了的条目
@@ -6196,15 +6202,24 @@ object Playback {
         val hasNext = index >= 0 && index < size - 1
         // 播放顺序：0 不连播 / 1 顺序 / 2 列表循环 / 3 单集循环 / 4 随机。
         // 旧版本只有「自动播放下一个」开关，已在 Prefs 里迁移到 0/1，老用户行为不变。
+        //
+        // 自动连播到下一集时**接着那一集原有的进度**，与手动 next()/playAt() 同一规则。
+        // 过去这里用 requestStart 的默认起点 0：下一集从片头重播，更糟的是起播后的
+        // 进度轮询会把 0 写回历史，等于把下一集原本记下的进度清掉 —— 用户看到的正是
+        // 「自动播下一个，进度没了、还从头开始」。单集循环例外：它就是重播当前这一集。
+        fun startNext(nextIndex: Int) {
+            val target = activeItems.getOrNull(nextIndex)
+            requestStart(nextIndex, target?.let(::resumePositionOf) ?: 0L)
+        }
         when (effectivePlayMode()) {
             3 -> requestStart(index, 0L) // 单集循环：从头重播当前这一集
-            2 -> if (size > 0) requestStart(if (hasNext) index + 1 else 0) else finishQueue()
+            2 -> if (size > 0) startNext(if (hasNext) index + 1 else 0) else finishQueue()
             4 -> {
                 val picked = nextShuffleIndex()
                 // 一轮里的每集都播过一次了：停在最后一帧，不重新开始下一轮
-                if (picked != null) requestStart(picked, 0L) else finishQueue()
+                if (picked != null) startNext(picked) else finishQueue()
             }
-            1 -> if (hasNext) requestStart(index + 1) else finishQueue()
+            1 -> if (hasNext) startNext(index + 1) else finishQueue()
             else -> finishQueue()
         }
     }
