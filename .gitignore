@@ -38,9 +38,10 @@ mapping.txt
 # ---- 临时抓图目录（README 界面预览用的 docs/screenshots 需纳入版本控制，不忽略）----
 .tmp/
 
-# ---- 本机写作参考与协作备忘（不纳入版本控制）----
+# ---- 本机写作参考、协作备忘与 AI 协作指引（不纳入版本控制）----
 changelog-spec.md
 motion-prompt.md
+/AGENTS.md
 
 # ---- 工具本地状态：含本机路径日志、截图等 ----
 .workbuddy/
