@@ -87,6 +87,7 @@ import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
 import com.yaoahos.mypureplayer.ui.components.appGlassSurface
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
+import androidx.compose.foundation.layout.widthIn
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
 import kotlinx.coroutines.launch
 
@@ -197,8 +198,9 @@ fun PlaylistScreen(navController: NavHostController) {
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
+            // 播放列表首页保持单列（平板端不做多列优化）；详情内部页面仍保留平板多列。
             LazyColumn(
-                Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(
                     start = PageMetrics.HPad,
                     end = PageMetrics.HPad,
@@ -337,7 +339,7 @@ fun PlaylistScreen(navController: NavHostController) {
         AlertDialog(
             shape = RoundedCornerShape(26.dp),
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
-            modifier = Modifier.alertDialogGlassSurface(),
+            modifier = Modifier.widthIn(max = PageMetrics.DialogMaxWidth).alertDialogGlassSurface(),
             tonalElevation = 0.dp,
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名列表") },
@@ -384,7 +386,7 @@ fun PlaylistScreen(navController: NavHostController) {
         AlertDialog(
             shape = RoundedCornerShape(26.dp),
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
-            modifier = Modifier.alertDialogGlassSurface(),
+            modifier = Modifier.widthIn(max = PageMetrics.DialogMaxWidth).alertDialogGlassSurface(),
             tonalElevation = 0.dp,
             onDismissRequest = { createOpen = false },
             title = { Text("创建播放列表") },

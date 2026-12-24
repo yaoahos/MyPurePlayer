@@ -33,7 +33,8 @@ import java.util.Locale
  */
 object ConfigBackup {
 
-    const val SCHEMA = 2
+    // 3：Payload 增加 levelLayouts（逐层排列与排序覆盖）
+    const val SCHEMA = 3
 
     /**
      * 1.0.0 时代云端只有这一个固定文件（上传即覆盖）。1.0.1 起改为「一设备一份」，
@@ -71,6 +72,11 @@ object ConfigBackup {
         val queue: List<VideoItem> = emptyList(),
         /** 用户自建播放列表 */
         val playlists: List<Playlist> = emptyList(),
+        /**
+         * 逐层排列与排序覆盖（local:root / local:<bucketId> / smb:<serverId>:<path> / playlist:<id>）。
+         * 旧备份没有这一项时为空表：恢复后清空本机残留，与备份快照一致。
+         */
+        val levelLayouts: Map<String, LevelLayout> = emptyMap(),
     )
 
     @Serializable
@@ -123,6 +129,7 @@ object ConfigBackup {
         val subtitleEdge: Int = SubtitleDefaults.EDGE,
         /** 字幕位置：-100 贴底 / 0 默认 / +100 贴顶 */
         val subtitleLiftPct: Float = 0f,
+        val subtitleBitmapBrightness: Int = SubtitleDefaults.BITMAP_BRIGHTNESS,
         val newBadgeSince: Long = 0L,
         /** 最近一次点「全部恢复」的时刻：恢复之后播过的视频才摘掉角标 */
         val newBadgeResetAt: Long = 0L,
@@ -132,6 +139,8 @@ object ConfigBackup {
         val lastRemotePlayedId: String = "",
         val lastRemotePlayedPath: String = "",
         val landscapeFlip: Boolean = true,
+        val followVideoOrientation: Boolean = true,
+        val layoutAllLevels: Boolean = true,
         val playerTopActions: String = "",
         val playerBottomActions: String = "",
         val playerHiddenActions: String = "",
@@ -270,6 +279,7 @@ object ConfigBackup {
                 subtitleColor = s.subtitleColor,
                 subtitleEdge = s.subtitleEdge,
                 subtitleLiftPct = s.subtitleLiftPct,
+                subtitleBitmapBrightness = s.subtitleBitmapBrightness,
                 newBadgeSince = s.newBadgeSince,
                 newBadgeResetAt = s.newBadgeResetAt,
                 lastLocalPlayedId = s.lastLocalPlayedId,
@@ -277,6 +287,8 @@ object ConfigBackup {
                 lastRemotePlayedId = s.lastRemotePlayedId,
                 lastRemotePlayedPath = s.lastRemotePlayedPath,
                 landscapeFlip = s.landscapeFlip,
+                followVideoOrientation = s.followVideoOrientation,
+                layoutAllLevels = s.layoutAllLevels,
                 playerTopActions = s.playerTopActions,
                 playerBottomActions = s.playerBottomActions,
                 playerHiddenActions = s.playerHiddenActions,
@@ -290,6 +302,7 @@ object ConfigBackup {
             history = Graph.history.history.value,
             queue = Graph.queue.load(),
             playlists = Graph.playlists.playlists.value,
+            levelLayouts = Graph.levelLayouts.layouts.value,
         )
         return json.encodeToString(Payload.serializer(), payload)
     }
@@ -321,6 +334,11 @@ object ConfigBackup {
             .map { pl -> pl.copy(videos = pl.videos.distinctBy { v -> v.id }) }
         payload.settings?.let {
             Graph.settings.restore(it)
+            // 逐层覆盖随备份一起迁移：
+            // · 全局统一模式：清掉本机与旧备份残留的逐层覆盖（否则之后关掉开关旧设置会冒出来）；
+            // · 逐层模式：用备份里的覆盖表整体替换（空表也清空本机残留，保持与备份快照一致）。
+            if (it.layoutAllLevels) Graph.levelLayouts.clearAll()
+            else Graph.levelLayouts.replaceAll(payload.levelLayouts)
             sections++
         }
         if (payload.smbServers.isNotEmpty()) {

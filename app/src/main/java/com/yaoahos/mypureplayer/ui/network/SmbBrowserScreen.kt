@@ -21,14 +21,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
@@ -102,6 +99,7 @@ import com.yaoahos.mypureplayer.ui.components.MediaSortDraft
 import com.yaoahos.mypureplayer.ui.components.MediaSortDraftSaver
 import com.yaoahos.mypureplayer.ui.components.mediaDuration
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
@@ -230,15 +228,33 @@ fun SmbBrowserScreen(
     // 语义完全等价（等上一轮收尾再继续），但不再有任何轮询开销。
     val reloadMutex = remember { kotlinx.coroutines.sync.Mutex() }
     var reloadRunning by remember { mutableStateOf(false) }
-    var gridMode by rememberSaveable { mutableStateOf(settings.smbBrowserGrid) }
+    val levelKey = com.yaoahos.mypureplayer.data.LevelLayoutRepo.smbKey(serverId, path)
+    val levelLayouts by Graph.levelLayouts.layouts.collectAsStateWithLifecycle()
+    // 全局模式读设置；逐层模式优先读本目录保存值，没改过则沿用全局当前值作为起点
+    fun initialLayout(): com.yaoahos.mypureplayer.data.LevelLayout {
+        if (!settings.layoutAllLevels) {
+            levelLayouts[levelKey]?.let { return it }
+        }
+        return com.yaoahos.mypureplayer.data.LevelLayout(
+            grid = settings.smbBrowserGrid,
+            sort = settings.smbBrowserSort,
+            ascending = settings.smbBrowserAscending,
+        )
+    }
+    val initial = initialLayout()
+    var gridMode by rememberSaveable { mutableStateOf(initial.grid) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var sortName by rememberSaveable { mutableStateOf(settings.smbBrowserSort) }
-    var ascending by rememberSaveable { mutableStateOf(settings.smbBrowserAscending) }
-    LaunchedEffect(settings.smbBrowserSort, settings.smbBrowserAscending, settings.smbBrowserGrid) {
-        sortName = settings.smbBrowserSort
-        ascending = settings.smbBrowserAscending
-        gridMode = settings.smbBrowserGrid
+    var sortName by rememberSaveable { mutableStateOf(initial.sort) }
+    var ascending by rememberSaveable { mutableStateOf(initial.ascending) }
+    LaunchedEffect(
+        settings.smbBrowserSort, settings.smbBrowserAscending, settings.smbBrowserGrid,
+        settings.layoutAllLevels, levelLayouts[levelKey],
+    ) {
+        val sync = initialLayout()
+        sortName = sync.sort
+        ascending = sync.ascending
+        gridMode = sync.grid
     }
     // 面板的预览会立刻改进上面的正式设置（按一下排序就变了），快照若在旋转时丢掉，
     // 再点「取消」回滚到的就是被预览改过的值 —— 回不到打开面板之前。
@@ -299,11 +315,14 @@ fun SmbBrowserScreen(
             } else {
                 loading = true
             }
-            // 超时分两档：有缓存时短超时快速失败、继续看旧列表；没缓存（首次进目录 /
-            // 冷启动）必须给足建连时间——SMB 握手本身就要 20s，再加认证与列目录，
-            // 一律 20s 会在握手没结束时就把页面判成「响应超时进不去」。
-            // 注意这里只取消协程，阻塞的 smbj 调用仍会跑完，所以上限按最坏冷连接给。
-            val listTimeout = if (cached != null) 20_000L else 70_000L
+            // 列目录不再套软件自设的短超时：20s 的等待上限会在连接慢或服务端
+            // 刚唤醒时把正常请求误判成「网络位置响应超时」。真正的失败与耗时
+            // 交给 SMB 协议自身的超时（建连 8s、读写 45s）给出，这里只在
+            // 「有缓存且是下拉刷新」时给一个宽松上限，避免网络卡死时协程永挂。
+            // 协议自身已把控制类请求收紧到秒级（建连 4s、事务 3s、读 25s），且
+            // SmbClient.withConnection 自身只重建一次连接；这里保险 18s，让
+            // 「进入目录」最坏也能在 2 次建连+列表失败后及时出结论，不再干等 180s。
+            val listTimeout = if (cached != null) 12_000L else 18_000L
             val listed = runCatching {
                 kotlinx.coroutines.withTimeoutOrNull(listTimeout) {
                     SmbClient.list(srv, path, force = isPull)
@@ -324,7 +343,7 @@ fun SmbBrowserScreen(
                 }
                 listed.getOrNull() == null -> {
                     if (cached == null) {
-                        val msg = "网络位置响应超时"
+                        val msg = SmbErrors.describe(srv, java.io.IOException("列目录超时"))
                         error = msg
                         navController.popBackStack()
                         Alerts.error(msg, Alerts.Title.LOCATION)
@@ -466,7 +485,8 @@ fun SmbBrowserScreen(
     // 「在文件夹中显示」的目标定位：列表 state 必须在下面 activeServer 提前返回之前创建，
     // 否则服务器缺失时重组会跳过 remember、回来后 state 归属错位。
     val gridState = rememberLazyGridState()
-    val listState = rememberLazyListState()
+    // addMode 也走 LazyVerticalGrid(columns = listRowColumns())：宽屏分 2~3 列
+    val listState = rememberLazyGridState()
     val focusIndex = remember(visibleVideos, activeFocus) {
         if (activeFocus.isBlank()) -1
         else visibleVideos.indexOfFirst { FileLocation.matches(it, activeFocus) }
@@ -480,8 +500,8 @@ fun SmbBrowserScreen(
         // 是同一个 if 里的，没有子文件夹时列表里没有任何前置项。少算这一档会多滚两格，
         // 在宫格里正好把被定位的那一条滚出屏幕（看起来像没定位）。
         val headerItems = if (filteredFolders.isEmpty()) 0 else 2 + filteredFolders.size
-        // addMode 是 LazyColumn（listState）；普通浏览的宫格与列表都是基于 gridState 的
-        // LazyVerticalGrid（列表模式只是把格子缩到一行高），这里必须跟布局走。
+        // addMode 与普通浏览的宫格/列表都是 LazyVerticalGrid（列表模式只是把格子缩到一行高），
+        // 这里必须跟布局走。
         if (addMode) {
             listState.scrollToItem((headerItems + focusIndex).coerceAtLeast(0))
         } else {
@@ -510,6 +530,8 @@ fun SmbBrowserScreen(
     // 逐条调用会重演「全局版本广播引发的请求风暴」。
     val warmedThumbs = remember(path, activeServer?.id) { mutableSetOf<String>() }
     LaunchedEffect(visibleVideos, filteredFolders.size, activeServer?.id, addMode) {
+        // 加入播放列表模式只挑文件，不预热/生成缩略图，避免大目录加入时产生大量远端读取
+        if (addMode) return@LaunchedEffect
         val srv = activeServer ?: return@LaunchedEffect
         snapshotFlow {
             // 分支内分别读取，避免 if/else 被推断成共同父类型 ScrollableState
@@ -886,7 +908,8 @@ fun SmbBrowserScreen(
                     // 加入播放列表模式：固定用列表形式（不受浏览页的宫格设置影响）。
                     // 文件夹左侧=进入目录、右侧复选框=勾选整个目录的直属视频；
                     // 视频整行=勾选/取消选择，右侧复选框同步显示状态。
-                    addMode -> LazyColumn(
+                    addMode -> LazyVerticalGrid(
+                        columns = listRowColumns(),
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
@@ -895,10 +918,11 @@ fun SmbBrowserScreen(
                             top = 4.dp,
                             bottom = 16.dp,
                         ),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (filteredFolders.isNotEmpty()) {
-                            item { MediaSectionLabel("文件夹") }
+                            item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("文件夹") }
                         }
                         items(filteredFolders, key = { "d${it.url}" }) { folder ->
                             AddModeFolderRow(
@@ -913,7 +937,7 @@ fun SmbBrowserScreen(
                             )
                         }
                         if (visibleVideos.isNotEmpty()) {
-                            item { MediaSectionLabel("视频") }
+                            item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("视频") }
                         }
                         items(visibleVideos, key = { it.id }) { video ->
                             AddModeVideoRow(
@@ -1114,9 +1138,21 @@ fun SmbBrowserScreen(
                 ascending = asc
                 sortDraft = null
                 sortScrollSnapshotNet = null
-                scope.launch {
+                scope.launchUi {
                     if (addMode) listState.scrollToItem(0) else gridState.scrollToItem(0)
-                    Graph.settings.setSmbBrowserLayout(grid, key.name, asc)
+                    if (settings.layoutAllLevels) {
+                        Graph.settings.setSmbBrowserLayout(grid, key.name, asc)
+                    } else {
+                        // 逐层模式：只写当前目录，其它目录与全局设置都不受影响
+                        Graph.levelLayouts.put(
+                            levelKey,
+                            com.yaoahos.mypureplayer.data.LevelLayout(
+                                grid = grid,
+                                sort = key.name,
+                                ascending = asc,
+                            ),
+                        )
+                    }
                 }
             },
         )
@@ -1215,8 +1251,16 @@ private fun PageTopBarHost(
                     title = title,
                     subtitle = subtitle,
                     onBack = onBack,
-                    // 加入页右上角只保留一个全选图标，信息层级与本地选择页一致
+                    // 加入页右上角与本地选择页一致：搜索当前页文件夹与视频 + 全选
                     actions = {
+                        IconButton(onClick = onToggleSearch) {
+                            Icon(
+                                Icons.Rounded.Search,
+                                contentDescription = if (searchOpen) "关闭搜索" else "搜索",
+                                tint = if (searchOpen) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                         IconButton(onClick = onToggleSelectAll) {
                             Icon(
                                 // 全选/取消全选用不同图形（2026-12-12 用户要求）
@@ -1331,7 +1375,8 @@ private fun AddModeFolderRow(
                     onClickLabel = "打开文件夹",
                     onClick = onEnterFolder,
                 )
-                .padding(vertical = 8.dp),
+                // 与本机选择文件夹页一致：亮片与图标之间留出空隙
+                .padding(start = 6.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1381,7 +1426,12 @@ private fun AddModeVideoRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(width = 100.dp, height = 58.dp)) {
-            VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = PageMetrics.ThumbRadius)
+            VideoThumb(
+                item,
+                Modifier.fillMaxSize(),
+                cornerRadius = PageMetrics.ThumbRadius,
+                allowGenerate = false,
+            )
             DurationBadge(
                 Formats.formatDuration(item.durationMs),
                 Modifier.align(Alignment.BottomEnd).padding(3.dp),

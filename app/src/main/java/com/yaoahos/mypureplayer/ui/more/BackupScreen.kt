@@ -838,8 +838,8 @@ fun BackupScreen(navController: NavHostController) {
                     title = label,
                     subtitle = when (hours) {
                         0 -> "不再自动上传，手动上传不受影响"
-                        6 -> "一天最多四次，适合经常改动配置"
-                        24 -> "默认；后台按周期上传，省电策略下可能延后"
+                        6 -> "打开应用时按周期补传，不打后台常驻"
+                        24 -> "默认；打开应用时到期补传，应用关闭期间不运行"
                         else -> "一周一次，适合配置稳定的设备"
                     },
                     selected = hours == autoHours,
@@ -857,8 +857,8 @@ fun BackupScreen(navController: NavHostController) {
     pending?.let { payload ->
         ConfirmDialog(
             title = "恢复配置",
-            message = "将用备份覆盖外观、播放选项、排序、SMB 共享、串流地址、观看历史、" +
-                "正在播放队列与自建播放列表。回收站与保险箱不受影响。\n\n" +
+            message = "将用备份覆盖外观、播放选项、排序（含各层级的排列与排序）、SMB 共享、串流地址、" +
+                "观看历史、正在播放队列与自建播放列表。回收站与保险箱不受影响。\n\n" +
                 "密码不在备份中，需要时重新填写。",
             confirmText = "恢复",
             onConfirm = {

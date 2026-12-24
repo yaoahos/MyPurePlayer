@@ -26,6 +26,7 @@ data class FolderPlaybackPrefs(
     val subtitleColor: Int? = null,
     val subtitleEdge: Int? = null,
     val subtitleLiftPct: Float? = null,
+    val subtitleBitmapBrightness: Int? = null,
     val scaleMode: Int? = null,
     val volumeBoost: Float? = null,
 ) {
@@ -33,7 +34,8 @@ data class FolderPlaybackPrefs(
     val isEmpty: Boolean
         get() = playMode == null && rate == null && hardwareDecode == null &&
             subtitleSize == null && subtitleColor == null && subtitleEdge == null &&
-            subtitleLiftPct == null && scaleMode == null && volumeBoost == null
+            subtitleLiftPct == null && subtitleBitmapBrightness == null &&
+            scaleMode == null && volumeBoost == null
 }
 
 /**

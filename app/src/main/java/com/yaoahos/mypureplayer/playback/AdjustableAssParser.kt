@@ -12,27 +12,18 @@ import androidx.media3.extractor.text.SubtitleParser.OutputOptions
 import androidx.media3.extractor.text.SubtitleParser.Factory
 
 /**
- * 把 ASS / SSA 事件交给 Media3 的**文本**字幕层排版。
+ * 把**外挂** ASS / SSA 文件的事件交给 Media3 的文本字幕层排版。
  *
- * 背景（2026-12-10 真机确证）：ass-media 的 CUES 模式虽然叫 "CUES"，但
- * `AssSubtitleParser.parse()` 对每条事件调用 libass `renderFrame()`，拿回
- * `AssTex.bitmap` 后只构造 `Cue.Builder().setBitmap(...)`。media3-ui 的
- * `SubtitlePainter.draw()` 一旦看到 `Cue.bitmap != null` 就完全走位图分支，
- * `textPaint`（字号/颜色/描边）与 `bottomPaddingFraction`（位置）一次都不读。
- * 因此位图 cue 上四项设置**全部无效** —— 这正是用户反馈的「颜色大小/描边/
- * 位置有的没效果，但按钮没置灰」。
+ * 为什么只对外挂生效：外挂 .ass/.ssa 文件由 `DefaultMediaSourceFactory` 的
+ * `SubtitleParser.Factory`（即本类）解析，直接读 Dialogue 行并剥掉覆盖标签，
+ * 由 SubtitleView 排版，字号/颜色/描边/位置四项设置才真正生效；代价是卡拉 OK /
+ * 矢量绘图等高级特效不再显示。
  *
- * 主流播放器（mpv / VLC / Kodi）保留 libass 渲染，同时把用户的字号/颜色/
- * 描边设置翻译成 libass 样式覆盖（mpv 的 `sub-ass-override=force` +
- * `sub-ass-style-overrides`）。本项目用的 ass-media 0.6.0-beta01 没有暴露
- * 等价的 JNI 入口，因此采用同样的目标、不同的实现：**事件文本交给
- * SubtitleView 排版**，样式与位置完全由我们的 CaptionStyleCompat 决定。
- * 代价是 ASS 的卡拉 OK / 矢量绘图等高级特效不再参与显示；与「能点却没
- * 反应」相比，这是更小的代价。真正的图形字幕（PGS / VobSub / DVB）仍走
- * 原来的位图路径，四项照旧置灰。
- *
- * 这里直接读对话行，不用 libass 的 AssTrack：文本本来就要剥掉 ASS 覆盖标签，
- * 时间轴只需要 Dialogue 的起止字段，没有别的信息要借库内部对象。
+ * MKV 内嵌 ASS/SSA 字幕不走这里：`MatroskaExtractor`/`AssMatroskaExtractor` 的
+ * 字幕轨按 `AssSubtitleParserFactory(assHandler)` 绑定，在 `AssRenderType.CUES` 下
+ * 由 libass 按片源样式渲染成位图 cue（`Cue.setBitmap`），外观不可调。图形字幕
+ * （PGS / VobSub / DVB）同样走位图路径；位图字幕的字号/颜色/描边置灰，位置与亮度
+ * 仍由 SubtitleView 整体平移与颜色矩阵提亮控制。
  */
 @UnstableApi
 internal class AdjustableAssParserFactory(

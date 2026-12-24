@@ -17,13 +17,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.Button
@@ -42,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,12 +64,14 @@ import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.GlassEdge
 import com.yaoahos.mypureplayer.ui.components.appGlassBar
 import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.EmptyState
 import com.yaoahos.mypureplayer.ui.components.MediaSectionLabel
+import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
 
@@ -85,16 +90,21 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
     val videos = remember(folderKey) { Graph.local.videosInFolder(folderKey) }
     val selected = remember { mutableStateListOf<String>() }
     val folderName = videos.firstOrNull()?.folderName?.takeIf { it.isNotBlank() } ?: "文件夹"
-    val allSelected = videos.isNotEmpty() && selected.size == videos.size
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val shown = remember(videos, query) {
+        val q = query.trim()
+        if (q.isBlank()) videos else videos.filter { it.title.contains(q, ignoreCase = true) }
+    }
+    val allShownSelected = shown.isNotEmpty() && shown.all { it.id in selected }
     // 点「加入列表」后待定加入的视频；非空时弹出目标列表选择器
     var pendingAdd by remember { mutableStateOf<List<com.yaoahos.mypureplayer.data.VideoItem>?>(null) }
 
-    // 系统返回键：**直接退页**（2026-12-12 用户全局定调）。
-    //
-    // 原先是「有勾选时先取消选择、留在本页，再按一次才退回」。
-    // 用户要求去掉「先清空选择」那一步：这一页本身就是一次性的加入选择流程，
-    // 返回的语义就是离开，勾选随页面销毁，不必先空转一次。
-    // 这里不再拦返回键 —— 交给 NavHost 逐级 pop，与顶栏箭头一致。
+    // 搜索时返回键先收搜索；未搜索则直接退页（2026-12-12 用户定调）
+    BackHandler(enabled = searchOpen) {
+        searchOpen = false
+        query = ""
+    }
 
     Scaffold(
         // 透明容器：背景由根部的常驻玻璃层统一绘制，内部页面与底栏页共用同一张底
@@ -107,22 +117,29 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                 subtitle = "${videos.size} 个可选视频",
                 onBack = { navController.popBackStack() },
                 actions = {
+                    IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = if (searchOpen) "关闭搜索" else "搜索",
+                            tint = if (searchOpen) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                     IconButton(
                         onClick = {
-                            if (allSelected) {
-                                selected.clear()
+                            if (allShownSelected) {
+                                selected.removeAll(shown.map { it.id }.toSet())
                             } else {
-                                selected.clear()
-                                selected.addAll(videos.map { it.id })
+                                selected.addAll(shown.map { it.id })
                             }
                         },
                     ) {
                         Icon(
                             // 全选/取消全选用不同图形（2026-12-12 用户要求）
-                            if (allSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
-                            contentDescription = if (allSelected) "取消全选" else "全选",
+                            if (allShownSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
+                            contentDescription = if (allShownSelected) "取消全选" else "全选",
 
-                            tint = if (allSelected) MaterialTheme.colorScheme.primary
+                            tint = if (allShownSelected) MaterialTheme.colorScheme.primary
 
                             else MaterialTheme.colorScheme.onSurface,
                         )
@@ -135,7 +152,8 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
             androidx.compose.foundation.layout.Box(
                 Modifier
                     .fillMaxWidth()
-                    .appGlassBar(GlassEdge.TOP),
+                    .appGlassBar(GlassEdge.TOP)
+                    .navigationBarsPadding(),
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(16.dp),
@@ -186,17 +204,35 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
             )
             return@Scaffold
         }
-        LazyColumn(
-            Modifier.padding(padding).fillMaxSize(),
+        // 宽屏分 2~3 列（与其它列表页一致）；手机竖屏仍为单列。
+        LazyVerticalGrid(
+            columns = listRowColumns(),
+            modifier = Modifier.padding(padding).fillMaxSize(),
             contentPadding = PaddingValues(
                 start = PageMetrics.HPad,
                 end = PageMetrics.HPad,
                 top = 4.dp,
                 bottom = 16.dp,
             ),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(videos, key = { it.id }) { item ->
+            if (searchOpen) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    SearchField(
+                        query = query,
+                        onQueryChange = { query = it },
+                        onClose = { searchOpen = false; query = "" },
+                        placeholder = "搜索当前文件夹的视频",
+                    )
+                }
+            }
+            if (shown.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyState(icon = Icons.Rounded.Movie, title = "没有匹配的视频")
+                }
+            }
+            items(shown, key = { it.id }) { item ->
                 val checked = item.id in selected
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectPressedWithTap()
@@ -223,7 +259,12 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.size(width = 104.dp, height = 60.dp)) {
-                        VideoThumb(item, Modifier.fillMaxSize(), cornerRadius = PageMetrics.ThumbRadius)
+                        VideoThumb(
+                            item,
+                            Modifier.fillMaxSize(),
+                            cornerRadius = PageMetrics.ThumbRadius,
+                            allowGenerate = false,
+                        )
                         DurationBadge(
                             Formats.formatDuration(item.durationMs),
                             Modifier.align(Alignment.BottomEnd).padding(3.dp),
@@ -295,7 +336,19 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
     val scope = rememberCoroutineScope()
     val groups = remember { Graph.local.folders() }
     val selected = remember { mutableStateListOf<String>() }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val shownGroups = remember(groups, query) {
+        val q = query.trim()
+        if (q.isBlank()) groups else groups.filter { it.name.contains(q, ignoreCase = true) }
+    }
+    val allShownSelected = shownGroups.isNotEmpty() && shownGroups.all { it.key in selected }
     var pendingAdd by remember { mutableStateOf<List<com.yaoahos.mypureplayer.data.VideoItem>?>(null) }
+
+    BackHandler(enabled = searchOpen) {
+        searchOpen = false
+        query = ""
+    }
 
     fun commit(items: List<com.yaoahos.mypureplayer.data.VideoItem>) {
         if (items.isEmpty()) {
@@ -327,7 +380,63 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                 title = "选择文件夹",
                 subtitle = "${groups.sumOf { it.videos.size }} 个视频可选",
                 onBack = { navController.popBackStack() },
+                actions = {
+                    IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = if (searchOpen) "关闭搜索" else "搜索",
+                            tint = if (searchOpen) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (allShownSelected) {
+                                selected.removeAll(shownGroups.map { it.key }.toSet())
+                            } else {
+                                selected.addAll(shownGroups.map { it.key })
+                            }
+                        },
+                    ) {
+                        Icon(
+                            if (allShownSelected) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
+                            contentDescription = if (allShownSelected) "取消全选" else "全选",
+                            tint = if (allShownSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                },
             )
+        },
+        bottomBar = {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .appGlassBar(GlassEdge.TOP)
+                    .navigationBarsPadding(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "已选 ${selected.size} 项",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    com.yaoahos.mypureplayer.ui.components.GlassButton(
+                        text = "加入列表",
+                        enabled = selected.isNotEmpty(),
+                        onClick = {
+                            val items = groups.filter { it.key in selected }
+                                .flatMap { it.videos }
+                                .distinctBy { it.id }
+                            commit(items)
+                        },
+                    )
+                }
+            }
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
@@ -336,18 +445,36 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                     EmptyState(icon = Icons.Rounded.Folder, title = "这里没有文件夹")
                 }
             } else {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
+                LazyVerticalGrid(
+                    columns = listRowColumns(),
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
                         top = 4.dp,
-                        bottom = 96.dp,
+                        bottom = 16.dp,
                     ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    item { MediaSectionLabel("文件夹") }
-                    items(groups, key = { it.key }) { group ->
+                    if (searchOpen) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            SearchField(
+                                query = query,
+                                onQueryChange = { query = it },
+                                onClose = { searchOpen = false; query = "" },
+                                placeholder = "搜索文件夹",
+                            )
+                        }
+                    }
+                    if (shownGroups.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            EmptyState(icon = Icons.Rounded.Folder, title = "没有匹配的文件夹")
+                        }
+                    } else {
+                        item(span = { GridItemSpan(maxLineSpan) }) { MediaSectionLabel("文件夹") }
+                    }
+                    items(shownGroups, key = { it.key }) { group ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -366,7 +493,8 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                                             Routes.picker(group.key, targetPlaylist = targetPlaylist)
                                         )
                                     }
-                                    .padding(vertical = 8.dp),
+                                    // 亮片铺满点击区，但图标向右让出 6dp，避免触感亮片贴着图标左侧
+                                    .padding(start = 6.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
@@ -395,35 +523,6 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                 }
             }
 
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .appGlassBar(GlassEdge.TOP)
-                    .navigationBarsPadding(),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "已选 ${selected.size} 项",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    com.yaoahos.mypureplayer.ui.components.GlassButton(
-                        text = "加入列表",
-                        enabled = selected.isNotEmpty(),
-                        onClick = {
-                            val items = groups.filter { it.key in selected }
-                                .flatMap { it.videos }
-                                .distinctBy { it.id }
-                            commit(items)
-                        },
-                    )
-                }
-            }
         }
     }
 

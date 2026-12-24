@@ -206,8 +206,10 @@ data class PlayerUiState(
     val queueSize: Int = 0,
     /** 当前队列实际使用的播放顺序；播放页可临时改，不影响设置页的全局值 */
     val playMode: Int = com.yaoahos.mypureplayer.data.PlayModes.SEQUENCE,
-    /** 随机播放本轮还剩几集没播，仅用于播放页「下一个」按钮的可用状态 */
-    val shuffleLeft: Int = 0,
+    /** 随机播放本轮按实际顺序是否还有上一集，用于「上一个」按钮 */
+    val shuffleHasPrevious: Boolean = false,
+    /** 随机播放本轮按实际顺序是否还有下一集，用于「下一个」按钮 */
+    val shuffleHasNext: Boolean = false,
     val scaleMode: Int = 0,
     /**
      * 画面是否左右镜像。
@@ -221,12 +223,13 @@ data class PlayerUiState(
     val autoSubtitleName: String? = null,
     val hasSubtitles: Boolean = false,
     /**
-     * 当前字幕是否允许调整字号 / 颜色 / 描边 / 位置。
+     * 当前字幕是否允许调整字号 / 颜色 / 描边。
      *
-     * 文本字幕（SRT / ASS / SSA / WebVTT）由播放器排版，四项都能改；
+     * 文本字幕（SRT / ASS / SSA / WebVTT）由播放器排版，这三项都能改；
      * 图形字幕（PGS / VobSub / DVB）本质是逐帧图片，样式已经烘焙在像素里，
-     * 任何播放器都改不了字号与颜色 —— 界面要把这四项置灰并说明原因，
-     * 而不是让用户对着按不动的按钮反复试。
+     * 任何播放器都改不了字号与颜色 —— 界面要把这三项置灰并说明原因，
+     * 而不是让用户对着按不动的按钮反复试。位置由 SubtitleView 整体平移，
+     * 不受此标志限制。
      */
     val subtitleAdjustable: Boolean = true,
     /**
@@ -250,6 +253,12 @@ data class PlayerUiState(
     val muted: Boolean = false,
     /** 当前投屏设备名，空串表示本机播放 */
     val rendererName: String = "",
+    /**
+     * 正在连接中的投屏设备名，空串表示没有进行中的连接请求。
+     * 点选设备后立刻写入，界面马上切到投屏控制页显示「正在连接」，
+     * 不必等 DlnaRenderer.play 的 SOAP 握手完成（建连可能要好几秒）。
+     */
+    val castConnecting: String = "",
     /**
      * 视频动态范围标签：SDR / HLG / HDR10 / HDR10+ / 杜比视界。
      *
@@ -326,7 +335,7 @@ data class SubtitleTrack(
     val selected: Boolean,
     /** 当前设备与解码器能否播放这条轨；false 时列表里仍显示，但标注并禁用点击 */
     val supported: Boolean = true,
-    /** 文本字幕可调样式；图形字幕（PGS 等）置灰相关设置 */
+    /** 文本字幕可调字号/颜色/描边；图形字幕（PGS 等）置灰这三项，位置仍可调 */
     val adjustable: Boolean = true,
     /**
      * 描边这一项能不能调。

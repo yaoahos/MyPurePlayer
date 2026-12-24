@@ -208,7 +208,9 @@ fun NetworkScreen(navController: NavHostController) {
     // 这里加一个上限：超过 12 秒无论预检是否返回，都强制复位闸门，让用户能再次点击。
     LaunchedEffect(navigationPending, probingServerId) {
         if (!navigationPending && probingServerId == null) return@LaunchedEffect
-        kotlinx.coroutines.delay(12_000L)
+        // 必须比上方预检的 20s 保险更长，否则探针还在飞就被强制复位，用户可再点一次
+        // 叠出第二次连接；正常路径（成功/失败）都会自行清掉这两个标记。
+        kotlinx.coroutines.delay(25_000L)
         if (navigationPending || probingServerId != null) {
             navigationPending = false
             probingServerId = null
@@ -242,9 +244,10 @@ fun NetworkScreen(navController: NavHostController) {
         probingServerId = server.id
         scope.launch {
             val probed = try {
-                // 预检本身要有上限：`SmbClient.list` 内部虽有 socket 超时，
-                // 但认证阶段在某些固件上会反复重试，整体可能远超单次读超时。
-                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                // 不再用软件自设的 10 秒硬上限：连接慢（Wi-Fi 省电、服务端唤醒）
+                // 时会把能连上的服务器误报成超时。耗时交给 SMB 协议自身超时兜底；
+                // 这里只保留一个远大于最坏建连（8s）的保险，避免协程永久悬挂。
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                     runCatching { SmbClient.list(server, server.rootPath) }
                 } ?: Result.failure(java.util.concurrent.TimeoutException("预检超时"))
             } finally {
@@ -584,7 +587,14 @@ fun NetworkScreen(navController: NavHostController) {
         LaunchedEffect(server.id, testNonce) {
             val result = SmbClient.test(server)
             result.fold(
-                onSuccess = { Notice.success("「${server.name}」连接正常") },
+                onSuccess = { probe ->
+                    val shares = probe.shares
+                    if (server.share.isBlank() && shares.isNotEmpty()) {
+                        Notice.success("「${server.name}」连接正常，找到 ${shares.size} 个共享")
+                    } else {
+                        Notice.success("「${server.name}」连接正常")
+                    }
+                },
                 onFailure = { Notice.error("「${server.name}」无法连接：${SmbErrors.describe(server, it)}") },
             )
             testing = null
@@ -848,14 +858,44 @@ private fun ServerEditSheet(
     // 打开面板不标红、按钮也不置灰；点了测试/保存发现地址为空才走顶部圆角提示卡片
     // （复用全站 Notice）+ 标红该框。面板是应用内浮层，根部 Notice 会盖在面板上方。
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var host by remember { mutableStateOf(initial?.host.orEmpty()) }
+    // 旧坏数据兜底：host 里若混入共享目录（例如历史修复后的 192.168.31.19 + share 2:1445），
+    // 打开编辑时按 SmbInput 重新规整，避免再次保存把错位值落回去。
+    val normalizedInitial = remember(initial) {
+        if (initial == null) null else {
+            val p = SmbInput.parse(initial.host)
+            val fixed = SmbInput.repair(initial.host, initial.share)
+            when {
+                fixed != null -> initial.copy(
+                    host = SmbInput.address(fixed),
+                    share = fixed.share,
+                )
+                p.share.isNotBlank() -> initial.copy(
+                    host = SmbInput.address(p),
+                    share = initial.share.ifBlank { p.share },
+                )
+                // host 里出现「IP 少了末位 + 非空 share」形态：尝试按坏数据还原
+                else -> {
+                    val parts = initial.host.split('.')
+                    val shareTrim = initial.share.trim()
+                    if (parts.size == 4 && parts[3].length == 2 && shareTrim.matches(Regex("""^\d(?::\d{1,5})?$"""))) {
+                        val fixed2 = SmbInput.repair(initial.host, shareTrim)
+                        if (fixed2 != null) initial.copy(host = SmbInput.address(fixed2), share = fixed2.share)
+                        else initial
+                    } else initial
+                }
+            }
+        }
+    }
+    var name by remember { mutableStateOf(normalizedInitial?.name.orEmpty()) }
+    var host by remember { mutableStateOf(normalizedInitial?.host.orEmpty()) }
     var submitAttempted by remember { mutableStateOf(false) }
     val hostError = submitAttempted && host.isBlank()
-    var share by remember { mutableStateOf(initial?.share.orEmpty()) }
-    var user by remember { mutableStateOf(initial?.username.orEmpty()) }
-    var password by remember { mutableStateOf(initial?.password.orEmpty()) }
+    var share by remember { mutableStateOf(normalizedInitial?.share.orEmpty()) }
+    var shareError by remember { mutableStateOf(false) }
+    var user by remember { mutableStateOf(normalizedInitial?.username.orEmpty()) }
+    var password by remember { mutableStateOf(normalizedInitial?.password.orEmpty()) }
     var testing by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
     // 已保存的密码是否因本机密钥变化而读不出来：换机/还原后界面只能看到空密码，
     // 不给诊断就会误以为自己记错了。保存成功后 Repo 会清掉这个标志，提示自动消失。
@@ -916,7 +956,21 @@ private fun ServerEditSheet(
                         // 用户改完地址再测、看到同一句「连接成功」会分不清是哪一次的结果。
                         // Notice 是瞬时提示，天然按次出现。
                         result.fold(
-                            onSuccess = { Notice.success("连接成功") },
+                            onSuccess = { probe ->
+                                if (draft.share.isBlank()) {
+                                    if (probe.hint == null && probe.shares.isNotEmpty()) {
+                                        shareError = false
+                                        Notice.success("连接成功，找到 ${probe.shares.size} 个共享")
+                                    } else {
+                                        // 地址和共享目录都没填，且服务器不允许枚举共享：
+                                        // 这一步测试「通过」却进不去，必须直接指出缺共享目录。
+                                        shareError = true
+                                        Notice.error("请填写：共享目录（服务器不允许列出共享）")
+                                    }
+                                } else {
+                                    Notice.success("连接成功")
+                                }
+                            },
                             onFailure = { Notice.error(SmbErrors.describe(it)) },
                         )
                     }
@@ -942,8 +996,9 @@ private fun ServerEditSheet(
             )
             OutlinedInput(
                 value = share,
-                onValueChange = { share = it },
-                label = "共享目录（地址里已带路径时可不填）",
+                onValueChange = { share = it; shareError = false },
+                label = "共享目录（留空则列出服务器共享）",
+                isError = shareError,
                 placeholder = "media",
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
             )
@@ -987,7 +1042,7 @@ private fun ServerEditSheet(
             // 间距 8dp、右对齐；面板 Column 统一的 12dp 间距正好与 SortLayoutSheet 一致，
             // 不再在密码框和按钮之间额外垫 12dp（那里曾出现 24dp 的大空档）。
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                GlassDialogButton(onClick = runTest) {
+                GlassDialogButton(onClick = runTest, enabled = !saving) {
                     Text(if (testing) "测试中…" else "测试")
                 }
                 Spacer(Modifier.size(8.dp))
@@ -997,18 +1052,44 @@ private fun ServerEditSheet(
                         if (draft == null) {
                             submitAttempted = true
                             Notice.error("请填写：服务器地址")
-                        } else {
-                            scope.launchUi {
-                                SmbClient.invalidate(draft.id)
-                                Graph.servers.upsert(draft)
-                                Notice.success(if (initial == null) "已添加共享" else "已保存修改")
-                                onSaved()
+                        } else if (!saving) {
+                            // 地址与共享目录都没填时，保存前必须先确认服务器真能列出共享；
+                            // 否则会出现「保存成功、点进去却提示不允许列出共享」。
+                            if (draft.share.isBlank()) {
+                                saving = true
+                                scope.launchUi {
+                                    val result = SmbClient.test(draft)
+                                    saving = false
+                                    val probe = result.getOrNull()
+                                    val failure = result.exceptionOrNull()
+                                    if (failure != null) {
+                                        // 连接/认证失败就如实报，不要伪装成「不允许列出共享」
+                                        Notice.error(SmbErrors.describe(failure))
+                                    } else if (probe == null || probe.hint != null || probe.shares.isEmpty()) {
+                                        shareError = true
+                                        Notice.error("请填写：共享目录（服务器不允许列出共享）")
+                                    } else {
+                                        shareError = false
+                                        SmbClient.invalidate(draft.id)
+                                        Graph.servers.upsert(draft)
+                                        Notice.success(if (initial == null) "已添加共享" else "已保存修改")
+                                        onSaved()
+                                    }
+                                }
+                            } else {
+                                scope.launchUi {
+                                    SmbClient.invalidate(draft.id)
+                                    Graph.servers.upsert(draft)
+                                    Notice.success(if (initial == null) "已添加共享" else "已保存修改")
+                                    onSaved()
+                                }
                             }
                         }
                     },
                     // 主操作在**最右**且用强调色，与「确定」同一位置、同一语气
                     tone = GlassButtonTone.Accent,
-                ) { Text("保存") }
+                    enabled = !saving && !testing,
+                ) { Text(if (saving) "保存中…" else "保存") }
             }
         }
     }
@@ -1027,11 +1108,7 @@ private fun buildServer(
     val parsed = SmbInput.parse(host)
     // 自定义端口必须跟着 host 一起存下去：只存 parsed.host 的话，
     // 用户填 192.168.3.6:1000 保存后端口就丢了，连接又退回 445。
-    val cleanHost = if (parsed.port == SmbInput.DEFAULT_PORT) {
-        parsed.host
-    } else {
-        "${parsed.host}:${parsed.port}"
-    }
+    val cleanHost = SmbInput.address(parsed)
     if (parsed.host.isBlank()) return null
     val cleanShare = share.trim().trim('/').ifBlank { parsed.share }
     return SmbServer(

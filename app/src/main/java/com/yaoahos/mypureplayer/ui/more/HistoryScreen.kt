@@ -25,8 +25,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -113,6 +111,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
 
@@ -162,7 +161,8 @@ fun HistoryScreen(navController: NavHostController) {
     // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与本地/网络/回收站/保险箱同语义）。
     // 宫格与列表是两种容器，各自一个状态，按当前模式复位。
     val historyGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
-    val historyListState = remember { androidx.compose.foundation.lazy.LazyListState() }
+    // 列表模式在宽屏用 LazyVerticalGrid(columns = listRowColumns()) 分 2~3 列
+    val historyListState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     // 回顶只在确定时做（2026-12-17）：面板预览会实时改排序值，
     // 隐式回顶会让取消丢掉打开面板前的位置。
     var sortScrollSnapshotHistory by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -483,15 +483,19 @@ fun HistoryScreen(navController: NavHostController) {
                     }
                 }
             } else {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
+                // 宽屏分 2~3 列（与本地/网络/回收站/保险箱列表模式同一套列宽）：
+                // 此前历史页列表仍是 LazyColumn 单列，平板上整行被拉满一整屏宽。
+                LazyVerticalGrid(
+                    columns = listRowColumns(),
                     state = historyListState,
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
                         top = 4.dp,
                         bottom = 24.dp,
                     ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(shown, key = { it.id }) { entry ->
@@ -782,15 +786,22 @@ private fun resume(
     val start = if (resumePosition) entry.positionMs else 0L
     val stub = entry.toStub()
     scope.launchUi {
+        val cfg = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings()
         val list: List<VideoItem> = when (entry.source) {
             MediaSource.LOCAL -> {
-                // 按视频所在目录当前的排序方式排列（本地排序是全局设置，不按目录分开存），
+                // 按视频所在目录当前的排序方式排列：全局模式用设置，逐层模式优先用该目录的覆盖值；
                 // 从历史点开后播完切下一集的顺序与在那个目录里点开一致。
-                val cfg = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings()
-                val key = runCatching { SortKey.valueOf(cfg.localSort) }
+                val level = if (!cfg.layoutAllLevels) {
+                    Graph.levelLayouts.get(
+                        com.yaoahos.mypureplayer.data.LevelLayoutRepo.localKey(entry.folderKey),
+                    )
+                } else null
+                val sortText = level?.sort ?: cfg.localSort
+                val asc = level?.ascending ?: cfg.localAscending
+                val key = runCatching { SortKey.valueOf(sortText) }
                     .getOrDefault(SortKey.DATE)
                 val folder = Graph.local.videosInFolder(entry.folderKey)
-                sortedVideos(folder, key, cfg.localAscending).ifEmpty { listOf(stub) }
+                sortedVideos(folder, key, asc).ifEmpty { listOf(stub) }
             }
             MediaSource.SMB -> {
                 // **无缓存也主动列一次目录**（2026-12-14 用户报「从历史播放，
@@ -800,19 +811,33 @@ private fun resume(
                 // 那次播放/浏览填了缓存，第二次再点才有同目录 —— 用户看到的就是
                 // 「同一个历史条目，两次点开行为不一样」。
                 //
-                // 现在缓存没有就现列，但用 3 秒超时兜住：局域网正常列目录几百毫秒，
-                // 3 秒足够；真遇到冷连接十几秒也不会堵死跳转，退回单条播放。
+                // 现在缓存没有就现列。不再用 3 秒硬超时（冷连接时会把正常
+                // 列目录砍断、退回单条播放），只在协议自身超时之外加 90 秒保险。
                 // 与起播、封面、详情同一条归属校验：网络位置被限制到子目录后，
                 // 目录之外的旧快照不能拿来连、也不该拿它的目录拼播放队列。
                 val server = Graph.servers.forSmbItemWithin(entry.serverId, entry.uri, entry.folderKey)
                 val remote = if (server != null) {
                     val cached = SmbClient.cachedList(server, entry.folderKey)
-                    val entries = cached ?: kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                    val entries = cached ?: kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                         runCatching { SmbClient.list(server, entry.folderKey) }.getOrNull()
                     }
                     if (entries != null) {
-                        runCatching { SmbClient.toVideoItems(server, entries, entry.folderKey) }
+                        val raw = runCatching { SmbClient.toVideoItems(server, entries, entry.folderKey) }
                             .getOrDefault(emptyList())
+                        // 队列顺序与该目录当前看到的排序一致：全局模式用设置，
+                        // 逐层模式优先用这个目录自己的覆盖值
+                        if (cfg.layoutAllLevels) {
+                            sortedVideos(raw, smbSortKey(cfg.smbBrowserSort), cfg.smbBrowserAscending)
+                        } else {
+                            val level = Graph.levelLayouts.get(
+                                com.yaoahos.mypureplayer.data.LevelLayoutRepo.smbKey(server.id, entry.folderKey),
+                            )
+                            sortedVideos(
+                                raw,
+                                smbSortKey(level?.sort ?: cfg.smbBrowserSort),
+                                level?.ascending ?: cfg.smbBrowserAscending,
+                            )
+                        }
                     } else emptyList()
                 } else emptyList()
                 remote.ifEmpty { listOf(stub) }
@@ -891,3 +916,9 @@ private suspend fun findRemoteByName(
     return SmbClient.toVideoItems(server, entries, folder)
         .firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
 }
+
+/** SMB 目录不提供「时长」字段：按名称兜底（与 SmbBrowserScreen 的排序口径一致） */
+private fun smbSortKey(name: String): SortKey =
+    runCatching { SortKey.valueOf(name) }
+        .getOrDefault(SortKey.NAME)
+        .let { if (it == SortKey.DURATION) SortKey.NAME else it }

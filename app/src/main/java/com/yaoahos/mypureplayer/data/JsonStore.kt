@@ -64,7 +64,13 @@ class JsonStore<T>(
     /** 已在 [mutex] 内调用，供 [delete] 与 [writeLocked] 复用；Mutex 不可重入，勿在锁外直接调 */
     private fun deleteLocked() {
         runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
-        runCatching { file.delete() }
+        val existed = file.exists()
+        if (existed) runCatching { file.delete() }
+        // 删除失败不能静默：清空类操作若没删掉文件，重启后旧数据会重新出现，
+        // 与「已清空」的事实相反。调用方统一按配置写入失败处理。
+        if (existed && file.exists()) {
+            throw IllegalStateException("配置删除失败：${file.name}")
+        }
         cached = fallback()
     }
 

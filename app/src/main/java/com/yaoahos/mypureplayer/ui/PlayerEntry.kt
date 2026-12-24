@@ -80,6 +80,11 @@ fun preparePlayerOrientation(item: VideoItem?) {
     // 判成反向横屏、再随着姿态稳定翻回正向 —— 这就是「方向不对、还转了两次」。
     // USER_LANDSCAPE 在方向锁定下直接用锁定值，不锁定时才跟感应，两种设置都符合直觉。
     val allowFlip = runCatching { Graph.settings.currentOrNull()?.landscapeFlip }.getOrNull() ?: true
+    // 关掉「跟随视频方向自动转屏」后这里**必须什么都不写**：跳转前先按视频宽高比
+    // 改写方向会让系统立刻转一次，等播放页里那个开关又把方向交还系统再转回来 ——
+    // 用户看到的就是「关了开关，还是跟着视频方向旋转一下再回去」。
+    val followVideo = runCatching { Graph.settings.currentOrNull()?.followVideoOrientation }.getOrNull() ?: true
+    if (!followVideo) return
     val requested = if (width > height) {
         if (allowFlip) ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
         else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE

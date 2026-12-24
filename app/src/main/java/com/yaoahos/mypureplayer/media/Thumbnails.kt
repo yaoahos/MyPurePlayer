@@ -1030,6 +1030,23 @@ object Thumbnails {
     }
 
     /**
+     * 投屏期间强制压住网络缩略图：同一台服务器既要给电视供流，又要响应手机端的
+     * 目录浏览，抽帧的 4~20MB 大块读会把列目录与供流一起拖到超时。
+     *
+     * 与 [pauseRemoteThumbs] 不同，这个持锁不会被 [resumeRemoteThumbs] 解除：
+     * 进目录（SmbBrowserScreen）、退出播放页（releaseMedia / syncThumbAccess）
+     * 等各种路径都会调 resumeRemoteThumbs，单个调用方漏判就会在投屏中重新唤醒抽帧。
+     * 所以把「是否处于投屏」收在 Thumbnails 内部，投屏开始置位、断开时由 Playback 统一释放。
+     */
+    @Volatile
+    private var castHold = false
+
+    fun holdForCast(active: Boolean) {
+        castHold = active
+        if (active) pauseRemoteThumbs()
+    }
+
+    /**
      * 恢复网络抽帧。
      *
      * 除了翻标记，还要主动叫醒那些被暂缓过的卡片：它们在拿到 null 之后会一直
@@ -1038,6 +1055,12 @@ object Thumbnails {
      * 真机上表现为「播过一次网络视频之后，历史记录里的网络封面再也不出现」。
      */
     fun resumeRemoteThumbs() {
+        // 投屏会话期间一律保持暂停：投屏时要在同一 Wi-Fi / 同一台 SMB 服务器上
+        // 给电视供流，任何路径（进目录、退出播放页、回前台）都不允许把抽帧放出来
+        if (castHold) {
+            remotePaused = true
+            return
+        }
         // 即使 remotePaused 已是 false 也要自增版本号：下拉刷新/进入页面时
         // 卡片可能正停在「等 thumbVersion 再取」的状态，早退会让它永远不出图。
         //
@@ -1577,10 +1600,17 @@ object Thumbnails {
      */
     suspend fun probeSize(context: Context, item: VideoItem): Pair<Int, Int>? {
         cachedSize(context, item)?.let { return it }
-        return when (item.source) {
-            MediaSource.LOCAL -> withContext(Dispatchers.IO) { probeLocalSize(context, item) }
-            MediaSource.SMB -> probeRemoteSize(context, item)
-            MediaSource.STREAM -> null
+        return try {
+            when (item.source) {
+                MediaSource.LOCAL -> withContext(Dispatchers.IO) { probeLocalSize(context, item) }
+                MediaSource.SMB -> probeRemoteSize(context, item)
+                MediaSource.STREAM -> null
+            }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            Log.w("MPPthumb", "详情分辨率探测失败：${t.javaClass.simpleName} ${t.message}")
+            null
         }
     }
 
@@ -3796,8 +3826,14 @@ object Thumbnails {
                 // 若在这里复查就会把好图误判花屏删掉 → 每次进目录重抽、选点又不同，
                 // 正是用户报的「同一个视频每次图都不一样」+「出图慢」。
                 // 竖向硬接缝是解码半帧的硬特征、压缩不会凭空造出，保留复查。
-                if (isFlatOrBlack(cached) || hasVerticalTear(cached)) {
-                    Log.d(TAG, "缓存封面是空白/残缺帧，丢弃重生成 ${item.title}")
+                // 缓存复查只用「纯色/黑屏」+「半帧空白硬接缝」两条很窄的判据。
+                // 不能复用生成时的 hasVerticalTear：那个判据只看「有一条竖向亮度跳变」，
+                // 色彩条、分屏、明暗强反差画面都会命中，结果每次冷启动都把好图删掉重抽
+                // （真机实测 p1.mp4 色彩条每启动必删，日志「缓存封面是空白/残缺帧，丢弃重生成」）。
+                val badFlat = isFlatOrBlack(cached)
+                val badTear = !badFlat && hasBlankHalfTear(cached)
+                if (badFlat || badTear) {
+                    Log.d(TAG, "缓存封面是${if (badFlat) "空白帧" else "半帧残缺"}，丢弃重生成 ${item.title}")
                     memory.remove(key)
                     runCatching { cached.recycle() }
                     runCatching { file.delete() }
@@ -5727,8 +5763,9 @@ object Thumbnails {
                 return@runCatching
             }
 
-            // SMB 打开数据源就可能要 20~30s（要定位 moov/cues），给足预算
-            withTimeoutOrNull(60_000L) {
+            // SMB 打开数据源在控制请求收紧到秒级后应几秒内失败；这里给 20s 预算，
+            // 不再让「时长未知」在后台挂满一分钟。
+            withTimeoutOrNull(20_000L) {
                 val retriever = MediaMetadataRetriever()
                 var source: MediaDataSource? = null
                 try {
@@ -7165,18 +7202,34 @@ object Thumbnails {
         mp4HeadCache[url]?.let { return it }
         // 并发去重：同一 URI 已有在途读取就等它，不重复发 SMB 请求
         val existing = mp4HeadInflight[url]
-        if (existing != null) return existing.await()
+        if (existing != null) {
+            return runCatching { existing.await() }.getOrNull()
+        }
         val want = minOf(totalLen, MP4_HEAD_PROBE_BYTES.toLong()).toInt()
         if (want <= 0) return null
         val deferred = workScope.async {
             try {
                 withContext(Dispatchers.IO) { SmbClient.readRange(server, url, 0L, want) }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                // SMB 读失败（网络中断/服务端解析异常/超时）只代表这次读头失败，
+                // 让调用方降级；绝不能以未捕获异常结束协程（会在主线程崩溃）。
+                Log.w("MPPthumb", "MP4头共享读取失败：${t.javaClass.simpleName} ${t.message}")
+                null
             } finally {
                 mp4HeadInflight.remove(url)
             }
         }
         mp4HeadInflight[url] = deferred
-        val head = deferred.await()
+        val head = try {
+            deferred.await()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            Log.w("MPPthumb", "MP4头共享等待失败：${t.javaClass.simpleName} ${t.message}")
+            null
+        }
         if (head != null) {
             Log.w("MPPthumb", "MP4头共享-读盘 ${head.size / 1024}KB ${url.substringAfterLast('/').take(32)}")
             val cachedBytes = mp4HeadCache.values.sumOf { it.size.toLong() }
@@ -8419,6 +8472,81 @@ object Thumbnails {
         return max > 45 && max > median * 4
     }
 
+    /**
+     * 缓存复查专用：只认「半帧解码残缺」——一侧是一整块近乎无细节的纯色/灰块，
+     * 另一侧是正常画面，中间只有一条硬接缝。
+     *
+     * 与生成时的 [hasVerticalTear] 区别：后者只看单条竖向亮度跳变是否够大，
+     * 色彩条、分屏、强反差字幕都会误中；这里额外要求「大跳变不超过 2 条」且
+     * 「接缝某一侧至少 6 列（约 20% 宽度）纵向几乎无变化、且整块亮度接近一致」，
+     * 那是半帧未刷新的硬特征，正常画面不会同时满足。
+     */
+    private fun hasBlankHalfTear(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 16 || h < 16) return false
+        val cols = 32
+        val rows = 18
+        val px = IntArray(cols * rows)
+        val ok = runCatching {
+            val small = Bitmap.createScaledBitmap(bitmap, cols, rows, false)
+            small.getPixels(px, 0, cols, 0, 0, cols, rows)
+            if (small !== bitmap) runCatching { small.recycle() }
+            true
+        }.getOrDefault(false)
+        if (!ok) return false
+        val lum = IntArray(cols * rows)
+        for (i in px.indices) {
+            val p = px[i]
+            lum[i] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+        }
+        val mean = IntArray(cols)
+        val verticalRange = IntArray(cols)
+        for (x in 0 until cols) {
+            var lo = 255
+            var hi = 0
+            var sum = 0
+            for (y in 0 until rows) {
+                val v = lum[y * cols + x]
+                if (v < lo) lo = v
+                if (v > hi) hi = v
+                sum += v
+            }
+            mean[x] = sum / rows
+            verticalRange[x] = hi - lo
+        }
+        val jumps = IntArray(cols - 1)
+        for (x in 1 until cols) jumps[x - 1] = kotlin.math.abs(mean[x] - mean[x - 1])
+        val sorted = jumps.copyOf()
+        sorted.sort()
+        val median = sorted[sorted.size / 2]
+        val peakIdx = (0 until jumps.size).maxByOrNull { jumps[it] } ?: return false
+        val peak = jumps[peakIdx]
+        if (peak <= 45 || peak <= median * 4) return false
+        // 色彩条等图案会有多条强边界；半帧残缺只有接缝这一条
+        if (jumps.count { it >= 20 } > 2) return false
+        // 接缝任意一侧存在连续 6 列「纵向无细节 + 横向亮度齐平」的空白带
+        fun blankBand(from: Int, to: Int): Boolean {
+            var run = 0
+            var bandLo = 255
+            var bandHi = 0
+            for (x in from..to) {
+                if (verticalRange[x] < 12) {
+                    run++
+                    if (mean[x] < bandLo) bandLo = mean[x]
+                    if (mean[x] > bandHi) bandHi = mean[x]
+                    if (run >= 6 && bandHi - bandLo < 12) return true
+                } else {
+                    run = 0
+                    bandLo = 255
+                    bandHi = 0
+                }
+            }
+            return false
+        }
+        return blankBand(0, peakIdx) || blankBand(peakIdx + 1, cols - 1)
+    }
+
     /** 生成路径的完整残缺判据：竖直接缝 + 灰蒙色度残缺。 */
     private fun isTornFrame(bitmap: Bitmap): Boolean {
         if (hasVerticalTear(bitmap)) return true
@@ -9520,7 +9648,7 @@ object Thumbnails {
     }
 
     /**
-     * 把位图压成 JPEG 落盘，不参与调用方时序。
+     * 把位图压成 WebP 落盘（与 [THUMB_EXT]=.webp 后缀一致），不参与调用方时序。
      *
      * 压缩单张 640px 要 8~15ms，原来压在「返回位图给界面」之前，等于每张卡都晚
      * 十几毫秒才出图；首次进一个目录十几张就是两百毫秒的差距。位图已经进内存缓存，
@@ -9534,7 +9662,7 @@ object Thumbnails {
                 val tmp = File(file.parentFile, "${file.name}.${System.nanoTime()}.tmp")
                 try {
                     FileOutputStream(tmp).use { out ->
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                        bitmap.compress(Bitmap.CompressFormat.WEBP, quality, out)
                     }
                     if (!tmp.renameTo(file)) tmp.delete()
                 } catch (t: Throwable) {

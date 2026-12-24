@@ -68,6 +68,9 @@ object SmbClient {
      */
     private val previewConnections = ConcurrentHashMap<Key, SmbConnection>()
 
+    /** 投屏供流专用连接：大文件经本机 HTTP 喂电视时，不与本机播放、缩略图抽帧抢同一条 SMB 会话 */
+    private val castConnections = ConcurrentHashMap<Key, SmbConnection>()
+
     /**
      * 关闭连接用的单线程。半死连接上的 close 可能要等共享锁很久，
      * 放到这里执行就不会把起播预检、列表刷新这些调用方一起拖住。
@@ -91,6 +94,7 @@ object SmbClient {
     private fun <T> withConnection(
         server: SmbServer,
         preview: Boolean,
+        cast: Boolean = false,
         block: (SmbConnection) -> T,
     ): T {
         // 两条「不用发请求就已经确定失败」的判断，必须在取连接之前：
@@ -104,7 +108,11 @@ object SmbClient {
         if (NetworkState.lanMismatch(hostOf(server))) {
             throw LanMismatchException(server.name)
         }
-        val map = if (preview) previewConnections else connections
+        val map = when {
+            cast -> castConnections
+            preview -> previewConnections
+            else -> connections
+        }
         val key = keyOf(server)
         // 网络换过一代（切 Wi-Fi、断网重连、VPN 上下线）就把旧连接全部作废：
         // 它在本机还是 ESTABLISHED，但包已经送不到对端，读写要等满 60 秒超时。
@@ -153,6 +161,9 @@ object SmbClient {
             } catch (t: Throwable) {
                 if (!isTransportFailure(t)) throw t
                 Log.w("SmbClient", "连接失效，重建一次：${server.host}", t)
+                // 这条连接已经坏了：挂在它上面的预览句柄全部作废，否则后续读仍是
+                // 「DiskShare has already been closed」——出图后连接失效又触发的连锁失败。
+                if (preview) evictPreviewHandlesOf(server.id, reason = "连接失效")
                 // 原子替换：两个线程同时重建时只有 replace 成功的那条进 map，
                 // 输家关掉自己新建的连接，改用赢家那条 —— 否则先建的那条会永久泄漏。
                 val fresh = openTracked(server)
@@ -174,9 +185,24 @@ object SmbClient {
             authFailures.remove(server.id)
             result
         } catch (t: Throwable) {
-            recordAuthFailure(server, t)
+            // 共享枚举失败（IPC$ 被禁、无权限）不是「连不上服务器」：
+            // 不能把它记成认证失败，否则之后即使填了共享目录也会被拦成「凭据未通过」。
+            if (!isShareEnumFailure(t)) recordAuthFailure(server, t)
             throw t
         }
+    }
+
+    private fun isShareEnumFailure(t: Throwable): Boolean {
+        var c: Throwable? = t
+        var d = 0
+        while (c != null && d < 6) {
+            val m = c.message.orEmpty()
+            if (c is SmbFailure && (m.contains("共享列表") || m.contains("共享") && m.contains("枚举"))) return true
+            if (m.contains("IPC$", ignoreCase = true)) return true
+            c = c.cause
+            d++
+        }
+        return false
     }
 
     /** 建连失败也算认证结论：smbj 的 authenticate() 在 open() 内部就抛了。 */
@@ -278,7 +304,14 @@ object SmbClient {
         previewConnections.keys.forEach { key ->
             previewConnections.remove(key)?.let { closeLater(it) }
         }
+        castConnections.keys.forEach { key ->
+            castConnections.remove(key)?.let { closeLater(it) }
+        }
         connectionGeneration.clear()
+        // 连接全部作废，挂在旧连接上的预览句柄也必须一起作废：否则下次 readRange
+        // 从 previewHandles 取到的是已经随旧连接关闭的 DiskShare，读它只会一直抛
+        // 「DiskShare has already been closed」→ 用户看到的是「生图后连接超时/失败」。
+        evictPreviewHandlesOf(null, reason = "网络换代")
         // 目录缓存也一起清：换了网络之后，同一路径下的可读内容可能完全不同
         // （公司 Wi-Fi 与家里服务端撞了同一个 IP 时尤其明显）。
         dirCache.clear()
@@ -289,6 +322,26 @@ object SmbClient {
             .forEach { connections.remove(it)?.let { c -> closeLater(c) } }
         previewConnections.keys.filter { it.id == serverId }
             .forEach { previewConnections.remove(it)?.let { c -> closeLater(c) } }
+        castConnections.keys.filter { it.id == serverId }
+            .forEach { castConnections.remove(it)?.let { c -> closeLater(c) } }
+        // 整台服务器的连接都丢了（起播预检超时后的清理、配置变更），预览句柄
+        // 同样不能再留着 —— 它们全挂在刚被丢掉的连接上。
+        evictPreviewHandlesOf(serverId, reason = "连接被重建")
+    }
+
+    /**
+     * 作废某台服务器（null = 全部）的全部预览句柄。
+     *
+     * 句柄 key 是 `serverId|url`，前缀匹配即可。强制标死并 close（与看门狗同一口径），
+     * 正在读的那一路会立刻抛 IOException 并由上层按「这一轮不走运」重试，
+     * 之后新请求拿到的是一条挂在**新连接**上的新句柄，不会再撞已关闭的 DiskShare。
+     */
+    private fun evictPreviewHandlesOf(serverId: Long?, reason: String) {
+        val prefix = serverId?.let { "$it|" }
+        val keys = previewHandles.keys.filter { prefix == null || it.startsWith(prefix) }
+        if (keys.isEmpty()) return
+        for (k in keys) evictPreviewHandle(k, force = true)
+        Log.w("SmbClient", "作废预览句柄 ${keys.size} 个（$reason）")
     }
 
     /**
@@ -323,6 +376,19 @@ object SmbClient {
         }
         val loc = SmbPath.split(nativeUrl(normalizeDir(path)))
         val host = hostOf(server)
+        // 空白共享目录：此时地址是 smb://host/，列出服务器上的可浏览共享当作文件夹
+        if (loc.share.isEmpty()) {
+            val shares = withConnection(server, preview = false) { it.listShares() }
+            val out = shares.map { name ->
+                SmbEntry(
+                    name = name,
+                    url = SmbPath.join(host, SmbPath.Loc(name, "")),
+                    isDirectory = true,
+                )
+            }.sortedWith(compareBy(NaturalOrder) { it.name })
+            dirCache[cacheKey] = CachedDir(out, System.currentTimeMillis())
+            return@withContext out
+        }
         val files = withConnection(server, preview = false) { it.list(loc) }
         val out = files.mapNotNull { fi ->
             runCatching {
@@ -366,28 +432,17 @@ object SmbClient {
             if (loc.share.isEmpty() || loc.path.isEmpty()) {
                 throw SmbFailure("这不是一个共享里的文件：$url")
             }
-            withConnection(server, preview = true) { it.openReader(loc).close() }
+            // 本机网络前置判断：临时连接绕过了 withConnection，这两条判断要在这里补上，
+            // 否则断网/不在同一网段时预检要白等一次 SYN 超时而不是立刻给结论。
+            if (!NetworkState.hasLan()) throw NoLanException()
+            if (NetworkState.lanMismatch(hostOf(server))) throw LanMismatchException(server.name)
+            // **走播放连接（preview = false）而不是 preview 连接**：
+            // 预览连接上抽帧请求密集（一屏十几路 4MB 读），预检挤进去会被排队拖成
+            // 假超时。播放连接平时只有播放流与预热，smbj 在同一条会话上多路复用，
+            // 一次 CREATE+CLOSE 只占几十毫秒；而且刚由 `warmUpSmbHandle` 建好的
+            // 连接可以直接复用，不必每次点击都重开 TCP + 协商 + 认证。
+            withConnection(server, preview = false) { it.openReader(loc).close() }
         }
-    }
-
-    /**
-     * 带时限的 [probe]：点击播放之前的预检。
-     *
-     * 起播预检必须给用户一个明确答复，但又不能被半死不活的连接按到几十秒：
-     * 超过 [timeoutMs] 一律当「判断不了」放行（返回 null），真正的打不开仍由播放页说明。
-     * 返回 `Result.success` 表示文件确实能打开；`Result.failure` 是确定的失败
-     * （账号/密码错、没有权限、文件已删除），调用方据此在列表页顶部提示、不进入播放页。
-     *
-     * 用独立线程 + join 而不是 `withTimeoutOrNull`：smbj 的连接/读写在阻塞调用里，
-     * 协程超时只在下一个挂起点才生效，等不到它。
-     */
-    fun probeBounded(server: SmbServer, url: String, timeoutMs: Long = 2_500L): Result<Unit>? {
-        var result: Result<Unit>? = null
-        val worker = kotlin.concurrent.thread(name = "smb-play-probe", isDaemon = true) {
-            result = kotlinx.coroutines.runBlocking { probe(server, url) }
-        }
-        worker.join(timeoutMs)
-        return if (worker.isAlive) null else result
     }
 
     /**
@@ -510,9 +565,8 @@ object SmbClient {
      * 探测连接是否可用。
      *
      * 填了「默认共享目录」就验那个共享，能列出来才算通。
-     * 没填则只能验证到「连接 + 认证」这一步：SMB 协议没有枚举共享列表的接口，
-     * smbj 也不提供（jcifs 当年是靠 IPC$ + SRVSVC RPC 自己拼的），
-     * 所以这里直接引导用户填共享名，而不是报一个看不懂的错。
+     * 没填则先验证「连接 + 认证」，再通过 IPC$ → srvsvc 枚举共享列表；
+     * 枚举被服务器拒绝时退回提示用户手工填写共享目录。
      */
     suspend fun test(server: SmbServer): Result<SmbProbe> = withContext(Dispatchers.IO) {
         runCatching {
@@ -521,12 +575,25 @@ object SmbClient {
                 val entries = withConnection(server, preview = false) { it.list(loc) }
                 return@runCatching SmbProbe(entries.map { it.fileName }.take(8))
             }
-            // 只做「能不能连上并认证」这一件事
-            withConnection(server, preview = false) { it.isAlive }
-            SmbProbe(
-                emptyList(),
-                hint = "已连上服务器，请填写共享名",
-            )
+            // 共享目录留空：连上并认证后枚举共享列表。认证失败（账号/密码错误）
+            // 必须按认证错误上报；只有认证通过但 IPC$/srvsvc 枚举被拒时，才是
+            // 「服务器不允许列出共享」——此前所有失败都被归成枚举受限，提示不准确。
+            val shares = runCatching {
+                withConnection(server, preview = false) { it.listShares() }
+            }
+            val list = shares.getOrDefault(emptyList())
+            if (shares.isSuccess && list.isNotEmpty()) {
+                SmbProbe(list)
+            } else {
+                val enumError = shares.exceptionOrNull()
+                if (enumError != null && !isShareEnumFailure(enumError)) {
+                    throw enumError
+                }
+                SmbProbe(
+                    emptyList(),
+                    hint = if (enumError != null) "服务器不允许列出共享，请填写共享目录" else "已连上服务器，请填写共享目录",
+                )
+            }
         }.recoverCatching { e ->
             // 失败时补一次分层探测，让提示能指出是解析、端口还是认证的问题
             throw SmbDiagnostics.explain(server, e)
@@ -627,6 +694,12 @@ object SmbClient {
     fun randomAccess(server: SmbServer, url: String): SmbRandomReader {
         val loc = SmbPath.split(nativeUrl(url))
         return withConnection(server, preview = false) { it.openReader(loc) }
+    }
+
+    /** 投屏供流专用随机读：大文件连续喂电视时，不与本机播放会话互相拖到超时 */
+    fun randomAccessCast(server: SmbServer, url: String): SmbRandomReader {
+        val loc = SmbPath.split(nativeUrl(url))
+        return withConnection(server, preview = false, cast = true) { c -> c.openReader(loc) }
     }
 
     /** 预览专用随机读：走独立连接，抽帧不会拖住正在播放的数据流 */

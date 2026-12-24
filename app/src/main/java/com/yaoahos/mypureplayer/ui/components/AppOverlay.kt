@@ -30,9 +30,13 @@ import androidx.compose.ui.Modifier
  * ```
  * 保留 Dialog 分支是为了在宿主缺席时（例如将来单独预览某个组件）仍然能弹出来。
  */
+/** 浮层条目把归属令牌与内容绑在一起，供 AnimatedContent 在切换时保留旧内容做退场动画 */
+@Stable
+internal data class OverlayEntry(val token: Any, val content: @Composable () -> Unit)
+
 @Stable
 class AppOverlayHost {
-    internal var content: (@Composable () -> Unit)? by mutableStateOf(null)
+    internal var entry: OverlayEntry? by mutableStateOf(null)
 
     /**
      * 当前内容的归属令牌。
@@ -42,10 +46,7 @@ class AppOverlayHost {
      * 就会把刚弹出来的确认框一起抹掉（现象：点"删除"没反应，确认框根本不出现）。
      * 清空只在令牌仍是自己那一份时才做。
      */
-    internal var token: Any? by mutableStateOf(null)
-
-    /** 当前是否有浮层占据最上层（给返回键 / 命中测试用） */
-    val active: Boolean get() = content != null
+    val active: Boolean get() = entry != null
 }
 
 val LocalAppOverlayHost = staticCompositionLocalOf<AppOverlayHost?> { null }
@@ -62,13 +63,9 @@ fun AppOverlaySlot(content: @Composable () -> Unit) {
     val latest = rememberUpdatedState(content)
     DisposableEffect(host) {
         val mine = Any()
-        host.content = { latest.value() }
-        host.token = mine
+        host.entry = OverlayEntry(mine) { latest.value() }
         onDispose {
-            if (host.token === mine) {
-                host.content = null
-                host.token = null
-            }
+            if (host.entry?.token === mine) host.entry = null
         }
     }
 }
@@ -76,6 +73,9 @@ fun AppOverlaySlot(content: @Composable () -> Unit) {
 /** 宿主本体：放在根布局最后一个子节点，天然盖住壳层、导航与底栏 */
 @Composable
 fun AppOverlayHostView(host: AppOverlayHost) {
-    val content = host.content ?: return
-    Box(Modifier.fillMaxSize()) { content() }
+    // 这里绝不能给浮层整体加位移动画：ChoiceBody 的根是 fillMaxSize() 全屏遮罩，
+    // 整体位移会把遮罩一起拖走（半屏亮半屏暗、面板被裁）。出现动画只做在
+    // ChoiceBody 的面板上，遮罩自身固定并按 alpha 淡入。
+    val entry = host.entry ?: return
+    Box(Modifier.fillMaxSize()) { entry.content() }
 }

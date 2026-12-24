@@ -13,7 +13,7 @@
 | FFmpeg 音频解码 | 6.1.1 | LGPL-2.1+（未启用任何 GPL 组件） | 静态链接进 `lib/arm64-v8a/libffmpegJNI.so` |
 | FFmpeg 缩略图取帧 | 6.1.1 | LGPL-2.1+（未启用任何 GPL 组件） | 静态链接进 `lib/arm64-v8a/libmppffmpeg.so` |
 
-两份 FFmpeg 独立编译、互不复用：前者为系统缺少解码器的音轨（DTS / DTS-HD / TrueHD / MLP）兜底，后者为系统取不出画面的片源兜底解码一帧。configure 均未启用 `--enable-gpl`，也未引入任何 GPL 组件，因此 APK 整体仍可按 MIT 分发。
+两份 FFmpeg 独立编译、互不复用：前者为系统缺少解码器的音轨（AAC / AC3 / E-AC3 / DTS / TrueHD / MLP / FLAC）兜底，后者为系统取不出画面的片源兜底解码一帧缩略图（不参与视频播放解码）。configure 均未启用 `--enable-gpl`，也未引入任何 GPL 组件，因此 APK 整体仍可按 MIT 分发。
 
 libass 采用 **ISC** 许可（见 `assets/licenses/libass-ISC.txt`），不属于 LGPL 组件；其用途是 ASS / SSA 字幕排版与渲染，随 `ass-media` 提供。**本项目未修改 FFmpeg 与 libass 的源代码。**
 
@@ -42,11 +42,11 @@ libass 采用 **ISC** 许可（见 `assets/licenses/libass-ISC.txt`），不属�
 1. 克隆本仓库，检出与你的 APK 对应的 tag。
 2. 用你自己的构建替换目标库：
    - **FFmpeg 音频解码**：按附录参数编译 `libffmpegJNI.so`，替换 `app/libs/media3-ffmpeg-decoder-min.aar` 中 `jni/arm64-v8a/libffmpegJNI.so`，或用你的 AAR 覆盖整个文件。
-   - **FFmpeg 缩略图取帧**：按附录参数编译 `libmppffmpeg.so`，替换 `app/src/main/jniLibs/arm64-v8a/libmppffmpeg.so`。
+   - **FFmpeg 缩略图取帧**：按附录参数编译 `libmppffmpeg.so`，用 CMake 产物 `libmppffmpeg.so` 替换构建产物中的同名文件（工程未把该 `.so` 单独入库，由 `app/src/main/cpp/CMakeLists.txt` 在构建时静态链接生成）。
    - **libass（ISC，非 LGPL 要求）**：`ass-media` 依赖内已含 `libass.so`，可用同架构同名库替换 AAR 内对应文件。
 3. 执行 `./gradlew :app:assembleRelease`，用你自己的签名安装。
 
-> 只保留 `arm64-v8a` 一个 ABI（见 `app/build.gradle.kts` 的 `abiFilters`）。替身库必须同为 arm64、且与 16KB 页对齐（`-Wl,-z,max-page-size=16384`），否则在 Android 15+ 的部分设备上加载失败。
+> 只保留 `arm64-v8a` 一个 ABI（见 `app/build.gradle.kts` 的 `splits.abi`）。替身库必须同为 arm64、且与 16KB 页对齐（`-Wl,-z,max-page-size=16384`），否则在 Android 15+ 的部分设备上加载失败。
 
 ### 方式 B：直接替换 APK 内的 .so（无需完整构建环境）
 
@@ -90,11 +90,10 @@ JNI 胶水 `app/src/main/cpp/ffmpeg_hevc_jni.cpp` 为本项目原创，以 MIT �
 
 ```
 --target-os=android --arch=aarch64 --cpu=armv8-a --enable-cross-compile
---disable-shared --disable-programs --disable-doc --disable-avdevice --disable-avfilter
---disable-swscale --disable-swresample --disable-postproc --disable-network
---disable-everything --disable-autodetect
---enable-demuxer=matroska,mov,mpegts --enable-parser=hevc --enable-decoder=hevc
---enable-protocol=file --enable-small CFLAGS="-Os -fPIC"
+--enable-static --disable-shared --disable-programs --disable-doc --disable-avdevice --disable-avfilter
+--disable-swresample --disable-postproc --disable-network --disable-everything --disable-autodetect
+--enable-demuxer=matroska,mov --enable-parser=hevc,h264 --enable-decoder=hevc,h264
+--enable-protocol=file --enable-swscale --enable-small CFLAGS="-Os -fPIC"
 ```
 
 编译前需把 FFmpeg 源码树根目录下内容为版本号的无扩展名文件 `version` 改名，否则它会被当作头文件参与编译；这不影响库本身的行为。

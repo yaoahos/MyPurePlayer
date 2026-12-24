@@ -140,6 +140,12 @@
             </intent-filter>
         </service>
 
+        <!-- 投屏供流保活：手机退出播放界面后仍需为电视提供 HTTP 流，独立前台服务防进程回收 -->
+        <service
+            android:name=".playback.CastHostService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

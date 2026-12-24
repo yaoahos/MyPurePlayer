@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Environment
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -33,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Cloud
@@ -60,11 +65,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yaoahos.mypureplayer.ui.components.alertDialogGlassSurface
 import com.yaoahos.mypureplayer.data.Graph
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -657,9 +665,13 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                 // 部分 ROM 上 MediaStore 给的是「编码尺寸」没应用旋转，方向会反。
                 var size by remember(item.id, item.uri) { mutableStateOf<Pair<Int, Int>?>(null) }
                 LaunchedEffect(item.id, item.uri) {
-                    size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        Thumbnails.probeSize(context, item)
-                    }
+                    // 远端分辨率探测是网络 IO，任何失败（SMB 读中断、服务端异常、超时）
+                    // 都只能让这一行显示「未知」，绝不能把异常抛回主线程导致闪退。
+                    size = runCatching {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            Thumbnails.probeSize(context, item)
+                        }
+                    }.getOrNull()
                 }
                 val dimension = size
                 InfoRow(
@@ -933,44 +945,99 @@ fun PlaylistTargetSheet(
     onPick: (targetId: String, name: String) -> Unit,
 ) {
     val playlists by Graph.playlists.playlists.collectAsStateWithLifecycle()
-    // 与「选择文件夹 / 添加视频 / 选择共享位置」同一套居中玻璃弹窗：
-    // 之前用贴底的 AdaptiveSheet，内容没有水平内边距，列表一路贴到屏幕左边；
-    // GlassChoiceDialog 自带 0.86 宽 + 20dp 内边距，既不贴边也与其他弹窗材质一致。
-    GlassChoiceDialog(title = "加入播放列表", onDismiss = onDismiss) {
-        // 标题只由 GlassChoiceDialog 画一次：这里原来又写了一句 headlineSmall 的
-        // 「加入播放列表」，于是弹窗里出现两个同名标题、字号还不一样，
-        // 看着像标题没对齐，其实是同一句话画了两遍。
-        Text(
-            "选择要把视频加入哪个列表",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(ChoiceNoteGap))
-        LazyColumn(
-            Modifier.heightIn(max = 420.dp),
-            verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
-        ) {
-            if (playlists.isEmpty()) {
-                item {
+    val scope = rememberCoroutineScope()
+    var creating by remember { mutableStateOf(false) }
+    var newName by rememberSaveable { mutableStateOf("") }
+    var nameMissing by remember { mutableStateOf(false) }
+    GlassChoiceDialog(title = if (creating) "新建列表" else "加入播放列表", onDismiss = onDismiss) {
+        // 目标列表 ↔ 新建列表两个步骤之间做淡入淡出 + 轻微横滑，避免点「新建列表」后
+        // 内容瞬间跳变
+        AnimatedContent(
+            targetState = creating,
+            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(120)) },
+            label = "playlist-target-step",
+        ) { isCreating ->
+            if (isCreating) {
+                Column(Modifier.fillMaxWidth()) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
                     Text(
-                        "尚未创建播放列表，请先在「播放列表」页点击右下角「+」创建。",
-                        style = MaterialTheme.typography.bodyMedium,
+                        "创建后直接把所选视频加入新列表",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 24.dp),
                     )
+                    Spacer(Modifier.height(ChoiceNoteGap))
+                    GlassTextField(
+                        value = newName,
+                        onValueChange = {
+                            newName = it
+                            if (it.isNotBlank()) nameMissing = false
+                        },
+                        label = "名称",
+                        placeholder = "例如：周末观影",
+                        isError = nameMissing && newName.isBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlassDialogButton(onClick = { creating = false }) { Text("返回") }
+                        Spacer(Modifier.width(8.dp))
+                        GlassDialogButton(
+                            tone = GlassButtonTone.Accent,
+                            onClick = {
+                                val name = newName.trim()
+                                if (name.isEmpty()) {
+                                    nameMissing = true
+                                    Notice.error("请填写：名称")
+                                    return@GlassDialogButton
+                                }
+                                // 只负责创建，加入与完成提示交给调用方既有的 onPick 流程
+                                scope.launch {
+                                    val pl = Graph.playlists.create(name)
+                                    onPick(pl.id, pl.name)
+                                }
+                            },
+                        ) { Text("创建并加入") }
+                    }
+                }
+            } else {
+                Column {
+                    Text(
+                        "选择要把视频加入哪个列表",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(ChoiceNoteGap))
+                    LazyColumn(
+                        Modifier.heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
+                    ) {
+                        // 「新建列表」与下方已有列表放进同一个 LazyColumn，
+                        // 行高、内边距与条目间距完全一致
+                        item(key = "new-playlist") {
+                            GlassChoiceRow(
+                                icon = Icons.Rounded.Add,
+                                title = "新建列表",
+                                subtitle = "创建并加入所选视频",
+                            ) { creating = true }
+                        }
+                        items(playlists, key = { it.id }) { pl ->
+                            GlassChoiceRow(
+                                icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                title = pl.name,
+                                subtitle = "${pl.videos.size} 个视频",
+                            ) { onPick(pl.id, pl.name) }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        GlassDialogButton(onClick = onDismiss) { Text("取消") }
+                    }
                 }
             }
-            items(playlists, key = { it.id }) { pl ->
-                GlassChoiceRow(
-                    icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
-                    title = pl.name,
-                    subtitle = "${pl.videos.size} 个视频",
-                ) { onPick(pl.id, pl.name) }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            GlassDialogButton(onClick = onDismiss) { Text("取消") }
         }
     }
 }
@@ -1161,12 +1228,13 @@ private fun ChoiceBody(
     val windowHeight = with(LocalDensity.current) {
         androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.height.toDp()
     }
+    val panelSlidePx = with(LocalDensity.current) { 12.dp.toPx() }
     Box(
         Modifier
             .fillMaxSize()
             .drawBehind {
                 drawRect(
-                    androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.34f * enter.value)
+                    androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.34f)
                 )
             }
             // 遮罩上**必须关掉 indication**：默认的 M3 水波纹会把当前主题色（蓝）画在
@@ -1196,6 +1264,8 @@ private fun ChoiceBody(
                     alpha = enter.value
                     scaleX = 0.94f + 0.06f * enter.value
                     scaleY = 0.94f + 0.06f * enter.value
+                    // 只让面板轻微滑入，全屏遮罩保持不动，避免动画撕裂
+                    translationX = (1f - enter.value) * panelSlidePx
                 }
                 // 面板直接用首页那张不透明渐变（淡蓝白），像从页面里裁出来的一块；
                 // 选项条再叠文件夹卡片同款玻璃，层次与首页「淡背景 + 淡蓝玻璃卡」一致。

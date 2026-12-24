@@ -1,5 +1,7 @@
 package com.yaoahos.mypureplayer.data
 
+import android.util.Log
+
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation
@@ -35,6 +37,8 @@ internal class SmbConnection(
     private val client: SMBClient,
     private val connection: Connection,
     private val session: Session,
+    /** 实际通过的登录方式（匿名 / 访客 / 账号名），用于日志与诊断 */
+    val authMode: String = "",
 ) : Closeable {
 
     private val shares = HashMap<String, DiskShare>()
@@ -108,6 +112,68 @@ internal class SmbConnection(
     fun list(loc: SmbPath.Loc): List<FileIdBothDirectoryInformation> {
         if (loc.share.isEmpty()) throw SmbFailure(NoShareHint)
         return diskShare(loc.share).list(loc.path)
+    }
+
+    /**
+     * 枚举服务器上的可浏览共享名（SMB2 `IPC$` → `srvsvc` 命名管道 → NetrShareEnum）。
+     *
+     * 返回空列表表示服务器能连、但枚举被拒或没有磁盘共享；调用方据此决定退回
+     * 「请填写共享目录」。失败抛 [SmbFailure]，由上层提示。
+     */
+    fun listShares(): List<String> {
+        // IPC$ 被服务器禁用/拒绝访问属于「无法列共享」，不是登录凭据失败：
+        // 在这里统一包成 SmbFailure，避免上层把它当成认证失败拦住后续手动填写共享目录。
+        val ipc = try {
+            session.connectShare("IPC$")
+        } catch (t: Throwable) {
+            Log.i("SmbClient", "IPC$ 不可用，无法枚举共享：${t.javaClass.simpleName} ${t.message}")
+            throw SmbFailure("服务器不允许查询共享列表，请手动填写共享目录", short = "无法列出共享", cause = t)
+        }
+        try {
+            try {
+                val pipeShare = ipc as? com.hierynomus.smbj.share.PipeShare
+                    ?: throw SmbFailure("服务器不支持共享列表查询")
+                val named = pipeShare.open(
+                    "srvsvc",
+                    com.hierynomus.mssmb2.SMB2ImpersonationLevel.Impersonation,
+                    EnumSet.of(AccessMask.FILE_READ_DATA, AccessMask.FILE_WRITE_DATA),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                )
+                try {
+                    return SmbShareEnum.listShares(object : SmbShareEnum.SmbConnectionLike {
+                        override fun openPipe(name: String): SmbShareEnum.Pipe = object : SmbShareEnum.Pipe {
+                            override fun call(pdu: ByteArray): ByteArray? {
+                                // 不能调用 NamedPipe.transact(pdu)：它把 maxOutput 设成输入长度，
+                                // 而 Bind/枚举的响应比请求长得多，会被截断。这里显式给输出缓冲。
+                                val out = ByteArray(64 * 1024)
+                                val n = runCatching { named.transact(pdu, 0, pdu.size, out, 0, out.size) }
+                                    .getOrDefault(0)
+                                return if (n > 0) out.copyOf(n) else null
+                            }
+                            override fun next(): ByteArray? {
+                                // SMB READ 在管道上直接返回已就绪的数据；没有数据时返回空数组
+                                val buf = ByteArray(64 * 1024)
+                                val n = runCatching { named.read(buf) }.getOrDefault(0)
+                                return if (n > 0) buf.copyOf(n) else null
+                            }
+                            override fun close() = runCatching { named.close() }.let { }
+                        }
+                    }, SmbShareEnum.serverNameFor(server.host))
+                } finally {
+                    runCatching { named.close() }
+                }
+            } catch (t: Throwable) {
+                if (t is SmbFailure) throw t
+                // 已经连上 IPC$、但打开 srvsvc / 枚举被拒（例如 STATUS_ACCESS_DENIED）：
+                // 这属于服务器不允许列出共享，不要让它以「认证失败」或原始 NTSTATUS 冒出。
+                throw SmbFailure("服务器不允许查询共享列表，请手动填写共享目录", short = "无法列出共享", cause = t)
+            }
+        } finally {
+            runCatching { ipc.close() }
+        }
     }
 
     /** 打开共享内的文件做随机读。调用方负责 close()。 */
@@ -187,9 +253,9 @@ internal class SmbConnection(
 
     companion object {
 
-        /** 用户没填共享名时的统一提示：SMB 协议本身没有「列共享」的能力，只能引导填写 */
+        /** 列表/读取缺少共享名时的兜底提示（正常浏览会先经 IPC$ 枚举，不会走到这里） */
         const val NoShareHint =
-            "请填写共享名，例如 media"
+            "请填写共享目录，例如 media"
 
         /**
          * 全局共享的配置。
@@ -198,10 +264,10 @@ internal class SmbConnection(
          * - 关闭 DFS：家用共享不需要 DFS 引用，开着会让根目录枚举挂住（沿用旧实现的取舍）；
          * - 关闭目录租约：租约会让「别人改了目录」的可见性变复杂，浏览场景不需要；
          * - 缓冲：读 1MB，配合上层 512KB 的分块读，尽量把往返压到最少；
-         * - 超时：握手 20s、读写 60s。读写必须留足 60s：smbj 的 soTimeout 同时是后台
-         *   读线程的静默窗口，一旦 25s 没收到包，smbj 会自己把 socket 关掉——健康的
-         *   空闲连接被误判成死连接，下一次列目录/播放又走一遍 20s 握手。半开连接靠
-         *   isTransportFailure 的异常重建处理，不靠缩短这个窗口。
+         * - 超时：控制/事务请求 3s（认证、TREE_CONNECT、列目录、QUERY_INFO、CLOSE），
+         *   读 25s（单次 1MB 读），socket 静默窗口 45s。SMB 是用来边看边读的：
+         *   控制类请求卡住时用户几乎什么都做不了，秒级失败才有体验；读取保留足够
+         *   余量，避免 4K 片源或机械盘寻道时把一次正常读误判成断连。
          */
         fun buildConfig(): SmbConfig = SmbConfig.builder()
             .withDialects(
@@ -223,7 +289,14 @@ internal class SmbConnection(
             // 是客户端 TCP 窗口。把收发缓冲提到 1MB（窗口/RTT ≈ 50MB/s，远超内网所需），
             // 并关掉 Nagle（小控制包不等 40ms 凑包），吞吐立刻回到网络本身的速度。
             .withSocketFactory(TunedSocketFactory)
-            .withTimeout(20, TimeUnit.SECONDS)
+            // 控制类请求（列目录、认证后查询、TREE_CONNECT、关闭）给短超时：SMB 是用来
+            // 看视频的，点开/测试/保存时卡十几秒不可接受；单次 1MB 读仍保留 45s，
+            // 避免服务端刚唤醒或机械盘寻道较慢时把正常播放读误杀。
+            // 之前 withTimeout(20s) 同时把读、写、事务设成 20s，稍慢的 4K 抽帧/播放读
+            // 会被打断；现在分别设置：
+            .withTransactTimeout(3, TimeUnit.SECONDS)
+            .withWriteTimeout(10, TimeUnit.SECONDS)
+            .withReadTimeout(25, TimeUnit.SECONDS)
             // **soTimeout / readTimeout 从 60s 收到 20s**（2026-12-13 用户报
             // 「偶尔出图时还是会导致连接超时」）。
             //
@@ -253,35 +326,55 @@ internal class SmbConnection(
             // 换句话说：**正常读不该被超时打断，异常读也不该赖着不走**，
             // 45 秒是这两条线的交点。
             .withSoTimeout(45, TimeUnit.SECONDS)
-            .withReadTimeout(45, TimeUnit.SECONDS)
             .build()
 
         fun open(server: SmbServer): SmbConnection {
-            val client = SMBClient(buildConfig())
             // host 里可能带端口（192.168.3.6:1000）：不填走 445，填了按填的连。
             val target = SmbInput.parse(server.host)
-            val connection = try {
-                client.connect(target.host, target.port)
-            } catch (t: Throwable) {
-                runCatching { client.close() }
-                throw t
+            // 用户名留空时不只发匿名（anonymous）：Windows「关闭密码保护共享 / Everyone
+            // 或 Guest 权限」的共享只认内置 Guest 账户，单单 anonymous 会被拒。按
+            // 匿名 → 访客(Guest) 的顺序试，哪个先成功用哪个；用户不必自己填 guest。
+            // 用户名填了但密码留空时仍按该账号（空密码 NTLM）登录，不会混进匿名单。
+            val candidates: List<Pair<AuthenticationContext, String>> = when {
+                server.username.isNotBlank() -> listOf(
+                    AuthenticationContext(
+                        server.username,
+                        server.password.toCharArray(),
+                        server.domain,
+                    ) to server.username,
+                )
+                else -> listOf(
+                    AuthenticationContext.anonymous() to "匿名",
+                    AuthenticationContext.guest() to "访客(Guest)",
+                )
             }
-            val auth = if (server.username.isBlank()) {
-                AuthenticationContext.anonymous()
-            } else {
-                AuthenticationContext(server.username, server.password.toCharArray(), server.domain)
+            var lastAuthError: Throwable? = null
+            for ((auth, label) in candidates) {
+                val client = SMBClient(buildConfig())
+                val connection = try {
+                    client.connect(target.host, target.port)
+                } catch (t: Throwable) {
+                    runCatching { client.close() }
+                    // 连 TCP 都失败与账号无关，换一种登录方式没有意义，直接抛出
+                    throw t
+                }
+                // 密码/账号错误会在 authenticate 抛异常；此时 connect 建立的 TCP 连接与
+                // 配置了 1MB 缓冲的 SMBClient 都不会有人 close，反复试密码会持续泄漏
+                // socket、线程与大缓冲区。认证失败必须成对释放后再试下一种/抛给调用方翻译。
+                val session = try {
+                    connection.authenticate(auth)
+                } catch (t: Throwable) {
+                    runCatching { connection.close() }
+                    runCatching { client.close() }
+                    lastAuthError = t
+                    // 只有确定是认证被拒才换下一种；超时/传输失败换登录方式只会白等一遍
+                    if (!SmbErrors.isAuthFailure(t)) throw t
+                    continue
+                }
+                Log.i("SmbClient", "SMB 登录方式=$label 服务器=${server.name}")
+                return SmbConnection(server, client, connection, session, label)
             }
-            // 密码/账号错误会在 authenticate 抛异常；此时 connect 建立的 TCP 连接与
-            // 配置了 1MB 缓冲的 SMBClient 都不会有人 close，反复试密码会持续泄漏
-            // socket、线程与大缓冲区。认证失败必须成对释放后再把异常抛给调用方翻译。
-            val session = try {
-                connection.authenticate(auth)
-            } catch (t: Throwable) {
-                runCatching { connection.close() }
-                runCatching { client.close() }
-                throw t
-            }
-            return SmbConnection(server, client, connection, session)
+            throw lastAuthError ?: SmbFailure("SMB 认证失败")
         }
     }
 }
@@ -305,11 +398,12 @@ private object TunedSocketFactory : SocketFactory() {
      *
      * 这一项和 smbj 的 `withTimeout` 不是一回事：后者约束的是 SMB 协议请求，
      * 而 `Socket.connect()` 不传超时走的是系统默认值 —— Android 上 SYN 重试要
-     * 20~130 秒才返回。局域网内丢包极少，3 秒还没握手基本就是「对方不在这个网里」，
-     * 典型场景是出门用移动数据、从历史里点开一条局域网共享里的视频：
-     * 以前要转圈半分钟以上才报错，现在三秒内就失败并给出提示。
+     * 20~130 秒才返回。局域网内正常握手在几十到几百毫秒；Wi-Fi 省电休眠时可能
+     * 要 1~2 秒才响应，4 秒足够覆盖且不会让「点开网络位置」白等 8 秒。
+     * 不在同一网段的情况已由 NetworkState.lanMismatch 提前拦下，这里只兜底
+     * 「同网段但主机确实没开机 / 丢包」的网络故障。
      */
-    private const val CONNECT_TIMEOUT_MS = 3_000
+    private const val CONNECT_TIMEOUT_MS = 4_000
 
     private fun tune(socket: Socket): Socket {
         runCatching {

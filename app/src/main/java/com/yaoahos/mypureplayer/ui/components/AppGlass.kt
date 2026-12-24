@@ -5,6 +5,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.defaultMinSize
@@ -1165,6 +1167,7 @@ fun flashClick(action: () -> Unit) {
  * 用法：`Modifier.glassPressable(onClick = ...)`，不要再叠 `clickable`。
  */
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 fun Modifier.glassPressable(
     enabled: Boolean = true,
     role: Role? = Role.Button,
@@ -1177,6 +1180,8 @@ fun Modifier.glassPressable(
      */
     fillOverride: Color? = null,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
+    /** 行内长按动作：从根上避免子元素再做 pointerInput 吞掉整行点击 */
+    onLongClick: (() -> Unit)? = null,
     // onClick 放最后：这样 `glassPressable { ... }` 的尾随 lambda 才会绑到它，
     // 而不是绑到前面的 interactionSource（那是编译期才报错的坑）
     onClick: () -> Unit,
@@ -1209,15 +1214,32 @@ fun Modifier.glassPressable(
             }
             onDrawBehind { drawPath(path, fill.copy(alpha = fill.alpha * level)) }
         }
-        .clickable(
-            interactionSource = interactionSource,
-            indication = null,
-            enabled = enabled,
-            role = role,
-            onClickLabel = onClickLabel,
-            onClick = {
-                clicks++
-                onClick()
+        .then(
+            if (onLongClick == null) {
+                Modifier.clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    enabled = enabled,
+                    role = role,
+                    onClickLabel = onClickLabel,
+                    onClick = {
+                        clicks++
+                        onClick()
+                    },
+                )
+            } else {
+                Modifier.combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    enabled = enabled,
+                    role = role,
+                    onClickLabel = onClickLabel,
+                    onClick = {
+                        clicks++
+                        onClick()
+                    },
+                    onLongClick = onLongClick,
+                )
             },
         )
 }

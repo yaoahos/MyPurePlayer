@@ -32,7 +32,7 @@ class SmbFailure(
 object SmbDiagnostics {
 
     private const val TAG = "SmbDiag"
-    private const val CONNECT_TIMEOUT_MS = 6000
+    private const val CONNECT_TIMEOUT_MS = 2500
 
     fun explain(server: SmbServer, error: Throwable): SmbFailure {
         // host 可能带自定义端口（192.168.3.6:1000）：解析和探测都要用拆出来的 host + port，
@@ -40,12 +40,29 @@ object SmbDiagnostics {
         val target = SmbInput.parse(server.host)
         val resolved = runCatching { InetAddress.getByName(target.host) }.getOrNull()
         val ip = resolved?.hostAddress
-        val tcpOk = ip != null && canConnect(ip, target.port)
+        // 主流程失败已经给出了「连接超时 / 拒绝连接 / 无路由」或认证失败的结论时，
+        // 不要再用一个新 socket 重试确认一遍：用户在测试面板等的时间会直接翻倍
+        // （实测不可达地址 ~14 秒）。只有未知错误才做补充分层探测。
+        val chain = generateSequence(error) { it.cause }.take(8).toList()
+        val knownDown = chain.any {
+            it is java.net.ConnectException ||
+                it is java.net.NoRouteToHostException ||
+                it is java.net.SocketTimeoutException
+        } || SmbErrors.isTimeout(error)
+        val authIssue = SmbErrors.isAuthFailure(error)
+        val tcpOk = when {
+            ip == null -> false
+            // 已是超时/拒绝连接/无路由：直接按「连不上」归因，不再新开 socket 复核
+            knownDown -> false
+            // 已经进入认证阶段说明 TCP 可达；另起连接补测纯属浪费
+            authIssue -> true
+            error is SmbFailure -> true
+            else -> canConnect(ip, target.port)
+        }
 
         val base = SmbErrors.describe(error)
         // 服务器只说「拒绝访问」时，分不清是没填账号、没填密码还是填错了。
-        // 配置里缺哪一格是一眼看得到的，这一层比猜服务器状态更准。
-        val authIssue = SmbErrors.isAuthFailure(error)
+        // 配置里哪一格是空的是一眼看得到的，这一层比猜服务器状态更准。
         val hint = when {
             server.host.isBlank() ->
                 "还没填服务器地址"
@@ -57,10 +74,7 @@ object SmbDiagnostics {
                 "连不上 $ip，请确认对方已开启共享且在同一网络"
 
             authIssue && server.username.isBlank() ->
-                "这个共享需要账号和密码"
-
-            authIssue && server.password.isBlank() ->
-                "密码为空"
+                "服务器不接受匿名或访客访问，请填写账号和密码"
 
             else -> base
         }
@@ -69,8 +83,7 @@ object SmbDiagnostics {
             server.host.isBlank() -> "地址为空"
             resolved == null -> "找不到设备"
             !tcpOk -> "连不上设备"
-            authIssue && server.username.isBlank() -> "账号为空"
-            authIssue && server.password.isBlank() -> "密码为空"
+            authIssue && server.username.isBlank() -> IssueText.ANONYMOUS_DENIED
             else -> SmbErrors.headline(error)
         }
 

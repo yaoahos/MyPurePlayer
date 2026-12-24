@@ -150,6 +150,8 @@ fun VideoThumb(
     showIcon: Boolean = true,
     /** 宫格卡片用：缩略图铺到卡片边缘，只圆上面两角（与卡片圆角一致） */
     roundedTop: Boolean = false,
+    /** 加入播放列表等选择页传 false：只显示已有内存缓存，不触发抽帧/网络读取生成 */
+    allowGenerate: Boolean = true,
 ) {
     val context = LocalContext.current
     // 保险箱临时条目的 id 是 "vault:<entryId>"，封面存在 vault_thumbs 里，
@@ -189,16 +191,19 @@ fun VideoThumb(
     // 用户看到的就是「刚才明明有图，现在又变成胶片图标了」。
     // 现在 epoch 只作为 LaunchedEffect 的触发信号：图变了就去**重新加载并覆盖**，
     // 在新图到达之前屏幕上保留旧图，不再闪回占位。
-    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, vaultStoredName) {
+    var bitmap by remember(item.id, item.dateModified, item.sizeBytes, vaultStoredName, allowGenerate) {
         mutableStateOf(
-            (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
-                ?: Thumbnails.memoryCached(item))?.let { BitmapHolder(it) }
+            (if (allowGenerate) {
+                vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
+                    ?: Thumbnails.memoryCached(item)
+            } else Thumbnails.memoryCached(item))?.let { BitmapHolder(it) }
         )
     }
     // 上一次见到的 epoch，用来判断「这次是不是真的换了图」（与 bitmap 分开记，
     // 不参与 remember，所以不会因为重建而丢）
     var lastEpoch by remember(item.id) { mutableStateOf(thumbEpoch) }
-    LaunchedEffect(item.id, item.dateModified, item.sizeBytes, server?.id, thumbEpoch, vaultStoredName) {
+    LaunchedEffect(item.id, item.dateModified, item.sizeBytes, server?.id, thumbEpoch, vaultStoredName, allowGenerate) {
+        if (!allowGenerate) return@LaunchedEffect
         // epoch 变化意味着「图可能已经换了」（重置缩略图 / 清缓存 / 播放登记之后），
         // 必须**强制重新加载并覆盖**，不能只在 bitmap == null 时加载；
         // 而 load() 本身对「磁盘没图」会走抽帧，对「磁盘有图」只解码一次。

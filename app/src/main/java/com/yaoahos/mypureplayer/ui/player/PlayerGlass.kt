@@ -39,7 +39,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -87,9 +86,9 @@ import com.yaoahos.mypureplayer.ui.components.wrapText
  * 透明感也没了（用户原话："日间模式下播放界面的玻璃面板应该是浅色系淡色系，
  * 才更有透明感"）。
  *
- * 所以这里和全站玻璃一样按明暗分两套：
- *   日间 = 淡色玻璃（白里掺主题色，alpha 0.72，深色文字），画面从下面透上来；
- *   夜间 = 深色玻璃（深底掺主题色，浅色文字），避免夜里一块亮板刺眼。
+ * 所以这里按明暗两套深色玻璃（日间更透、更偏主题色，夜间更沉），白字永远可读：
+ * 亮色面板压在视频上会像贴纸、小字也被画面顶白，多年来实测结论是播放页控制层
+ * 必须比画面更暗；下方实现里两套都走深色底 + 浅色字，仅透明度与主题色比例不同。
  *
  * 颜色全部由当前主题色推导，所以浅色主题、深色主题、Android 12 动态取色下
  * 都会自动带上当前主题的主色调，而不是写死一套蓝。
@@ -524,14 +523,13 @@ fun GlassRow(
  * 标题的字号、字重、留白、有没有分隔线全不一样，读起来像六个不同应用的弹窗。
  *
  * 这里定死一套：**titleMedium + SemiBold + 一行副标题 + 底部细分隔线**，
- * 左右留白固定，关闭按钮恒定在右侧同一位置。短菜单也用同一套（[compact] 只收窄上下留白，
- * 不改字号），所以「解码方式」和「播放列表」的标题看起来是同一个东西。
+ * 左右留白固定，不设右上角关闭按钮（点弹窗外遮罩或按返回即可关闭）。短菜单也用同一套
+ * （[compact] 只收窄上下留白，不改字号），所以「解码方式」和「播放列表」的标题看起来是同一个东西。
  */
 @Composable
 fun GlassPanelHeader(
     title: String,
     subtitle: String? = null,
-    onClose: (() -> Unit)? = null,
     onBack: (() -> Unit)? = null,
     compact: Boolean = false,
     /** 水平留白：由调用方决定，保证标题与下方内容的左边缘在同一条竖线上 */
@@ -579,16 +577,9 @@ fun GlassPanelHeader(
                     )
                 }
             }
+            // 统一不放右上角 × ：点弹窗外遮罩或按系统返回即可关闭（与 VLC / mpv / Next Player 一致）。
+            // 弹窗仍由各自 onDismiss 负责清理状态（停止发现、保存草稿等）。
             actions()
-            if (onClose != null) {
-                GlassIconButton(onClick = onClose, fillOverride = PlayerPressFill) {
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "关闭",
-                        tint = glass.onGlassSecondary,
-                    )
-                }
-            }
         }
         Box(
             Modifier

@@ -287,6 +287,25 @@ fun SettingsScreen(navController: NavHostController) {
                         },
                     )
                 }
+                // 排列与排序的作用范围：属浏览展示行为，与主题同放「外观」。
+                // 关闭后每个层级（本地首页/文件夹、SMB 各目录）各自独立；
+                // 重新开启时按用户要求先把所有页面的排列与排序重置为默认，再统一生效。
+                SettingsSwitchRow(
+                    title = "排列与排序应用到所有层级",
+                    subtitle = "关闭后每个层级单独生效，开启后调整对所有层级生效",
+                    checked = settings.layoutAllLevels,
+                    onCheckedChange = { on ->
+                        scope.launchUi {
+                            Graph.settings.setLayoutAllLevels(on)
+                            if (on) {
+                                Graph.levelLayouts.clearAll()
+                                Notice.success("已重置所有排列与排序")
+                            } else {
+                                Notice.success("排列与排序仅对当前层级生效")
+                            }
+                        }
+                    },
+                )
             }
 
             SettingsGroup("播放") {
@@ -375,8 +394,15 @@ fun SettingsScreen(navController: NavHostController) {
                     checked = settings.pipOnHome,
                     onCheckedChange = { scope.launchUi { Graph.settings.setPipOnHome(it) } },
                 )
+                SettingsSwitchRow(
+                    title = "跟随视频方向自动转屏",
+                    subtitle = "关闭后播放时不随视频宽高比切换屏幕方向",
+                    checked = settings.followVideoOrientation,
+                    onCheckedChange = { scope.launchUi { Graph.settings.setFollowVideoOrientation(it) } },
+                )
                 // 横屏视频默认允许 180° 翻转：手机倒过来画面跟着转正，躺床上看不用把手机翻回去。
-                // 少数场景（比如固定在支架上）不希望它自己转，可以在这里关掉。
+                // 与「跟随视频方向自动转屏」完全独立：后者管「是否按视频宽高比自动切横/竖」，
+                // 前者管「已经处于横屏时是否允许 180° 翻转」（含手动横屏的场景），互不依赖。
                 SettingsSwitchRow(
                     title = "横屏时允许翻转",
                     subtitle = "关闭后只保留一个横屏方向",

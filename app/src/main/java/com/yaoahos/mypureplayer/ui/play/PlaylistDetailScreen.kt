@@ -78,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.core.Formats
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.LevelLayout
 import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
@@ -106,6 +107,7 @@ import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
 import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
 import com.yaoahos.mypureplayer.ui.components.appGlass
@@ -193,16 +195,40 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
     )
     // 排序原先只在内存里：全站其它五个列表页都写 DataStore，只有这里退出再进来
-    // 又回到「日期 · 升序」，用户以为排序没生效。现在与宫格一起落盘。
-    var sortKey by rememberSaveable { mutableStateOf(runCatching { SortKey.valueOf(appSettings.playlistSort) }.getOrDefault(SortKey.DATE)) }
-    var ascending by rememberSaveable { mutableStateOf(appSettings.playlistAscending) }
+    // 又回到「日期 · 升序」，用户以为排序没生效。现在按「排列与排序应用到所有层级」开关分两种：
+    // · 开关开启（全局模式）：读写页面级全局设置，调整对所有播放列表生效；
+    // · 开关关闭（逐层模式）：按 playlist:<id> 各自落盘，不同播放列表互不影响。
+    val levelKey = "playlist:$playlistId"
+    val levelLayouts by Graph.levelLayouts.layouts.collectAsStateWithLifecycle()
+    fun initialPlaylistLayout(): LevelLayout {
+        if (!appSettings.layoutAllLevels) {
+            levelLayouts[levelKey]?.let { return it }
+        }
+        return LevelLayout(
+            grid = appSettings.playlistGrid,
+            sort = appSettings.playlistSort,
+            ascending = appSettings.playlistAscending,
+        )
+    }
+    val playlistInitial = initialPlaylistLayout()
+    var sortKey by rememberSaveable { mutableStateOf(runCatching { SortKey.valueOf(playlistInitial.sort) }.getOrDefault(SortKey.DATE)) }
+    var ascending by rememberSaveable { mutableStateOf(playlistInitial.ascending) }
     val context = androidx.compose.ui.platform.LocalContext.current
-    var gridMode by remember { mutableStateOf(appSettings.playlistGrid) }
-    LaunchedEffect(appSettings.playlistGrid) { gridMode = appSettings.playlistGrid }
+    var gridMode by remember { mutableStateOf(playlistInitial.grid) }
+    LaunchedEffect(
+        levelKey, levelLayouts[levelKey], appSettings.layoutAllLevels,
+        appSettings.playlistGrid, appSettings.playlistSort, appSettings.playlistAscending,
+    ) {
+        val sync = initialPlaylistLayout()
+        gridMode = sync.grid
+        sortKey = runCatching { SortKey.valueOf(sync.sort) }.getOrDefault(SortKey.DATE)
+        ascending = sync.ascending
+    }
     // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与其它五个列表页同语义）。
     // 宫格与列表两种容器各一个状态，按当前模式复位。
     val playlistGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
-    val playlistListState = remember { androidx.compose.foundation.lazy.LazyListState() }
+    // 列表模式在宽屏用 LazyVerticalGrid(columns = listRowColumns()) 分 2~3 列，状态同用 LazyGridState
+    val playlistListState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     var lastSortPlaylist by remember { mutableStateOf(sortKey) }
     var lastAscPlaylist by remember { mutableStateOf(ascending) }
     LaunchedEffect(sortKey, ascending) {
@@ -432,6 +458,12 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                         val useGrid = previewGrid ?: gridMode
                         // 播放顺序按整份成员列表（已按页面排序写回），搜索只影响展示
                         fun playAt(item: VideoItem) {
+                            // 点当前正在播放的条目只进播放页：不再走 playChecked 重排队列、
+                            // 重新起播，否则进度和播放状态都会被无谓地重载。
+                            if (playerState.item?.id == item.id) {
+                                navController.openPlayer(item)
+                                return
+                            }
                             val start = allMembers.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                             Playback.playChecked(allMembers, start) {
                                 navController.openPlayer(item)
@@ -550,21 +582,25 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 }
                             }
                         } else {
-                            LazyColumn(
-                                Modifier.fillMaxSize(),
+                            // 宽屏分 2~3 列（与本地/网络/回收站/保险箱列表模式同一套列宽），
+                            // 顶部 hero 与「播放全部」横幅跨整行；手机仍为单列。
+                            LazyVerticalGrid(
+                                columns = listRowColumns(),
                                 state = playlistListState,
+                                modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
                                     start = PageMetrics.HPad,
                                     end = PageMetrics.HPad,
                                     top = 8.dp,
                                     bottom = 96.dp,
                                 ),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 if (isNowPlaying && heroItem != null) {
-                                    item(key = "now-hero") { hero() }
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "now-hero") { hero() }
                                 }
-                                item(key = "play-all") { playAll() }
+                                item(span = { GridItemSpan(maxLineSpan) }, key = "play-all") { playAll() }
                                 items(shownMembers, key = { it.id }) { item ->
                                     val isSelected = selection.contains(item.id)
                                     // 「最近播放」呈选中态：蓝竖条 + 淡蓝底。
@@ -662,7 +698,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                                 // 统一换行规则（见 TextWrap.kt）
                                                 text = wrapText(item.title),
                                                 style = MaterialTheme.typography.titleSmall.copy(lineBreak = WrapLineBreak),
-                                                maxLines = 2,
+                                                // 与本地/网络列表行一致：标题最多三行
+                                                maxLines = 3,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                             if (total > 0L) {
@@ -769,9 +806,22 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                 scope.launch {
                     if (grid) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
                 }
-                scope.launch {
-                    Graph.settings.setPlaylistGrid(grid)
-                    Graph.settings.setPlaylistSort(key.name, asc)
+                scope.launchUi {
+                    if (appSettings.layoutAllLevels) {
+                        // 全局模式：写页面级全局设置，对所有播放列表生效
+                        Graph.settings.setPlaylistGrid(grid)
+                        Graph.settings.setPlaylistSort(key.name, asc)
+                    } else {
+                        // 逐层模式：只写当前播放列表自己的排列与排序，其它播放列表保持原样
+                        Graph.levelLayouts.put(
+                            levelKey,
+                            LevelLayout(
+                                grid = grid,
+                                sort = key.name,
+                                ascending = asc,
+                            ),
+                        )
+                    }
                 }
                 if (isNowPlaying) {
                     Playback.reorderQueue(ordered)

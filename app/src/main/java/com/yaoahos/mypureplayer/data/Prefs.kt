@@ -80,6 +80,40 @@ object SubtitleDefaults {
     const val SIZE = 1 // 标准
     const val COLOR = 0 // 白
     const val EDGE = 1 // 描边
+    /** 图形字幕默认亮度：50% 提亮（旧版 0 在暗场景下过暗，40% 仍偏保守） */
+    const val BITMAP_BRIGHTNESS = 50
+}
+
+/**
+ * 排列与排序的默认值。
+ *
+ * 开关「排列与排序应用到所有层级」重新开启时会先把全部页面的排列与排序重置为这里，
+ * 再让之后的调整对各层级统一生效。各字段必须与 [AppSettings] 的缺省值、DataStore
+ * 读取缺省、[ConfigBackup.BackupSettings] 缺省保持一致。
+ */
+object LayoutDefaults {
+    const val NETWORK_GRID = true
+    const val NETWORK_SORT = "NAME"
+    const val NETWORK_ASCENDING = true
+    const val SMB_GRID = true
+    const val SMB_SORT = "NAME"
+    const val SMB_ASCENDING = true
+    const val LOCAL_GRID = true
+    const val LOCAL_SORT = "DATE"
+    const val LOCAL_ASCENDING = false
+    const val LOCAL_BROWSE_MODE = 1
+    const val TRASH_GRID = true
+    const val TRASH_SORT = "DATE"
+    const val TRASH_ASCENDING = false
+    const val VAULT_GRID = true
+    const val VAULT_SORT = "DATE"
+    const val VAULT_ASCENDING = false
+    const val HISTORY_GRID = false
+    const val HISTORY_SORT = "DATE"
+    const val HISTORY_ASCENDING = false
+    const val PLAYLIST_GRID = false
+    const val PLAYLIST_SORT = "DATE"
+    const val PLAYLIST_ASCENDING = true
 }
 
 /** 设置项（只保留视频播放用得上的，音频/高级项一律不做） */
@@ -199,6 +233,12 @@ data class AppSettings(
      */
     val subtitleLiftPct: Float = 0f,
     /**
+     * 图形字幕（PGS / VobSub / DVB）亮度增强档位：0 = 原样，100 = 最大提亮。
+     * 位图像素是 8-bit 固定颜色：纯白（255）已到上限，提亮作用于偏灰的字面与
+     * 抗锯齿灰边；只做 ColorMatrix 增益/偏移，不加描边或柔光。默认给一档基础提亮。
+     */
+    val subtitleBitmapBrightness: Int = SubtitleDefaults.BITMAP_BRIGHTNESS,
+    /**
      * 「新」角标的判定基线（毫秒时间戳）。
      *
      * 0 表示从未重置：角标按「7 天内修改过」判断。用户点过「重置新标识」后
@@ -239,6 +279,22 @@ data class AppSettings(
      */
     val landscapeFlip: Boolean = true,
     /**
+     * 播放时是否跟随视频宽高比自动切换屏幕方向。
+     *
+     * 默认开（与旧版一致）；关掉后播放页不再写 requestedOrientation，
+     * 系统/用户当前的方向保持不变，手动旋转按钮仍可单独锁横/竖屏。
+     */
+    val followVideoOrientation: Boolean = true,
+    /**
+     * 排列与排序是否对页面的所有层级生效。
+     *
+     * 默认开启（与旧版一致：本地首页/文件夹、SMB 各目录共用同一套设置）。
+     * 关闭后每个层级各自独立，调整只写入当前层级（见 [LevelLayoutRepo]）。
+     * 从关闭重新开启时会把全部页面的排列与排序重置为 [LayoutDefaults]，
+     * 之后再按全局统一生效。网络页只有一层，不参与层级隔离。
+     */
+    val layoutAllLevels: Boolean = true,
+    /**
      * 播放控制栏的自定义顺序（逗号分隔的 [PlayerAction.key]）。
      *
      * 空串表示「用默认布局并按宽度自动收起」；非空表示用户手动排过序，
@@ -254,7 +310,7 @@ data class AppSettings(
      */
     val playerHiddenActions: String = "",
     /**
-     * 音量增强倍数：0 表示关闭。
+     * 音量增强刻度：0 表示关闭，1 对应 +6 dB，2 对应 +12 dB（不是线性音量倍数）。
      *
      * 走 LoudnessEnhancer，只放大解码后的 PCM；位流直通（HDMI 功放）时系统不经过
      * 这条链路，增强无效，面板里会据此说明。
@@ -329,6 +385,11 @@ class SettingsRepo(private val context: Context) {
         val subtitleColor = intPreferencesKey("subtitle_color")
         val subtitleEdge = intPreferencesKey("subtitle_edge")
         val subtitleLiftPct = floatPreferencesKey("subtitle_lift_pct")
+        val subtitleBitmapBrightness = intPreferencesKey("subtitle_bitmap_brightness")
+        /** 带默认值语义的新键：旧键存过 0（旧默认）的升级后按新默认走，手动设过的非 0 值保留 */
+        val subtitleBitmapBrightnessV2 = intPreferencesKey("subtitle_bitmap_brightness_v2")
+        /** 默认为 50% 的当前键：旧版默认 40% 没被用户改过时迁移到 50%，改过的保留 */
+        val subtitleBitmapBrightnessV3 = intPreferencesKey("subtitle_bitmap_brightness_v3")
         // 旧版默认「小 / 白 / 无」只在没被用户改过时迁移一次；已改过的偏好原样保留
         val subtitleAppearanceMigrated = booleanPreferencesKey("subtitle_appearance_migrated")
         val newBadgeSince = longPreferencesKey("new_badge_since")
@@ -338,6 +399,8 @@ class SettingsRepo(private val context: Context) {
         val lastRemotePlayedId = stringPreferencesKey("last_remote_played_id")
         val lastRemotePlayedPath = stringPreferencesKey("last_remote_played_path")
         val landscapeFlip = booleanPreferencesKey("landscape_flip")
+        val followVideoOrientation = booleanPreferencesKey("follow_video_orientation")
+        val layoutAllLevels = booleanPreferencesKey("layout_all_levels")
         val playerTopActions = stringPreferencesKey("player_top_actions")
         val playerBottomActions = stringPreferencesKey("player_bottom_actions")
         val playerHiddenActions = stringPreferencesKey("player_hidden_actions")
@@ -419,6 +482,10 @@ class SettingsRepo(private val context: Context) {
             subtitleEdge = if (legacyAppearance) SubtitleDefaults.EDGE
                 else prefs[Keys.subtitleEdge] ?: SubtitleDefaults.EDGE,
             subtitleLiftPct = prefs[Keys.subtitleLiftPct] ?: 0f,
+            subtitleBitmapBrightness = prefs[Keys.subtitleBitmapBrightnessV3]
+                ?: prefs[Keys.subtitleBitmapBrightnessV2]?.takeIf { it != 40 }
+                ?: prefs[Keys.subtitleBitmapBrightness]?.takeIf { it > 0 && it != 40 }
+                ?: SubtitleDefaults.BITMAP_BRIGHTNESS,
             newBadgeSince = prefs[Keys.newBadgeSince] ?: 0L,
             newBadgeResetAt = prefs[Keys.newBadgeResetAt] ?: 0L,
             lastLocalPlayedId = prefs[Keys.lastLocalPlayedId] ?: "",
@@ -426,6 +493,8 @@ class SettingsRepo(private val context: Context) {
             lastRemotePlayedId = prefs[Keys.lastRemotePlayedId] ?: "",
             lastRemotePlayedPath = prefs[Keys.lastRemotePlayedPath] ?: "",
             landscapeFlip = prefs[Keys.landscapeFlip] ?: true,
+            followVideoOrientation = prefs[Keys.followVideoOrientation] ?: true,
+            layoutAllLevels = prefs[Keys.layoutAllLevels] ?: true,
             playerTopActions = prefs[Keys.playerTopActions] ?: "",
             playerBottomActions = prefs[Keys.playerBottomActions] ?: "",
             playerHiddenActions = prefs[Keys.playerHiddenActions] ?: "",
@@ -498,6 +567,9 @@ class SettingsRepo(private val context: Context) {
             it[Keys.subtitleColor] = s.subtitleColor
             it[Keys.subtitleEdge] = s.subtitleEdge
             it[Keys.subtitleLiftPct] = s.subtitleLiftPct
+            it[Keys.subtitleBitmapBrightness] = s.subtitleBitmapBrightness
+            it[Keys.subtitleBitmapBrightnessV2] = s.subtitleBitmapBrightness
+            it[Keys.subtitleBitmapBrightnessV3] = s.subtitleBitmapBrightness
             it[Keys.newBadgeSince] = s.newBadgeSince
             it[Keys.newBadgeResetAt] = s.newBadgeResetAt
             it[Keys.lastLocalPlayedId] = s.lastLocalPlayedId
@@ -505,6 +577,8 @@ class SettingsRepo(private val context: Context) {
             it[Keys.lastRemotePlayedId] = s.lastRemotePlayedId
             it[Keys.lastRemotePlayedPath] = s.lastRemotePlayedPath
             it[Keys.landscapeFlip] = s.landscapeFlip
+            it[Keys.followVideoOrientation] = s.followVideoOrientation
+            it[Keys.layoutAllLevels] = s.layoutAllLevels
             it[Keys.playerTopActions] = s.playerTopActions
             it[Keys.playerBottomActions] = s.playerBottomActions
             it[Keys.playerHiddenActions] = s.playerHiddenActions
@@ -621,6 +695,16 @@ class SettingsRepo(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.subtitleLiftPct] = value.coerceIn(-100f, 100f) }
     }
 
+    /** 图形字幕亮度增强：0 原样、100 最大 */
+    suspend fun setSubtitleBitmapBrightness(value: Int) {
+        context.settingsDataStore.edit {
+            val v = value.coerceIn(0, 100)
+            it[Keys.subtitleBitmapBrightness] = v
+            it[Keys.subtitleBitmapBrightnessV2] = v
+            it[Keys.subtitleBitmapBrightnessV3] = v
+        }
+    }
+
     /** 重置「新」角标：把基线推到此刻，此后只有更新的文件才算新 */
     suspend fun setNewBadgeSince(value: Long) {
         context.settingsDataStore.edit {
@@ -654,6 +738,53 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setLandscapeFlip(value: Boolean) {
         context.settingsDataStore.edit { it[Keys.landscapeFlip] = value }
+    }
+
+    suspend fun setFollowVideoOrientation(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.followVideoOrientation] = value }
+    }
+
+    /**
+     * 切换「排列与排序应用到所有层级」。
+     *
+     * 开启时先把全部页面的排列与排序重置为 [LayoutDefaults]（用户明确要求：
+     * 「开启时则和现在一样，先重置所有排列排序到默认状态，后续调整对页面所有层级生效」）；
+     * 关闭时不重置，各层级从当前全局值起步、之后各自独立保存。
+     * 层级覆盖值由调用方同步清理（[LevelLayoutRepo.clearAll]）。
+     */
+    suspend fun setLayoutAllLevels(value: Boolean) {
+        context.settingsDataStore.edit {
+            it[Keys.layoutAllLevels] = value
+            if (value) {
+                it[Keys.networkGrid] = LayoutDefaults.NETWORK_GRID
+                it[Keys.networkSort] = LayoutDefaults.NETWORK_SORT
+                it[Keys.networkAscending] = LayoutDefaults.NETWORK_ASCENDING
+                it[Keys.smbBrowserGrid] = LayoutDefaults.SMB_GRID
+                it[Keys.smbBrowserSort] = LayoutDefaults.SMB_SORT
+                it[Keys.smbBrowserAscending] = LayoutDefaults.SMB_ASCENDING
+                it[Keys.localGrid] = LayoutDefaults.LOCAL_GRID
+                it[Keys.localSort] = LayoutDefaults.LOCAL_SORT
+                it[Keys.localAscending] = LayoutDefaults.LOCAL_ASCENDING
+                it[Keys.localBrowseMode] = LayoutDefaults.LOCAL_BROWSE_MODE
+                it[Keys.trashGrid] = LayoutDefaults.TRASH_GRID
+                it[Keys.trashSort] = LayoutDefaults.TRASH_SORT
+                it[Keys.trashAscending] = LayoutDefaults.TRASH_ASCENDING
+                it[Keys.vaultGrid] = LayoutDefaults.VAULT_GRID
+                it[Keys.vaultSort] = LayoutDefaults.VAULT_SORT
+                it[Keys.vaultAscending] = LayoutDefaults.VAULT_ASCENDING
+                it[Keys.historyGrid] = LayoutDefaults.HISTORY_GRID
+                it[Keys.historySort] = LayoutDefaults.HISTORY_SORT
+                it[Keys.historyAscending] = LayoutDefaults.HISTORY_ASCENDING
+                it[Keys.playlistGrid] = LayoutDefaults.PLAYLIST_GRID
+                it[Keys.playlistSort] = LayoutDefaults.PLAYLIST_SORT
+                it[Keys.playlistAscending] = LayoutDefaults.PLAYLIST_ASCENDING
+            }
+        }
+    }
+
+    /** 本地页「媒体浏览方式」：只在首页有这一项，与其它层级无关 */
+    suspend fun setLocalBrowseMode(value: Int) {
+        context.settingsDataStore.edit { it[Keys.localBrowseMode] = value }
     }
 
     /** 控制栏自定义：传空串表示恢复自动布局 */

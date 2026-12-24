@@ -46,6 +46,17 @@ object SmbErrors {
     fun isInvalidParameter(t: Throwable): Boolean =
         flatten(t).filterIsInstance<SMBApiException>().any { it.statusCode == INVALID_PARAMETER }
 
+    /** 是否为超时类失败（含 smbj 包装的 TimeoutException / SocketTimeoutException） */
+    fun isTimeout(t: Throwable): Boolean {
+        val chain = flatten(t)
+        if (chain.any { it is SocketTimeoutException }) return true
+        return chain.any {
+            it is java.util.concurrent.TimeoutException ||
+                it.message?.contains("timed out", ignoreCase = true) == true ||
+                it.message?.contains("timeout", ignoreCase = true) == true
+        }
+    }
+
     /**
      * 目标文件或目录在共享里不存在（被删除、改名、移走）。
      *
@@ -118,8 +129,10 @@ object SmbErrors {
      */
     fun headline(server: SmbServer, t: Throwable): String {
         if (isAuthFailure(t)) {
-            if (server.username.isBlank()) return IssueText.EMPTY_USERNAME
-            if (server.password.isBlank()) return IssueText.EMPTY_PASSWORD
+            // 用户名留空不是「漏填」：已自动尝试匿名与 Guest，是被服务器拒绝。
+            // 填了用户名仍被拒时统一报「账号或密码错误」：服务器分不清是账号不存在
+            // 还是密码为空/错误，只说「密码为空」会误导填错了用户名的情形。
+            if (server.username.isBlank()) return IssueText.ANONYMOUS_DENIED
         }
         return headline(t)
     }
@@ -189,7 +202,7 @@ object SmbErrors {
     fun describe(server: SmbServer, t: Throwable): String {
         if (t !is SmbFailure && isAuthFailure(t)) {
             if (server.username.isBlank()) {
-                return IssueText.NEED_CREDENTIALS
+                return IssueText.ANONYMOUS_DENIED_FULL
             }
             if (server.password.isBlank()) {
                 return IssueText.EMPTY_PASSWORD

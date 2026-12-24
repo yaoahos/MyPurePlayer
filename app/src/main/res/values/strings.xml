@@ -11,4 +11,5 @@
 
     <!-- 系统媒体通知的渠道名（Android 8+ 在系统设置里可见） -->
     <string name="notif_channel_playback">播放控制</string>
+    <string name="notif_channel_cast">投屏服务</string>
 </resources>

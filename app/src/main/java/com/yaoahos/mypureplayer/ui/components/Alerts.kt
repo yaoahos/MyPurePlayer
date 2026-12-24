@@ -90,10 +90,13 @@ fun AlertHost() {
         onDismissRequest = { Alerts.dismiss() },
         title = { Text(m.title, style = MaterialTheme.typography.headlineSmall) },
         text = {
+            // 错误正文以前用 onSurfaceVariant（深色主题 v=0.78 的灰白色），
+            // 压在深色玻璃上对比不足，用户要调高亮度才看清。改用语义错误色并加重字重。
             Text(
                 m.text,
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.error,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
             )
         },
         confirmButton = {

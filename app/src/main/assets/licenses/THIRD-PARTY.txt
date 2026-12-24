@@ -37,14 +37,14 @@ LGPL 组件的源码地址、编译参数与重新链接方式另见仓库 docs/
    许可：ISC
    项目地址：https://github.com/libass/libass
    文本：libass-ISC.txt
-   用途：ASS/SSA 字幕排版与渲染。
+   用途：内嵌 ASS/SSA 字幕与图形字幕的位图渲染；外挂 ASS/SSA 由应用去掉样式后按文本重排。
 
 7. FFmpeg 音频解码（libffmpegJNI.so）
    许可：LGPL-2.1+
    项目地址：https://ffmpeg.org
    版本：6.1.1
    文本：LGPL-2.1.txt
-   用途：系统缺少 DTS / DTS-HD / TrueHD 等解码器时兜底。
+   用途：系统缺少 AAC / AC3 / E-AC3 / DTS / TrueHD 等解码器时兜底。
    未修改 FFmpeg 源码，未启用 GPL 组件；源码、编译参数与替换方法见 docs/LGPL.md。
 
 8. FFmpeg 缩略图取帧（libmppffmpeg.so）

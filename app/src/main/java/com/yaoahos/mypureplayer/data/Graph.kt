@@ -31,6 +31,9 @@ object Graph {
     /** 按目录作用域的播放调节（播放页里调的顺序/倍速/解码/字幕/比例/音量） */
     lateinit var playbackPrefs: PlaybackPrefsRepo
         private set
+    /** 「排列与排序只对当前层级生效」时的逐层设置（全局模式下为空） */
+    lateinit var levelLayouts: LevelLayoutRepo
+        private set
     lateinit var trash: TrashRepo
         private set
     lateinit var vault: VaultRepo
@@ -63,6 +66,7 @@ object Graph {
             playlists = PlaylistRepo(app)
             settings = SettingsRepo(app)
             playbackPrefs = PlaybackPrefsRepo(app)
+            levelLayouts = LevelLayoutRepo(app)
             // 恢复动作本身在数据层完成，但"恢复后这条视频应该重新出现在历史里"是跨仓库的编排：
             // 交给两个仓库各自的回调，界面不必记得在每个恢复入口补一次。
             trash = TrashRepo(app) { paths -> afterRestore(paths) }
@@ -88,6 +92,7 @@ object Graph {
                 // 之后的页面用 currentOrNull() 就能直接画出正确的状态，不会先画默认值再跳。
                 settings.warmUp()
                 playbackPrefs.load()
+                levelLayouts.load()
             }
         }
     }

@@ -24,8 +24,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -80,6 +80,7 @@ import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.InfoRow
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
+import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.NoticeHost
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
@@ -212,14 +213,16 @@ fun StreamsScreen(navController: NavHostController) {
                     )
                 }
             } else {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
+                LazyVerticalGrid(
+                    columns = listRowColumns(),
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
                         top = 8.dp,
                         bottom = 100.dp,
                     ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(streams, key = { it.id }) { stream ->
@@ -502,9 +505,10 @@ private fun StreamEditorDialog(
 }
 
 // 只收 Media3 真有 DataSource 的 scheme：http/https 走 DefaultHttpDataSource，
-// rtsp/rtsps 走 media3-exoplayer-rtsp。udp/rtp 没有对应数据源（SmbRoutingDataSource
-// 会落到 DefaultDataSource 并抛 "Unsupported URI scheme"），放行只会「存下来却打不开」。
+// rtsp 走 media3-exoplayer-rtsp（Media3 只识别 rtsp 与 rtspt，不识别 rtsps，
+// 放行 rtsps 只会「存下来却打不开」）。udp/rtp 没有对应数据源（SmbRoutingDataSource
+// 会落到 DefaultDataSource 并抛 "Unsupported URI scheme"），同样不放行。
 // HLS/DASH 仍走 http(s)，由 media3-exoplayer-hls/dash 按 URL 自动识别，无需单列 scheme。
 private val SUPPORTED_SCHEMES = setOf(
-    "http", "https", "rtsp", "rtsps",
+    "http", "https", "rtsp", "rtspt",
 )

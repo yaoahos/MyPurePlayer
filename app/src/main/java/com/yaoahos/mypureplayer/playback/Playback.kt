@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.util.Log
 import android.view.Gravity
 import android.view.PixelCopy
@@ -26,6 +29,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -65,6 +69,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -333,8 +338,11 @@ object Playback {
         // 用户自己点的暂停不走这条路径（autoPausedAt 只由 onScreenLeave 写入）。
         if (autoPausedAt > 0L && SystemClock.elapsedRealtime() - autoPausedAt < PIP_PAUSE_GRACE_MS) {
             autoPausedAt = 0L
-            player?.let { p ->
-                if (!p.isPlaying && p.playbackState != Player.STATE_ENDED) p.play()
+            // 投屏/建连期间绝不能把本机解码器拉起来，否则手机电视双出声
+            if (!isCastingOrConnecting()) {
+                player?.let { p ->
+                    if (!p.isPlaying && p.playbackState != Player.STATE_ENDED) p.play()
+                }
             }
         }
         // Media3 的 TextureView 在 PiP 尺寸变化时会自行重建 Surface，无需像 VLC 那样
@@ -442,6 +450,8 @@ object Playback {
         val color: Int,
         val edge: Int,
         val liftPct: Float,
+        /** 仅图形字幕生效的亮度增强（0..100） */
+        val brightness: Int = 0,
     )
 
     private val _captionOverride = MutableStateFlow<CaptionOverride?>(null)
@@ -481,7 +491,7 @@ object Playback {
         _captionOverride.value?.let { return it }
         val f = folderPrefs()
         if (f.subtitleSize != null || f.subtitleColor != null || f.subtitleEdge != null ||
-            f.subtitleLiftPct != null
+            f.subtitleLiftPct != null || f.subtitleBitmapBrightness != null
         ) {
             val s = settings
             return CaptionOverride(
@@ -489,10 +499,14 @@ object Playback {
                 f.subtitleColor ?: s.subtitleColor,
                 f.subtitleEdge ?: s.subtitleEdge,
                 f.subtitleLiftPct ?: s.subtitleLiftPct,
+                f.subtitleBitmapBrightness ?: s.subtitleBitmapBrightness,
             )
         }
         val s = settings
-        return CaptionOverride(s.subtitleSize, s.subtitleColor, s.subtitleEdge, s.subtitleLiftPct)
+        return CaptionOverride(
+            s.subtitleSize, s.subtitleColor, s.subtitleEdge, s.subtitleLiftPct,
+            s.subtitleBitmapBrightness,
+        )
     }
 
     fun setSessionCaption(
@@ -500,6 +514,7 @@ object Playback {
         color: Int? = null,
         edge: Int? = null,
         liftPct: Float? = null,
+        brightness: Int? = null,
     ) {
         val cur = captionStyle()
         val next = CaptionOverride(
@@ -507,6 +522,7 @@ object Playback {
             color = color ?: cur.color,
             edge = edge ?: cur.edge,
             liftPct = liftPct ?: cur.liftPct,
+            brightness = (brightness ?: cur.brightness).coerceIn(0, 100),
         )
         _captionOverride.value = next
         // 字幕外观按目录保存：同一位置的下一次播放仍用这套值，退出重进不丢；
@@ -517,6 +533,7 @@ object Playback {
                 subtitleColor = next.color,
                 subtitleEdge = next.edge,
                 subtitleLiftPct = next.liftPct,
+                subtitleBitmapBrightness = next.brightness,
             )
         }
         refreshEffectiveCaption()
@@ -643,30 +660,35 @@ object Playback {
     private var sessionPlayMode: Int? = null
 
     /**
-     * 随机播放本轮还没播过的队列下标。
+     * 随机播放本轮的确定性顺序（[ShuffleDeck]）。
      *
-     * 以前每播完一集就从「除当前以外的全部下标」里抽一个，短队列里很快就会出现
-     * 同一集连着播两遍、播过的又抽回来。现在改成洗牌袋：一轮里每集恰好播一次，
-     * 袋空即整轮结束并停在最后一帧。队列结构变化（换列表、增删、重排）会让下标
-     * 失效，必须重置本轮；当前正在播的那一集已经算播过，不进袋。
+     * 一轮开始就把所有下标洗成固定顺序且当前集排首位，之后只移动游标：
+     * 手动切歌与自动连播共用同一次序，「上一曲 / 下一曲」的可用性与实际播放顺序
+     * 严格一致，也不会出现播完一集就结束或反复循环。
+     * 队列结构变化（换列表、增删、重排）会让下标失效，必须重置本轮。
      */
-    private val shufflePool = mutableListOf<Int>()
+    private val shuffleDeck = ShuffleDeck()
 
-    /** 重置随机播放的一轮：所有下标打乱，当前集视为已播。 */
-    private fun resetShuffleRound() {
-        shufflePool.clear()
-        shufflePool.addAll(_queue.value.indices)
-        shufflePool.shuffle(kotlin.random.Random)
-        shufflePool.remove(_state.value.queueIndex)
-        _state.update { it.copy(shuffleLeft = shufflePool.size) }
+    private fun syncShuffleState() {
+        _state.update {
+            it.copy(
+                shuffleHasPrevious = shuffleDeck.hasPrevious,
+                shuffleHasNext = shuffleDeck.hasNext,
+            )
+        }
     }
 
-    /** 从本轮未播集合里取下一集；返回 null 表示这一轮已经播完。 */
-    private fun nextShuffleIndex(): Int? {
-        if (shufflePool.isEmpty()) return null
-        val picked = shufflePool.removeAt(kotlin.random.Random.nextInt(shufflePool.size))
-        _state.update { it.copy(shuffleLeft = shufflePool.size) }
-        return picked
+    /** 重置随机播放的一轮：以当前集为首位，其余打乱。 */
+    private fun resetShuffleRound(playingIndex: Int = _state.value.queueIndex) {
+        shuffleDeck.reset(activeItems.size, playingIndex)
+        syncShuffleState()
+    }
+
+    /** 起播后按真实下标对齐随机轮次；startAt 重建 PlayerUiState 后必须调用。 */
+    private fun ensureShuffleRound(playingIndex: Int) {
+        if (effectivePlayMode() != com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) return
+        shuffleDeck.ensure(activeItems.size, playingIndex)
+        syncShuffleState()
     }
 
     private fun effectivePlayMode(): Int = sessionPlayMode ?: settings.playMode
@@ -688,7 +710,17 @@ object Playback {
     private val _positionMs = MutableStateFlow(0L)
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
+    /**
+     * 位置读数最后一次被写入的时刻（单调时钟）。
+     *
+     * 投屏同步时用「本机外推位置 = positionMs + 距上次写入的流逝」和电视回读值比较：
+     * 电视的 RelTime 只有整秒精度且到达有延迟，直接和 positionMs 比会每轮都差出
+     * 几百毫秒到一秒，阈值卡 350ms 就会反复往回写，界面表现为进度条和实际播放来回跳。
+     */
+    private var positionStampAt = SystemClock.elapsedRealtime()
+
     private fun setPosition(ms: Long) {
+        positionStampAt = SystemClock.elapsedRealtime()
         if (_positionMs.value != ms) _positionMs.value = ms
         // 注意不要把进度镜像进 _state：_state 的 positionMs 只在换片/seek 完成等
         // 离散事件写入。这里每 200ms 刷一次，镜像过去会让整个播放页每秒重组 5 次，
@@ -705,6 +737,7 @@ object Playback {
     private val _dlnaDevices = MutableStateFlow<List<DlnaDevice>>(emptyList())
     val dlnaDevices: StateFlow<List<DlnaDevice>> = _dlnaDevices.asStateFlow()
     private var dlnaDiscoveryJob: Job? = null
+    @Volatile
     private var activeDlnaDevice: DlnaDevice? = null
     /** 投屏期间是否持有低延迟 Wi-Fi 锁（避免重复 acquire/release 打乱引用计数） */
     private var castWifiHeld = false
@@ -773,7 +806,10 @@ object Playback {
         _abRepeat.value = null
     }
 
-    /** 音量增强倍数（0 关闭，最大 2 倍）。只影响解码后的 PCM，位流直通不经过这条链路。 */
+    /**
+     * 音量增强（界面读数 100% = +6 dB、200% = +12 dB，不是线性音量倍数）。
+     * 走 LoudnessEnhancer，只影响解码后的 PCM，位流直通不经过这条链路。
+     */
     private var loudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
     private var loudnessSessionId = 0
     private var loudnessRatio = 0f
@@ -799,8 +835,10 @@ object Playback {
             loudnessEnhancer = null
             loudnessEnhancer = runCatching {
                 android.media.audiofx.LoudnessEnhancer(session).apply {
-                    // 100% ≈ +6dB，200% ≈ +12dB。再往上会明显削波（爆音），
-                    // 而播放器没有 limiter，宁可少给一点也不给一段失真。
+                    // setTargetGain 单位是 mB（100 mB = 1 dB）：100% → 600 mB = +6 dB（约 2 倍采样幅度），
+                    // 200% → 1200 mB = +12 dB（约 4 倍采样幅度，主观响度约翻倍）。
+                    // AOSP 的 LoudnessEnhancer 内置自适应动态范围压缩/限幅，会压住超出采样范围的峰值；
+                    // 增益越高对高电平素材的动态压缩越明显，因此上限取 +12 dB。
                     setTargetGain((ratio * 600).toInt())
                     enabled = true
                 }
@@ -840,14 +878,16 @@ object Playback {
         if (_state.value.muted != muted) _state.update { it.copy(muted = muted) }
     }
 
-    fun toggleMute() {
-        val next = !settings.muted
+    fun setMuted(next: Boolean) {
+        if (settings.muted == next) return
         settings = settings.copy(muted = next)
         player?.volume = if (next) 0f else 1f
         _state.update { it.copy(muted = next) }
         scope.launch { settingsRepo?.setMuted(next) }
         Log.i(TAG, "静音：${if (next) "开" else "关"}（播放器音量，不动系统媒体音量）")
     }
+
+    fun toggleMute() = setMuted(!settings.muted)
 
     /**
      * 用户双指缩放/平移后的变换。空表示原样显示。
@@ -1096,7 +1136,7 @@ object Playback {
      *
      * 只按 MIME 判会漏掉被改写成 `application/x-media3-cues` 的 ASS 位图 cue，
      * 用户看到的就是「点了描边没反应」。渲染器真正送出 cue 时再确认一次，
-     * 位图 cue 一律把字号/颜色/描边/位置四项置灰。
+     * 位图 cue 一律把字号/颜色/描边三项置灰（位置走 SubtitleView 整体平移，仍可调）。
      */
     @Volatile
     private var bitmapCueSeen = false
@@ -1129,13 +1169,13 @@ object Playback {
         bitmapCueSeen = bitmap
         // I 级：留一行日志便于确认置灰判定是否真的触发。
         // 文案要区分两种位图 cue，否则日志本身会误导排查：
-        //  · 图形字幕（PGS/VobSub/DVB）：四周全灰；
+        //  · 图形字幕（PGS/VobSub/DVB）：字号/颜色/描边三项全灰，位置仍可调；
         //  · ASS/SSA：字号与颜色仍由我们排版（生效），只有描边被 cue 自带样式接管。
         Log.i(
             TAG,
             "字幕 cue 形态：轨道=$trackId " +
                 if (bitmap) {
-                    "位图（图形字幕：四项全灰）"
+                    "位图（图形字幕：外观三项全灰，位置可调）"
                 } else {
                     "文本（四项可调）"
                 },
@@ -1158,7 +1198,7 @@ object Playback {
      * 合成最终的可调状态。
      *
      * 两个依据，优先级不能混：
-     *  1. **观测**（[bitmapCueSeen]）：真的送出了位图 cue —— 这是硬事实，四/单项全灰；
+     *  1. **观测**（[bitmapCueSeen]）：真的送出了位图 cue —— 这是硬事实，外观三项全灰；
      *  2. **格式**（[trackAdjustable] / [trackEdgesAdjustable]）：只用来在观测到来前
      *     给出初始值，并解释「为什么灰」。
      *
@@ -1167,7 +1207,7 @@ object Playback {
      * 「一会儿能调一会儿不能」。现在的规则是：**看到位图就灰，没看到就按格式说**。
      */
     private fun syncSubtitleAdjustable() {
-        // **位图 cue 一律四项全灰**（2026-12-10 修正，用户反馈的直接根因）。
+        // **位图 cue 的字号/颜色/描边一律置灰**（位置不受此限，见下）。
         //
         // ASS / SSA 已在 [AdjustableAssParserFactory] 改成文本 cue，不再落到这里；
         // 仍然送到位图 cue 的只剩 PGS / VobSub / DVB 这类真·图形字幕。
@@ -1175,14 +1215,10 @@ object Playback {
         //
         //     Cue.bitmap != null  →  isTextCue = false  →  只走 cueBitmap 分支
         //     textPaint（字号/颜色/描边）在这条分支里**一次都没被读到**
-        //     bottomPaddingFraction 只参与文本布局的垂直定位，位图分支另用 cue.line
         //
-        // 也就是说位图 cue 上「字号、颜色、描边、位置」四项全部无效。置灰判断
-        // 却把它们放行，用户点下去毫无变化 —— 这正是「有的视频调颜色大小没效果、
-        // 有的调描边没效果、有的调位置没效果，但对应功能没有置灰」。
-        //
-        // 现在：看到位图 cue 就四项全灰（PGS 与本就走 libass 位图的 ASS/SSA 同此），
-        // 只有真正的文本 cue 才放开。宁可少给一个按不动的按钮，也不留「能点但没用」。
+        // 所以外观三项无效，必须置灰；但位图与文本都画在同一个 SubtitleView 上，
+        // [applyCaptionStyle] 用 view.translationY 整体平移，图形字幕的位置照样能调，
+        // 且不用清除位图 cue 自带的 cue.line（保留片源排版）。
         val resolvedAdjustable = trackAdjustable && !bitmapCueSeen
         val resolvedEdge = trackEdgesAdjustable && !bitmapCueSeen
         if (_state.value.subtitleAdjustable != resolvedAdjustable ||
@@ -1267,6 +1303,7 @@ object Playback {
         liveSubtitleTicker?.cancel()
         liveSubtitleTicker = null
         liveSubtitle.clear()
+        liveCaptionGeometryText = null
         runCatching { playerView?.getSubtitleView()?.setCues(null) }
         if (!restoreTrack) return
         val p = player ?: return
@@ -1340,6 +1377,17 @@ object Playback {
                 else listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()),
             )
         }
+        // 实时偏移同样贴在这层字幕上：字幕行数/字号变化时同步刷新可调范围与位移，
+        // 否则大字号多行字幕会在旧区间里被推出屏幕。
+        if (!text.isNullOrEmpty()) {
+            if (text != liveCaptionGeometryText) {
+                liveCaptionGeometryText = text
+                captionGeomCues = listOf(androidx.media3.common.text.Cue.Builder().setText(text).build())
+                applyCaptionPosition()
+            }
+        } else {
+            liveCaptionGeometryText = null
+        }
         if (liveSubtitleTickCount++ % 50 == 0) {
             Log.i(
                 TAG,
@@ -1407,12 +1455,6 @@ object Playback {
     }
 
     /**
-     * 按当前设置刷新字幕外观。
-     *
-     * 只影响 Media3 自己渲染的文本字幕；ASS/SSA 走 libass，样式由片源与字幕文件自带，
-     * 这里改不动（面板里也据此写明）。
-     */
-    /**
      * 把「画面内的高度比例」换算成「相对播放器容器的底部留白」。
      *
      * 只在「适应屏幕」（上下或左右有黑边）时补偿：铺满 / 强制比例模式画面本来就填满容器，
@@ -1452,6 +1494,224 @@ object Playback {
             (surface == null || surface.visibility == View.VISIBLE)
         val target = if (show) View.VISIBLE else View.INVISIBLE
         if (view.visibility != target) view.visibility = target
+    }
+
+    /**
+     * 把 SubtitleView 从 Media3 的 AspectRatioFrameLayout 移到 PlayerView 根容器。
+     *
+     * 反编译 media3-ui 1.11.1 的 `exo_player_view.xml` 证实：`exo_subtitles` 是
+     * `exo_content_frame`（AspectRatioFrameLayout）的子 View，match_parent 铺满该容器。
+     * FIT 模式下 AspectRatioFrameLayout 按视频宽高比收缩自身，上下黑边在它外面 ——
+     * 于是 SubtitleView 的高度只等于**视频画面高**：字幕往上最多推到上黑边沿、
+     * 往下越过画面底沿即被父容器裁掉，正是「上方不能到顶、下方会被黑边遮挡」。
+     *
+     * 移到根容器后 SubtitleView 覆盖整个播放器（含上下黑边），且仍位于控制条之下；
+     * 默认位置由 [captionBottomFraction] 换算进画面内，用户位移则可以自由推到黑边上。
+     * 仍是同一个 SubtitleView 实例，Media3 的 cue 投递与 libass 绘制宿主都不受影响。
+     */
+    private fun relocateSubtitleView(pv: PlayerView) {
+        val sub = runCatching { pv.getSubtitleView() }.getOrNull() ?: return
+        val oldParent = sub.parent as? android.view.ViewGroup ?: return
+        if (oldParent === pv) return
+        val index = (pv.indexOfChild(oldParent) + 1).coerceAtMost(pv.childCount)
+        oldParent.removeView(sub)
+        sub.layoutParams = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        pv.addView(sub, index)
+        appliedCaptionBottomFraction = Float.NaN
+        // SubtitleView 铺满根容器后，屏幕旋转 / 进入全屏 / 分屏都会改它的高宽；
+        // 字幕位移与可调区间都按实际像素几何算，尺寸一变必须立刻重算并重新定位，
+        // 否则会留在旧屏幕的像素位移上（旋转后不是越界就是到不了边）。
+        sub.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) applyCaptionPosition()
+        }
+    }
+
+    /** 原始 cue 组（未经亮度增强）：改档位时从原图重算，避免在已增强的位图上反复叠加 */
+    private var lastCueGroup: androidx.media3.common.text.CueGroup? = null
+
+    /**
+     * 图形字幕亮度增强：在 PlayerView 内部的 onCues 监听**之后**注册，
+     * 保证增强后的 cue 是最后写入 SubtitleView 的（Media3 按注册顺序回调 listener）。
+     *
+     * mpv / Kodi 对 PGS 位图只做色彩/亮度映射（像素已烘焙，无法改字形），这里同样只做
+     * 可逆的颜色矩阵增益 + 偏移：把片源里偏灰的字色与抗锯齿灰边提亮，不加描边或光晕。
+     * 纯白（255）已到 8-bit 上限，物理亮度仍由屏幕背光决定。
+     */
+    private fun attachGraphicSubtitleEnhancer() {
+        val p = player ?: return
+        p.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                lastCueGroup = cueGroup
+                // 几何记录由 applyGraphicSubtitleBrightness 统一写入（位图 cue 已按
+                // 视频显示区重映射，直接记原始 cue 会让可调区间的尺寸用错一档）。
+                applyGraphicSubtitleBrightness()
+                // 换句即换行高：立刻按这一句的实际排版重算可调区间，并把位移夹回安全范围
+                applyCaptionPosition()
+            }
+        })
+    }
+
+    private fun applyGraphicSubtitleBrightness() {
+        val group = lastCueGroup ?: return
+        val view = runCatching { playerView?.getSubtitleView() }.getOrNull() ?: return
+        val level = captionStyle().brightness
+        // 0 档=保持片源原样。图形字幕是烘焙位图（RGBA），亮度调节只做颜色矩阵
+        // 变换（增益 + 偏移），不改字形、不描边、不加光晕。参考 mpv（gpu-next
+        // 位图字幕按输出色彩/亮度映射）与 Kodi（PGS 调色板/色彩空间映射）的做法：
+        // 接收端/播放器对图形字幕只能改像素亮度，不能凭空加笔画。
+        // 纯白像素已到 255 上限，提亮主要作用于偏灰字色与抗锯齿灰边；0 档原样。
+        val cues = group.cues.map { cue ->
+            val bmp = cue.bitmap
+            if (bmp == null) {
+                cue
+            } else {
+                // 位图字幕（PGS/VobSub/DVB）的坐标要重新映射到「视频显示区」：
+                // SubtitleView 被移到根容器后铺满整个播放器（含上下黑边），而 painter
+                // 用 parentWidth × cue.size / parentHeight × cue.bitmapHeight 定宽高 ——
+                // 竖屏播放 16:9 视频时父容器是竖屏高度，宽度按最大宽算，图片变得高而窄，
+                // 看起来就是「图形字幕被压窄」。这里按视频实际显示矩形重算 size /
+                // bitmapHeight / position / line，让它和画面等比。
+                val adjusted = remapBitmapCueToVideoArea(cue)
+                if (level <= 0) {
+                    adjusted
+                } else {
+                    adjusted.buildUpon().setBitmap(enhanceGraphicBitmap(bmp, level)).build()
+                }
+            }
+        }
+        runCatching { view.setCues(cues) }
+        // 记录实际写入 SubtitleView 的 cue（位图已按视频显示区重映射）：
+        // 位置可调区间的计算必须用**真实排版尺寸**，否则竖屏时仍按旧 size 算，
+        // 上下边界会差一大截（字幕贴不到沿 / 越界被裁）。
+        if (cues.isNotEmpty()) captionGeomCues = cues
+    }
+
+    /**
+     * 把位图字幕的归一化坐标从「整块 SubtitleView（含黑边）」换算到「视频实际显示区」。
+     *
+     * 根因：SubtitleView 是 match_parent 铺满 PlayerView 的，竖屏播放横屏视频时
+     * 上下有大片黑边；`SubtitlePainter.setupBitmapLayout` 却用 W = view 宽、
+     * H = view 高 去乘 `cue.size` / `cue.bitmapHeight`。PGS 的 size 本来就是
+     * `bitmapWidth / videoPlaneWidth`（横屏里是 1/3 左右），乘到窄而高的竖屏上，
+     * 宽度被压缩、高度却按竖屏高度算，于是字幕又细又长 —— 这就是「图形字幕被压窄」。
+     *
+     * 修法：求出视频画面在 SubtitleView 里的矩形 [left, top, w, h]（适应屏幕时
+     * 上下黑边不算；铺满/强制比例时就是整块），再把 cue 的归一化量换到该矩形：
+     *   size' = size × (视频宽 / 视图宽)
+     *   bitmapHeight' = bitmapHeight × (视频高 / 视图高)
+     *   position' = (left + position × 视图宽) / 视图宽  (= 视频左沿比例 + 相对视频的位置)
+     *   line' = (top + line × 视图高) / 视图高
+     * 左右锚点按 cue.positionAnchor 保留，上下锚点按 cue.lineAnchor 保留。
+     */
+    private fun remapBitmapCueToVideoArea(cue: Cue): Cue {
+        val bmp = cue.bitmap ?: return cue
+        val pv = playerView ?: return cue
+        val viewW = pv.width.toFloat()
+        val viewH = pv.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return cue
+        val s = _state.value
+        if (s.videoWidth <= 0 || s.videoHeight <= 0) return cue
+        // 与 PlayerView 的 resizeMode 对齐：适应屏幕 = 等比缩小居中；铺满裁切 = 等比放大
+        // 超出裁切（画面矩形比容器还大，可能负坐标）；强制 16:9 = 直接拉伸填满容器，坐标不用换。
+        val scaleMode = s.scaleMode.coerceIn(0, 2)
+        if (scaleMode == 2) return cue
+        val videoAspect = s.videoWidth.toFloat() / s.videoHeight
+        val viewAspect = viewW / viewH
+        val rectW: Float
+        val rectH: Float
+        if (scaleMode == 1) {
+            // ZOOM / cover
+            if (videoAspect > viewAspect) {
+                rectH = viewH
+                rectW = viewH * videoAspect
+            } else {
+                rectW = viewW
+                rectH = viewW / videoAspect
+            }
+        } else {
+            // FIT / contain
+            if (videoAspect > viewAspect) {
+                rectW = viewW
+                rectH = viewW / videoAspect
+            } else {
+                rectH = viewH
+                rectW = viewH * videoAspect
+            }
+        }
+        if (rectW <= 0f || rectH <= 0f) return cue
+        val left = (viewW - rectW) / 2f
+        val top = (viewH - rectH) / 2f
+        // 画面本来就铺满容器：换算没有意义，也避免舍入误差反复改写 cue。
+        if (kotlin.math.abs(rectW - viewW) < 0.5f && kotlin.math.abs(rectH - viewH) < 0.5f) return cue
+        val size = cue.size
+        val line = cue.line
+        if (size == Cue.DIMEN_UNSET || !size.isFinite() || size <= 0f) return cue
+        if (line == Cue.DIMEN_UNSET || !line.isFinite()) return cue
+        // **换算的是归一化量本身，不是像素**：PGS 解析出来的 size / bitmapHeight /
+        // position / line 本身就是按「视频平面」归一化的比例（bitmapW / planeW 等），
+        // 在铺满的横屏里 W×size 就是对的像素宽。竖屏时整块 SubtitleView 比视频
+        // 窗口窄而高：把每一维的比例乘上「该维在视图里的占比」，就得到视图坐标下
+        // 等价的像素尺寸：
+        //   视频区宽 rectW、高 rectH，视图宽 viewW、高 viewH
+        //   size' = size × (rectW / viewW)     → 像素宽 = viewW×size' = size×rectW ✓
+        //   bitmapHeight' = bh × (rectH / viewH) → 像素高 = bh×rectH ✓
+        // 位置：视频内归一化坐标 x 在视图里位于 (left + x×rectW) / viewW；
+        // SubtitlePainter 的 position / line 语义（见 setupBitmapLayout）正是
+        // 「锚点(左/中/右沿、上/中/下沿)在父容器里的归一化位置」，所以同一线性映射即可。
+        val ratioW = rectW / viewW
+        val ratioH = rectH / viewH
+        val newSize = (size * ratioW).coerceAtMost(1f)
+        val bhRatio = cue.bitmapHeight
+        val newBitmapHeight = if (bhRatio != Cue.DIMEN_UNSET && bhRatio.isFinite() && bhRatio > 0f) {
+            (bhRatio * ratioH).coerceAtMost(1f)
+        } else {
+            // 没给 bitmapHeight（只给 bitmap）时按位图自身比例反推视频内高度比
+            if (bmp.width <= 0) return cue
+            val pxW = size * rectW
+            val pxH = pxW * bmp.height / bmp.width
+            (pxH / viewH).coerceAtMost(1f)
+        }
+        val newPos = left / viewW + cue.position * ratioW
+        val newLine = top / viewH + line * ratioH
+        return cue.buildUpon()
+            .setSize(newSize)
+            .setBitmapHeight(newBitmapHeight)
+            .setPosition(newPos.coerceIn(0f, 1f))
+            .setLine(newLine.coerceIn(0f, 1f), Cue.LINE_TYPE_FRACTION)
+            .build()
+    }
+
+    /**
+     * 位图字幕提亮：纯亮度变换，同尺寸输出、不改变字形几何与透明度。
+     *
+     * 只做一次颜色矩阵：`out = clamp(rgb * gain + lift)`，alpha 保持原值。
+     * 不再做模糊晕影/白色外扩描边 —— 那类增强会改变字形粗细，观感是加描边
+     * 而不是调亮度，且与 mpv / Kodi / VLC 的处理方式不一致（见调用处说明）。
+     */
+    private fun enhanceGraphicBitmap(source: android.graphics.Bitmap, level: Int): android.graphics.Bitmap {
+        val fraction = level.coerceIn(0, 100) / 100f
+        val out = android.graphics.Bitmap.createBitmap(
+            source.width, source.height, android.graphics.Bitmap.Config.ARGB_8888,
+        )
+        val gain = 1f + 1.5f * fraction
+        val lift = 24f * fraction
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            isFilterBitmap = true
+            colorFilter = android.graphics.ColorMatrixColorFilter(
+                android.graphics.ColorMatrix().apply {
+                    setScale(gain, gain, gain, 1f)
+                    // 第 5 列是平移分量，范围 0..255
+                    array[4] = lift
+                    array[9] = lift
+                    array[14] = lift
+                },
+            )
+        }
+        android.graphics.Canvas(out).drawBitmap(source, 0f, 0f, paint)
+        return out
     }
 
     private fun applyCaptionStyle() {
@@ -1496,56 +1756,258 @@ object Playback {
                 "字幕样式应用：字号=${sizeDp}dp 颜色=${s.color} 描边=${s.edge}" +
                     " → edgeType=$edgeType directDir=${view.hashCode()}",
             )
-            // 底部留白：默认 8%，再叠加用户设定的位移。
-            //
-            // 之前是 2%（几乎贴着画面底边），结果「往下调」根本没有余量 —— 再往下
-            // 就出画面了，用户看到的是一按就置灰。抬到 8% 之后，默认位置（读数 0）
-            // 上下都有可调空间，字幕也不会被底部控制条压住。
-            //
-            // 关键：这个比例是相对**视频画面底边**算的，不是相对整个播放器容器。
-            // 16:9 的片子放在 20:9 的手机上时，上下各有约 1/4 屏高的黑边，字幕如果按
-            // 容器底边排，默认位置正好落在下方黑边里、还压住进度条（实测就是这样）。
-            // 先量出画面底边到容器底的距离，再把默认位置按"画面内可用高度"换算；
-            // 用户的移量是纯物理位移（dp），直接加在容器比例上，换算成 px 完全对得上。
-            val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
-            // 每一档走多远，上下**用同一个步长**。
-            //
-            // 以前上段按「默认位置→贴顶」等分、下段按「默认位置→贴底」等分，
-            // 两段长度差了十倍（0.82 对 0.08 个屏高），长按往上和往下手感完全不同：
-            // 往上一下跨一大截，往下几乎不动，用户原话「往上和往下速度不一样」。
-            // 现在统一按上段等分，每档位移一致；向下走到容器底边就到底，
-            // 读数下界由 [captionLiftRange] 给界面，不会留一长串按了没反应的死档。
-            // 0.90 而不是更贴近 1：字幕是"底边对齐留白线"排的，留白给到 96% 时整行
-            // 顶到屏幕最上面、上缘被裁掉半行；93% 仍差几像素。90% 时整行完整落在
-            // 画面上沿内侧，仍是"能看到的最靠上位置"。
-            val step = (CAPTION_TOP_FRACTION - base) / 100f
-            val pct = s.liftPct.coerceIn(-100f, 100f)
-            val fraction = (base + step * pct).coerceIn(0f, CAPTION_TOP_FRACTION)
-            view.setBottomPaddingFraction(fraction)
+        }
+        // 底部留白只定「默认位置」：文字按画面内 8% 排，避开控制条与上下黑边。
+        // 16:9 的片子放在 20:9 的手机上时，上下各有约 1/4 屏高的黑边，字幕如果按
+        // 容器底边排，默认位置正好落在下方黑边里、还压住进度条（实测就是这样）。
+        // 字号/描边写完后，立即按当前字幕的实际排版重算位移与可调区间。
+        applyCaptionPosition()
+        // 改档位/跨目录/换片尺寸时立刻按当前亮度重绘已显示的位图字幕
+        applyGraphicSubtitleBrightness()
+    }
+
+    /** 最近一组有内容的字幕（两句之间的空档不清空），供真实排版几何计算使用 */
+    private var captionGeomCues: List<Cue>? = null
+
+    /** 实时偏移叠字最近一次用于几何计算的文本，避免每个 100ms tick 重复排版 */
+    private var liveCaptionGeometryText: String? = null
+
+    /** 最近一次写进 SubtitleView 的底部留白，避免每条 cue 重复 set 触发整层重排 */
+    private var appliedCaptionBottomFraction = Float.NaN
+
+    /** 字幕位置读数可用区间（含两端），随字幕实际排版与容器尺寸实时更新 */
+    private val _captionLiftRange = MutableStateFlow(-20..40)
+    val captionLiftRangeFlow: StateFlow<IntRange> = _captionLiftRange.asStateFlow()
+
+    /** 仅用于量字幕文本行高的画笔：参数与 SubtitlePainter 的 textPaint 一致 */
+    private val captionMeasurePaint = TextPaint().apply {
+        isAntiAlias = true
+        isSubpixelText = true
+    }
+    private var measuredTextKey: String? = null
+    private var measuredTextHeight = 0
+
+    private fun resetCaptionGeometry() {
+        captionGeomCues = null
+        lastCueGroup = null
+        liveCaptionGeometryText = null
+        measuredTextKey = null
+    }
+
+    /**
+     * 把「默认留白 + 用户位移」落到字幕层，并按当前字幕的真实排版几何刷新可调区间。
+     *
+     * 这里不再用估算行高与固定底栏留白：
+     *  · 文本 cue 按 SubtitlePainter 的同一套 StaticLayout 参数（字号、内边距、宽度、
+     *    行距）量出实际块高，默认位置就是 painter 的 parentBottom − height − H×base；
+     *  · 位图 cue（PGS / VobSub / DVB）按 painter 的 line/lineAnchor/size/bitmapHeight
+     *    算出真实上下边；
+     *  · 位移直接以「字幕块最上沿/最下沿贴到视图边缘」反推上下界，到界即停，
+     *    不再留保守余量，也不会把字推出屏幕看不见。
+     *  · 每次换句或容器尺寸变化都会重新夹取位移：上一条短、下一条长时也不会越界。
+     */
+    private fun applyCaptionPosition() {
+        val pv = playerView ?: return
+        val view = runCatching { pv.getSubtitleView() }.getOrNull() ?: return
+        val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
+        if (appliedCaptionBottomFraction != base) {
+            runCatching { view.setBottomPaddingFraction(base) }
+            appliedCaptionBottomFraction = base
+        }
+        val heightPx = view.height
+        if (heightPx <= 0) return
+        val range = computeCaptionLiftRange(view, base)
+        val oldRange = _captionLiftRange.value
+        if (oldRange != range) _captionLiftRange.value = range
+        val lift = captionStyle().liftPct.coerceIn(range.first.toFloat(), range.last.toFloat())
+        val step = captionLiftStep()
+        val target = -(step * lift * heightPx)
+        val changed = view.translationY != target
+        if (changed) view.translationY = target
+        if (changed || oldRange != range) {
+            Log.i(
+                TAG,
+                "字幕位置应用：读数=${captionStyle().liftPct}% 夹取=$lift% 区间=$range" +
+                    " 平移=${target}px 高度=${heightPx}px",
+            )
         }
     }
 
     /**
-     * 字幕位置读数的可用区间（含两端）。
-     *
-     * 上界固定 +100（步长就是按「默认位置到 0.90」等分出来的，+100 正好贴到画面上沿）；
-     * 下界按「默认位置到容器底边还剩几档」算出来，通常只有 -8 ~ -12。
-     * 界面必须用这个区间去置灰加减号：写死 ±100 的话，往下走十档就到底了，
-     * 后面九十档全是按了没反应的死档，用户会以为按钮坏了。
+     * 当前字幕几何下允许的位移读数区间（含两端）。
+     * 正数向上、负数向下，单位与 [captionLiftStep] 一致（每 1% 为 step × 视图高）。
      */
-    fun captionLiftRange(): IntRange {
-        val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
-        val step = (CAPTION_TOP_FRACTION - base) / 100f
-        if (step <= 0f) return 0..100
-        val down = (base / step).toInt().coerceIn(0, 100)
-        return -down..100
+    private fun computeCaptionLiftRange(view: View, base: Float): IntRange {
+        val viewH = view.height.toFloat()
+        if (viewH <= 0f) return _captionLiftRange.value
+        val step = captionLiftStep()
+        if (step <= 0f) return 0..0
+        val bounds = captionCueBoundsPx(view, base)
+        val density = view.resources.displayMetrics.density
+        // 2dp 只防描边/抗锯齿被父容器裁掉，视觉上就是贴住屏幕上下沿
+        val edgeInset = 2f * density
+        val topLimit = edgeInset
+        val bottomLimit = viewH - edgeInset
+        val pixelPerPct = step * viewH
+        if (pixelPerPct <= 0f) return 0..0
+        val maxUp = kotlin.math.floor(((bounds[0] - topLimit) / pixelPerPct).toDouble()).toInt()
+        val minDown = kotlin.math.ceil(((bounds[1] - bottomLimit) / pixelPerPct).toDouble()).toInt()
+        val lo = minDown.coerceIn(-200, 200)
+        val up = maxUp.coerceIn(-200, 200)
+        return if (lo <= up) lo..up else 0..0
     }
+
+    /**
+     * 按 SubtitlePainter（media3-ui 1.11.1）的实际排版公式，求出当前字幕在未平移时
+     * 覆盖的上下包络 [minTop, maxBottom]，坐标为 SubtitleView 局部像素。
+     *
+     * 文本 cue 已被 AppRenderersFactory.normalize 重置为 line/position/size 未指定，
+     * 走 painter 的「底部留白」分支：top = parentBottom − textHeight − (int)(H×base)。
+     * 同时兼容显式 line 的 cue（按 fraction/number 与 anchor 计算并夹在父容器内）。
+     */
+    private fun captionCueBoundsPx(view: View, base: Float): FloatArray {
+        val density = view.resources.displayMetrics.density
+        val sizeDp = when (captionStyle().size) {
+            0 -> 14f
+            1 -> 18f
+            2 -> 22f
+            else -> 27f
+        }
+        val textSizePx = sizeDp * density
+        val paddingX = (textSizePx * 0.125f + 0.5f).toInt()
+        val parentLeft = view.paddingLeft.toFloat()
+        val parentTop = view.paddingTop.toFloat()
+        val parentRight = (view.width - view.paddingRight).toFloat()
+        val parentBottom = (view.height - view.paddingBottom).toFloat()
+        val w = parentRight - parentLeft
+        val h = parentBottom - parentTop
+        // 与 SubtitlePainter 默认分支一致：parentBottom - height - (int)(H * fraction)
+        val defaultBottom = parentBottom - (h * base).toInt()
+        var minTop = Float.POSITIVE_INFINITY
+        var maxBottom = Float.NEGATIVE_INFINITY
+        fun include(topPx: Float, bottomPx: Float) {
+            if (topPx < minTop) minTop = topPx
+            if (bottomPx > maxBottom) maxBottom = bottomPx
+        }
+
+        for (cue in captionGeomCues.orEmpty()) {
+            val bmp = cue.bitmap
+            if (bmp != null) {
+                // setupBitmapLayout：宽度=round(W×size)，高=round(H×bitmapHeight) 或按位图比例
+                val size = cue.size
+                val line = cue.line
+                if (size == Cue.DIMEN_UNSET || line == Cue.DIMEN_UNSET) continue
+                if (!size.isFinite() || !line.isFinite() || size <= 0f) continue
+                val bw = kotlin.math.round(w * size)
+                if (bw <= 0f) continue
+                val bh = when {
+                    cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight.isFinite() ->
+                        kotlin.math.round(h * cue.bitmapHeight)
+                    bmp.width > 0 -> kotlin.math.round(bw * bmp.height / bmp.width)
+                    else -> kotlin.math.round(h * 0.06f)
+                }
+                val lineY = parentTop + h * line
+                val yTop = when (cue.lineAnchor) {
+                    Cue.ANCHOR_TYPE_END -> lineY - bh
+                    Cue.ANCHOR_TYPE_MIDDLE -> (2f * lineY - bh) / 2f
+                    else -> lineY
+                }.let { kotlin.math.round(it) }
+                include(yTop, yTop + bh)
+                continue
+            }
+            val text = cue.text
+            if (text.isNullOrEmpty()) continue
+            val availWidth = w.toInt() - 2 * paddingX
+            if (availWidth <= 0) continue
+            val layoutWidth = if (cue.size != Cue.DIMEN_UNSET && cue.size.isFinite() && cue.size > 0f) {
+                (availWidth * cue.size).toInt()
+            } else {
+                availWidth
+            }
+            if (layoutWidth <= 0) continue
+            val plain = text.toString()
+            val alignment = cue.textAlignment ?: Layout.Alignment.ALIGN_CENTER
+            val key = "$layoutWidth|$textSizePx|$alignment|$plain"
+            val textHeight = if (key == measuredTextKey) {
+                measuredTextHeight
+            } else {
+                val layout = StaticLayout.Builder.obtain(
+                    plain, 0, plain.length,
+                    captionMeasurePaint.apply {
+                        this.textSize = textSizePx
+                        typeface = null
+                    },
+                    layoutWidth,
+                )
+                    .setAlignment(alignment)
+                    .setLineSpacing(0f, 1f)
+                    .setIncludePad(true)
+                    // 与 SubtitlePainter 的 legacy StaticLayout 构造保持同一断行策略
+                    .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY)
+                    .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                    .build()
+                layout.height.also {
+                    measuredTextKey = key
+                    measuredTextHeight = it
+                }
+            }
+            if (textHeight <= 0) continue
+            var cueTop = when {
+                cue.line == Cue.DIMEN_UNSET -> defaultBottom - textHeight
+                cue.lineType == Cue.LINE_TYPE_NUMBER -> {
+                    // 与 painter 的数字行号分支一致（正常文本 cue 已被 normalize 成未指定）
+                    val firstLineHeight = textHeight.coerceAtLeast(1)
+                    if (cue.line >= 0f) {
+                        kotlin.math.round(cue.line * firstLineHeight) + parentTop
+                    } else {
+                        kotlin.math.round((cue.line + 1f) * firstLineHeight) +
+                            parentBottom - textHeight
+                    }
+                }
+                else -> {
+                    val lineY = kotlin.math.round(h * cue.line) + parentTop
+                    when (cue.lineAnchor) {
+                        Cue.ANCHOR_TYPE_END -> lineY - textHeight
+                        Cue.ANCHOR_TYPE_MIDDLE -> (2f * lineY - textHeight) / 2f
+                        else -> lineY
+                    }.let { kotlin.math.round(it) }
+                }
+            }
+            if (cue.line != Cue.DIMEN_UNSET) {
+                // painter 会把显式定位的文本夹回父容器内
+                if (cueTop + textHeight > parentBottom) cueTop = parentBottom - textHeight
+                if (cueTop < parentTop) cueTop = parentTop
+            }
+            include(cueTop, cueTop + textHeight)
+        }
+        if (minTop == Float.POSITIVE_INFINITY || maxBottom == Float.NEGATIVE_INFINITY) {
+            // 还没有字幕时按当前字号单行高 + 默认底部位置估算，量到真字幕后再覆盖
+            captionMeasurePaint.apply {
+                textSize = textSizePx
+                typeface = null
+            }
+            val fm = captionMeasurePaint.fontMetrics
+            val lineH = kotlin.math.ceil((fm.descent - fm.ascent).toDouble())
+                .toFloat().coerceAtLeast(1f)
+            return floatArrayOf(defaultBottom - lineH, defaultBottom)
+        }
+        return floatArrayOf(minTop, maxBottom)
+    }
+
+    /**
+     * 每档位移占播放器容器（含黑边）高度的比例，上下同一步长，长按手感一致。
+     * 固定 1% 屏高/档，真正的上下界由 [computeCaptionLiftRange] 按当前字幕几何算。
+     */
+    private fun captionLiftStep(): Float {
+        val base = captionBottomFraction(CAPTION_DEFAULT_INNER)
+        return (1f - base) / 100f
+    }
+
+    /** 兼容旧调用：当前可调区间（实时值见 [captionLiftRangeFlow]） */
+    fun captionLiftRange(): IntRange = _captionLiftRange.value
 
     /** 字幕默认留白（相对视频画面底边） */
     private const val CAPTION_DEFAULT_INNER = 0.08f
-
-    /** 字幕能升到的最高位置（相对播放器容器高度） */
-    private const val CAPTION_TOP_FRACTION = 0.90f
 
     fun init(
         context: Context,
@@ -1560,6 +2022,7 @@ object Playback {
     ) {
         if (::app.isInitialized) return
         app = context.applicationContext
+        DlnaRenderer.setContext(app)
         serverRepo = servers
         historyRepo = history
         localRepo = local
@@ -1578,7 +2041,8 @@ object Playback {
                 val captionChanged = settings.subtitleSize != it.subtitleSize ||
                     settings.subtitleColor != it.subtitleColor ||
                     settings.subtitleEdge != it.subtitleEdge ||
-                    settings.subtitleLiftPct != it.subtitleLiftPct
+                    settings.subtitleLiftPct != it.subtitleLiftPct ||
+                    settings.subtitleBitmapBrightness != it.subtitleBitmapBrightness
                 val boostChanged = settings.volumeBoost != it.volumeBoost
                 settings = it
                 // 字幕外观与音量增强都直接作用于已创建的播放器，设置一变就立刻生效，
@@ -1592,9 +2056,11 @@ object Playback {
                 applyMuted()
                 if (sessionPlayMode == null) {
                     _state.update { s -> s.copy(playMode = it.playMode) }
-                    // 全局顺序切到随机时也要开新的一轮；其余设置变化不能打断正在进行的随机轮次
+                    // 全局顺序切到随机、或冷启动时本来就是随机（previousMode 同为 SHUFFLE）；
+                    // 其余设置变化不能打断正在进行的随机轮次。
                     if (it.playMode == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE &&
-                        previousMode != com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE
+                        (previousMode != com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE ||
+                            (!_state.value.ended && shuffleDeck.roundSize != activeItems.size))
                     ) resetShuffleRound()
                 }
             }
@@ -1630,8 +2096,9 @@ object Playback {
     // ---------------------------------------------------------------- 播放器构建
 
     /**
-     * 懒加载 Media3 ExoPlayer。用 ass-media 的 buildWithAssSupport 构建，
-     * 使 ASS/SSA 复杂图形字幕（样式/动画/卡拉OK/内嵌字体）由 libass 完整渲染。
+     * 懒加载 Media3 ExoPlayer。用 ass-media 的 withAssSupport 构建：
+     * 保留其 Matroska 图形字幕提取能力，ASS/SSA 走 CUES 模式重排为可调样式文本
+     * （卡拉OK / 矢量绘图等高级特效不保留，换取字号/颜色/描边/位置可调）。
      *
      * Media3 是纯 Java/Kotlin 实现，不存在 libVLC 那种「加载 .so 失败即 System.exit」的坑，
      * 因此这里不需要 native 探测；唯一可能失败的是 libass 原生库缺失，用 runCatching 兜住。
@@ -1679,10 +2146,12 @@ object Playback {
                     setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
                     resizeMode = scaleModes[_state.value.scaleMode.coerceIn(0, scaleModes.lastIndex)]
                 }
+                relocateSubtitleView(playerView!!)
             }
             val subtitleView = playerView?.getSubtitleView()
-            // 字幕渲染走 CUES：由 libass 解析 ASS/SSA 的事件，但**文字交给
-            // SubtitleView 用我们的样式绘制**。
+            // 字幕渲染走 CUES：外挂 ASS/SSA 由 AdjustableAssParser 解析成文本交给
+            // SubtitleView 排版；MKV 内嵌 ASS/SSA 仍由 libass（AssHandler）按片源样式
+            // 渲染成位图 cue，外观不可调。
             //
             // 之前用 OVERLAY_OPEN_GL：libass 把整帧字幕画成纹理叠在画面上，字幕的
             // 字号、颜色、描边、字距全部来自字幕文件本身 —— `setApplyEmbeddedStyles`
@@ -1698,12 +2167,12 @@ object Playback {
             subtitleView?.setApplyEmbeddedStyles(false)
             subtitleView?.setApplyEmbeddedFontSizes(false)
             applyCaptionStyle()
-            // 手工装配 ass-media 的三块，而不是用 buildWithAssSupport：后者会把
-            // SubtitleParser.Factory 写死成库自己的 AssSubtitleParserFactory，
-            // 那条路把 ASS 事件渲染成位图 cue，字号/颜色/描边/位置四项全部失效。
-            // 这里保留它的 Matroska 提取器（PGS 位图字幕仍正常），但把 ASS/SSA
-            // 的 parser 换成 AdjustableAssParserFactory：文本由 SubtitleView 排版，
-            // 四项设置才真正作用到画面上（见 AdjustableAssParser 的说明）。
+            // 手工装配 ass-media 的三块，而不是用 buildWithAssSupport：后者把外挂
+            // 字幕的 SubtitleParser.Factory 写死成库自己的 AssSubtitleParserFactory，
+            // 那条路把外挂 ASS 也渲染成位图 cue，字号/颜色/描边/位置四项全部失效。
+            // 这里保留它的 Matroska 提取器（内嵌 ASS/SSA 与 PGS 位图字幕仍正常），
+            // 把外挂 ASS/SSA 的 parser 换成 AdjustableAssParserFactory：文本由
+            // SubtitleView 排版，四项设置才真正作用到画面上（见 AdjustableAssParser）。
             val assHandler = AssHandler(AssRenderType.CUES, AssHandlerConfig())
             val baseExtractors: androidx.media3.extractor.ExtractorsFactory =
                 DefaultExtractorsFactory()
@@ -1775,6 +2244,7 @@ object Playback {
         }
         player = created
         playerView?.setPlayer(created)
+        attachGraphicSubtitleEnhancer()
         // 播放器可能是刚为切换解码方式重建的：会话还绑着旧实例，换过去
         PlaybackSessionService.swapPlayer(created)
         // 播放器一建好就把音量增强接着用上：优先当前目录的调节，没调过再用全局；
@@ -2114,7 +2584,9 @@ object Playback {
         lastSurfaceResyncAt = 0L
         // 有了播放器就拉起媒体会话服务：通知、锁屏控制、蓝牙耳机与车机按钮都由它托管。
         // Media3 的会话在开始播放时才把这个服务提到前台，这里只是把会话建好。
-        PlaybackSessionService.start(app)
+        // 投屏中/连接中不建会话：投屏期间只保留一条投屏通知，避免播放通知的
+        // 播放键去驱动本机 ExoPlayer 造成手机与电视双出声。
+        if (!isCastingOrConnecting()) PlaybackSessionService.start(app)
         // 容器还没测量出尺寸时**绝不能挂**：SurfaceView 一 attach 就会建 Surface，
         // 0×0 建出来的 SurfaceControl 之后无论怎么布局都可能停在错误的矩形上 ——
         // 这正是「冷启动后视频缩在左上角」最常走的那条路（进播放页的第一帧里，
@@ -2183,6 +2655,10 @@ object Playback {
                 lastAttachedWidth = width
                 lastAttachedHeight = height
                 requestVideoRelayout()
+                // 窗口尺寸变了 = 视频显示矩形与 SubtitleView 的宽高比都变了：
+                // 图形字幕的坐标映射（remapBitmapCueToVideoArea）要按新尺寸重算，
+                // 否则转屏/分屏后字幕仍用旧的 size/bitmapHeight，又会出现压窄或撑满。
+                runCatching { applyGraphicSubtitleBrightness() }
                 // 容器尺寸一变就自检一次画面层几何，不再只限「横竖翻转」。
                 //
                 // 冷启动首次布局、系统栏显隐、分屏拖动、PIP 展开，都会让比例框在窗口里
@@ -2325,6 +2801,9 @@ object Playback {
         val mode = scaleModes[_state.value.scaleMode.coerceIn(0, scaleModes.lastIndex)]
         playerView?.resizeMode = mode
         requestVideoRelayout()
+        // 比例模式换了 = 视频显示矩形变了：图形字幕的坐标映射要跟着重算，
+        // 否则竖屏/铺满/16:9 切来切去会把字幕尺寸留在上一种模式上（又窄又高/又宽又扁）。
+        runCatching { applyGraphicSubtitleBrightness() }
     }
 
     /** 延迟显示的缓冲提示：短促的 seek/重缓冲不画转圈，避免每次快进都闪一下 */
@@ -2436,6 +2915,17 @@ object Playback {
                     continue
                 }
                 delay(200L)
+                // 投屏中/连接中本机播放器只是暂停占位，进度由 DLNA 同步循环回写；
+                // 这里若继续把 paused player 的旧位置写进 _positionMs，会每 200ms
+                // 覆盖掉投屏 seek 结果（表现就是进度条回弹、永远拖不动）。
+                // 连接阶段也必须跳过：否则建连失败的这几秒里本机进度会持续回写，
+                // 与「连接中」界面的状态读数打架。
+                if (isCastingOrConnecting()) {
+                    // 投屏中/连接中本机播放器只是暂停占位：降到 1s 一跳，别每 200ms
+                    // 空转主线程（投屏期间界面由 CastingView 自己外推进度）。
+                    delay(800L)
+                    continue
+                }
                 val pos = p.currentPosition
                 // 这一跳相对上一跳前进了多少。用来区分「自然播放」与「跳转」：
                 // 200ms 轮询、最高 4 倍速时正常前进 0~800ms；快进/拖动会让位置瞬间
@@ -2456,7 +2946,7 @@ object Playback {
                         "进度首次前进 pos=${pos}ms +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms",
                     )
                 }
-                if (pos >= 0L && _positionMs.value != pos) _positionMs.value = pos
+                if (pos >= 0L) setPosition(pos)
                 // 起播等待：位置真的在走，才算"能看了"。isPlaying 不可靠 ——
                 // ExoPlayer 在 READY 时就把它置 true，而音频轨真正出声、时钟开始走
                 // 可能还要几百毫秒；那几百毫秒里画面是冻住的，此时撤圈就是
@@ -2493,7 +2983,7 @@ object Playback {
                 val ab = _abRepeat.value
                 if (ab != null && ab.second > ab.first && pos >= ab.second) {
                     runCatching { p.seekTo(ab.first) }
-                    _positionMs.value = ab.first
+                    setPosition(ab.first)
                 }
                 val now = System.currentTimeMillis()
                 if (now - lastHistoryTick > HISTORY_TICK_MS) {
@@ -2511,7 +3001,8 @@ object Playback {
      *
      * [startPositionMs] 为空时自动从观看历史续播——本地页、网络页、主界面等入口都只传
      * 队列与下标，若在这里不补读进度，每次点开同一视频都会从第 0 秒开始，等于「记忆播放
-     * 进度失效」。历史页点「从头播放」会显式传 0L，必须原样尊重，不能被自动续播覆盖。
+     * 进度失效」。调用方显式传 0L（关掉「记忆播放进度」或单集循环）时必须原样尊重，
+     * 不能被自动续播覆盖。
      */
     fun play(
         items: List<VideoItem>,
@@ -2916,30 +3407,25 @@ object Playback {
             if (SmbClient.knownAuthFailure(server.id) != null) {
                 return@withContext "${item.fileName} 的网络凭据未通过验证"
             }
-            when (val probe = SmbClient.probeBounded(server, item.uri)) {
-                // 超时不再放行。
-                //
-                // 以前这里是 null（「判断不了就照常播，错误交给播放页」）。实际效果是：
-                // 用户点一条服务器关机 / 网络半死的记录，列表页先白等 2.5 秒，进了播放页
-                // 黑屏再等 3 秒建连，最后才报错 —— 同一段等待做两次，还多赔一次进出
-                // 播放页。预检的职责就是回答「现在能不能打开」，答不出来本身就是答案。
-                //
-                // 顺手作废连接池：超时的那条 TCP 多半已经是半开的，而本机 socket 仍是
-                // ESTABLISHED、isAlive 照样 true。不丢的话，下一次点击还会复用它、
-                // 再白等一次超时 —— Wi-Fi 切换后「怎么点都打不开」就是这么来的。
-                null -> {
+            // 预检不再套软件自设的 2.5 秒硬超时：那会在连接/认证正常但稍慢时
+            // 把「判断不了」误报成「连接超时」。现在复用播放连接做一次真实
+            // CREATE+CLOSE，耗时由 SMB 协议自身的超时决定，只有服务端/网络
+            // 真的没响应才会失败。
+            val probe = runCatching { SmbClient.probe(server, item.uri) }.getOrElse { t ->
+                // 探测本身抛异常（网络/连接类）：与真实起播同一口径报原因
+                Result.failure(t)
+            }
+            probe.exceptionOrNull()?.let { t ->
+                if (SmbErrors.isNotFound(t)) {
+                    // 列表缓存里还留着这条幽灵记录：作废父目录，退回列表时会重列
+                    SmbClient.forgetParentDir(server, item.uri)
+                    "${item.fileName} 已删除"
+                } else if (SmbErrors.isAuthFailure(t)) {
+                    "${item.fileName}：${SmbErrors.describe(server, t)}"
+                } else {
+                    // 半开连接重建一次，避免下次点击继续复用死连接
                     SmbClient.dropConnections(server.id)
-                    // 文案给的是「接下来能做什么」（查网络或服务器），不是只报一个超时。
-                    "连接「${server.name}」超时，请检查网络或服务器状态"
-                }
-                else -> probe.exceptionOrNull()?.let { t ->
-                    if (SmbErrors.isNotFound(t)) {
-                        // 列表缓存里还留着这条幽灵记录：作废父目录，退回列表时会重列
-                        SmbClient.forgetParentDir(server, item.uri)
-                        "${item.fileName} 已删除"
-                    } else {
-                        "${item.fileName}：${SmbErrors.describe(server, t)}"
-                    }
+                    "${item.fileName}：${SmbErrors.describe(server, t)}"
                 }
             }
         }
@@ -3013,7 +3499,8 @@ object Playback {
         // 正常入口（addToQueue）已经保证唯一，这里防的是外部数据（备份恢复、旧 json）。
         _queue.value = if (items.size <= 1) items else items.distinctBy { it.id }
         if (!ephemeralQueue) syncDisplayQueue()
-        if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) resetShuffleRound()
+        // 随机轮次由 startAt 里的 ensureShuffleRound 以真实起播下标开轮，
+        // 这里若提前开轮会用到旧的 queueIndex，把错误的下标移出洗牌袋
         persistQueue()
     }
 
@@ -3077,6 +3564,8 @@ object Playback {
      * 这里处理「已经在播的这一条被停掉了」，覆盖通知栏、画中画展开这类不经过导航入口的路径。
      */
     fun ensurePlayableOnEnter() {
+        // 投屏中/连接中回到播放页只显示投屏状态视图，绝不能把本机解码器重新拉起来造成双播
+        if (isCastingOrConnecting()) return
         val s = _state.value
         val item = s.item ?: return
         if (!needsRestartFor(item)) return
@@ -3243,7 +3732,8 @@ object Playback {
 
     fun next() {
         if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) {
-            val picked = nextShuffleIndex()
+            val picked = shuffleDeck.next()
+            syncShuffleState()
             // 一轮已经播完 / 队列只剩当前这一集：停在最后一帧，而不是释放媒体退回黑屏
             if (picked != null) {
                 // 随机模式下切到的这一集同样尊重它自己的进度：用户在手动换集，
@@ -3263,7 +3753,7 @@ object Playback {
             // 这里以前传的是默认起点 0（"顺序换集=从头播"）。可用户点「下一个」
             // 多数是在两集之间来回翻（核对剧情、补看漏掉的片段），从片头重来
             // 既不合预期，还会把那一集的历史覆盖成「刚看了 0 秒」，下次点开还是片头。
-            // 真正需要从头的两种情况另有入口：历史页的「从头播放」（显式传 0L）
+            // 真正需要从头的两种情况另有入口：显式传 0L（如单集循环、不记忆进度）
             // 与播完自动连播（onPlaybackEnded 里有独立的顺序逻辑）。
             requestStart(index + 1, resumePositionOf(target))
         } else {
@@ -3272,6 +3762,18 @@ object Playback {
     }
 
     fun previous() {
+        if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) {
+            // 沿本轮确定的随机顺序回退，游标 -1；不重洗、不重复
+            val prev = shuffleDeck.previous()
+            syncShuffleState()
+            if (prev == null) {
+                seekTo(0)
+                return
+            }
+            val target = activeItems.getOrNull(prev) ?: return
+            requestStart(prev, resumePositionOf(target))
+            return
+        }
         val index = _state.value.queueIndex
         if (index <= 0) {
             // 已经是第一集：没有"上一集"可切，回到这一集的开头（原行为）。
@@ -3327,10 +3829,6 @@ object Playback {
         endSilentRestart()
         val target = items[index]
         _pendingItem.value = target
-        // 随机轮次里，真正开始播的这一集也算「已播」，不再被抽到
-        if (effectivePlayMode() == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE &&
-            shufflePool.remove(index)
-        ) _state.update { it.copy(shuffleLeft = shufflePool.size) }
         // 再次起播即恢复记录：清进度不是「永久不再记」，只是把这一轮残留写回挡住。
         clearedProgressIds.remove(target.id)
         if (_state.value.item?.id != target.id) {
@@ -3423,6 +3921,8 @@ object Playback {
         if (!sameItem) {
             _abRepeat.value = null
             resetUserTransform()
+            // 换到别的视频时结束已有投屏：否则电视继续放上一集、手机却准备播新一集
+            if (isCastingOrConnecting()) stopCasting()
             // 正在建连的投屏属于上一集：作废，免得把上一集的地址投出去
             castSeq++
             // 上一集排队中的「重挂延迟字幕」也要作废：它绑定的是上一集的字幕文件，
@@ -3432,6 +3932,8 @@ object Playback {
             // 上一集的字幕 cue 形态结论也属于"那一集"：ASS 那集判过位图之后，
             // 不解掉会把下一集的内嵌 SRT 也一起置灰（用户看到「一会灰一会正常」）。
             resetCueKind()
+            // 字幕几何缓存也随换片作废：上一集的字号/行高/位图位置不能拿来夹新一集
+            resetCaptionGeometry()
         }
 
         recordHistory(force = true)
@@ -3490,6 +3992,9 @@ object Playback {
 
         // soft = 只为换字幕重开：不显示缓冲圈、不清空播放状态，避免画面“刷新”一下。
         val prev = _state.value
+        // 投屏中/连接中绝不能让本机播放器起播：否则电视在放、手机也出声（双播）
+        val castNow = isCastingOrConnecting()
+        val localAutoPlay = autoPlay && !castNow
         // 换片窗口从这里开始：下一句把 `_state.item` 换成新条目，而播放器里还是上一条的媒体。
         // 这段时间里 `player.currentPosition` 属于上一条，被 recordHistory 读到就会记错条目。
         // 到 setMediaItem 之后立刻撤销（见下方那句）。
@@ -3509,6 +4014,8 @@ object Playback {
             // 不被 STATE_IDLE 清掉，保证任何等待都有加载提示。
             preparing = !soft,
             scaleMode = prev.scaleMode,
+            shuffleHasPrevious = prev.shuffleHasPrevious,
+            shuffleHasNext = prev.shuffleHasNext,
             // 换片（不是重开同一视频）就回到自动朝向：手动横屏/竖屏属于"这一条"，
             // 不能带到下一集。这一句是「竖屏视频被强制横屏」的结构性修复 ——
             // 以前朝向记在播放页的局部状态里，换集时它不会重置。
@@ -3541,12 +4048,13 @@ object Playback {
                     ?: Thumbnails.cachedSize(app, item)?.second ?: 0
                 ),
             rendererName = prev.rendererName,
+            castConnecting = if (soft && sameItem) prev.castConnecting else "",
             // 起播就是「要播」：网络片源要连服务器、读片头，这段等待里如果把 playing
             // 置成 false，控制条会先画成「待播放」，等首帧到了才切成暂停图标 ——
             // 用户看到的是「网络视频先在暂停状态卡一会」（第 9 条）。
             // 这里给 true：等待期显示的就是"正在播（只是还在等数据）"，与本地片源一致。
             // 例外是"重开同一个视频"（换字幕/开镜像）：那时要沿用重开前的状态。
-            playing = if (soft && sameItem) prev.playing else autoPlay,
+            playing = if (castNow) prev.playing else if (soft && sameItem) prev.playing else autoPlay,
             positionMs = if (soft && sameItem) prev.positionMs else 0L,
             autoSubtitleName = when {
                 soft && sameItem -> prev.autoSubtitleName
@@ -3586,6 +4094,8 @@ object Playback {
             _audioTracks.value = emptyList()
             lastAudioTracks = emptyList()
         }
+        ensureShuffleRound(index)
+
 
         if (resetRetry) {
             retriedNetwork = false
@@ -3599,7 +4109,7 @@ object Playback {
         pendingSeekMs = startMs
         // 续播提示只在「用户主动点开一条之前看过的视频」时给：
         // soft 是换字幕重开，sameItem 是同集失败重试，两者都不该再提示一次；
-        // 自动下一集与「从头播放」传的是 0，天然落在门槛之下。
+        // 自动下一集与显式传 0 的从头播放天然落在门槛之下。
         // 两个条件满足其一：绝对时长门槛（长视频）或片长比例（短视频）。
         // 比例路径要求片长至少 10 秒，避免几秒的短片也弹续播提示。
         val hintDuration = _state.value.durationMs
@@ -3623,7 +4133,7 @@ object Playback {
         pendingSeekGeomFix = false
         firstProgressLogged = false
         // 要播的才等"真的开始播"；暂停态起播（调字幕、开镜像后保持暂停）首帧到了就该撤圈
-        awaitingPlayStart = autoPlay
+        awaitingPlayStart = localAutoPlay
         startBaselinePos = startMs
         // 起播计时：首帧回调里打一条耗时，用来分辨「第一次打开慢」到底是建连、
         // 读 moov 还是抽帧抢带宽（logcat 过滤 tag=Playback，关键字 首帧）
@@ -3654,7 +4164,7 @@ object Playback {
         } finally {
             switchingItem = false
         }
-        p.playWhenReady = autoPlay
+        p.playWhenReady = localAutoPlay
         p.playbackParameters = androidx.media3.common.PlaybackParameters(
             _state.value.playbackRate.coerceIn(0.25f, 4f)
         )
@@ -3771,12 +4281,10 @@ object Playback {
                         isNetwork = false
                         return buildMediaItemWithSubtitles(contentUri, item, false)
                     }
-                    // 投屏时电视机访问不到本机回环/content，改走局域网 HTTP
-                    if (_state.value.rendererName.isNotBlank()) {
-                        LocalStreamServer.lanUrlFor(app, item)?.let { lanUrl ->
-                            return buildMediaItemWithSubtitles(Uri.parse(lanUrl), item, true)
-                        }
-                    }
+                    // 投屏时本机播放器只做暂停占位，绝不能也拉流起播：
+                    // 以前这里把投屏中的 LOCAL 改走局域网 HTTP，一旦 startAt 被触发
+                    // 本机就会和电视同时播放（手机只出声或双音轨）。投屏/连接中的
+                    // 本机起播由 startAt 用 localAutoPlay 统一压住，这里只按正常路径构造。
                     // 播放列表 / 历史里的记录是加入时的快照：content:// 行号在重新扫描、
                     // 文件移动、或从其它设备恢复备份后会失效（表现就是「地址没变却打不开」）。
                     // 这里先换成当前本地库里真实存在的条目，再决定用哪种地址去播。
@@ -4125,7 +4633,16 @@ object Playback {
     }
 
     fun togglePlay() {
+        // 投屏中播放/暂停必须转发到电视，否则本机 Media3 起来会造成「手机电视双播」
+        val castDevice = activeDlnaDevice
+        if (castDevice != null) {
+            if (_state.value.playing) pauseCasting(castDevice) else resumeCasting(castDevice)
+            return
+        }
+        // 已点选接收端、正在建连：界面已是投屏页，此时绝不能启动本机播放器
+        if (_state.value.castConnecting.isNotBlank()) return
         val p = player ?: return
+        PlaybackSessionService.start(app)
         if (p.isPlaying) {
             p.pause()
         } else if (!restartIfEnded(p)) {
@@ -4135,17 +4652,51 @@ object Playback {
 
     /** 明确的「继续播放」：系统的播放按钮/耳机线控按下时用，避免和暂停混淆 */
     fun resume() {
+        val castDevice = activeDlnaDevice
+        if (castDevice != null) {
+            resumeCasting(castDevice)
+            return
+        }
+        if (_state.value.castConnecting.isNotBlank()) return
         val p = player ?: return
+        PlaybackSessionService.start(app)
+        // 投屏时 blankVideoSurface() 把 SurfaceView 置为 INVISIBLE 并释放了 Surface；
+        // 断开投屏切回本机必须恢复可见，否则解码器有输入却 Render=0（真机实测黑屏）
+        runCatching {
+            playerView?.videoSurfaceView?.let { sv ->
+                if (sv.visibility != android.view.View.VISIBLE) {
+                    sv.visibility = android.view.View.VISIBLE
+                }
+            }
+        }
+        videoFrameLive = false
         if (!p.isPlaying && !restartIfEnded(p)) p.play()
     }
 
     fun pause() {
+        val castDevice = activeDlnaDevice
+        if (castDevice != null) {
+            pauseCasting(castDevice)
+            return
+        }
+        if (_state.value.castConnecting.isNotBlank()) return
         player?.let { if (it.isPlaying) it.pause() }
         recordHistory(force = true)
     }
 
+    private fun pauseCasting(device: DlnaDevice) {
+        _state.update { it.copy(playing = false, buffering = false) }
+        scope.launch { DlnaRenderer.pause(device) }
+    }
+
+    private fun resumeCasting(device: DlnaDevice) {
+        _state.update { it.copy(playing = true, ended = false) }
+        scope.launch { DlnaRenderer.resume(device) }
+    }
+
     /** 媒体栏「退出播放」：停止播放并释放媒体，通知由会话随播放状态自动收起。 */
     fun stopAndDismiss() {
+        stopCasting()
         recordHistory(force = true)
         releaseMedia(ensureCover = true)
         // 通知栏「退出播放」不一定经过播放页的 onDispose（可能正在后台音频 / 画中画），
@@ -4172,6 +4723,16 @@ object Playback {
     fun stopAfterExit() {
         if (_state.value.backgroundAudio || pictureInPicture) return
         recordHistory(force = true)
+        // 退出播放页就是退出投屏控制页：结束投屏会话，避免出现「页面退了、电视还在放、
+        // 重新进来本机又被拉起来只播声音」的割裂状态。投屏只在 App 退到后台（Home）时
+        // 由前台服务保活，返回列表/退出页面一律收掉。
+        if (isCastingOrConnecting()) {
+            stopCasting()
+            releaseMedia(ensureCover = true)
+            _state.update { it.copy(playing = false, buffering = false, preparing = false) }
+            releaseSession()
+            return
+        }
         runCatching {
             player?.let {
                 it.playWhenReady = false
@@ -4185,6 +4746,16 @@ object Playback {
     }
 
     fun seekTo(ms: Long) {
+        // 投屏中的进度条 / 手势 / 双击跳转都转发给电视，同时更新本机进度读数
+        val castDevice = activeDlnaDevice
+        if (castDevice != null) {
+            val duration = _state.value.durationMs
+            val target = ms.coerceAtLeast(0L).let { if (duration > 0) it.coerceAtMost(duration) else it }
+            setPosition(target)
+            enqueueCastSeek(target)
+            return
+        }
+        if (_state.value.castConnecting.isNotBlank()) return
         val p = player ?: return
         val duration = if (p.duration == C.TIME_UNSET) _state.value.durationMs else p.duration
         val target = ms.coerceAtLeast(0L).let { if (duration > 0) it.coerceAtMost(duration) else it }
@@ -4209,7 +4780,18 @@ object Playback {
     /** seek 后是否需要补一次强制重建（只在"画面几何还没落定"的起播窗口里置位） */
     private var pendingSeekGeomFix = false
 
-    fun seekBy(deltaMs: Long) = seekTo(positionMs.value + deltaMs)
+    fun seekBy(deltaMs: Long) = seekTo(currentSeekBaseMs() + deltaMs)
+
+    /** 快进/快退的基准位置：投屏时用外推值，避免连按都从同一个旧位置起算 */
+    private fun currentSeekBaseMs(): Long {
+        val base = positionMs.value
+        val s = _state.value
+        if (activeDlnaDevice != null && s.playing) {
+            val elapsed = (SystemClock.elapsedRealtime() - positionStampAt).coerceIn(0L, 1_500L)
+            return base + elapsed
+        }
+        return base
+    }
 
     /**
      * 手动朝向：0 自动 / 1 横屏 / 2 竖屏。
@@ -4460,11 +5042,23 @@ object Playback {
     fun startDlnaDiscovery() {
         if (dlnaDiscoveryJob?.isActive == true) return
         acquireMulticastLock()
-        dlnaDiscoveryJob = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO) {
             val devices = DlnaRenderer.discover()
-            withContext(Dispatchers.Main.immediate) { _dlnaDevices.value = devices }
-            Log.i(TAG, "DLNA 发现设备: ${devices.map { it.name }}")
+            // 投屏中若接收端不再响应 M-SEARCH，仍要在列表里保留当前设备以便断开
+            val active = activeDlnaDevice
+            val merged = if (active != null && devices.none { it.controlUrl == active.controlUrl }) {
+                listOf(active) + devices
+            } else devices
+            if (!isActive) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                _dlnaDevices.value = merged
+                // 发现窗口结束就释放组播锁：只在扫描期间需要，持续持有会一直唤醒 Wi-Fi，
+                // 而且进入播放页无条件预热一次后本来要等退出播放页才释放。
+                releaseMulticastLock()
+            }
+            Log.i(TAG, "DLNA 发现设备: ${merged.map { it.name }}")
         }
+        dlnaDiscoveryJob = job
     }
 
     fun stopDlnaDiscovery() {
@@ -4473,43 +5067,191 @@ object Playback {
         releaseMulticastLock()
     }
 
-    /** 把当前视频推送到 DLNA 电视；本机暂停，画面仍留在播放页 */
+    /** 投屏页手动刷新：重新搜一轮，不必等打开面板时的那一次发现 */
+    fun refreshDlnaDevices() {
+        stopDlnaDiscovery()
+        startDlnaDiscovery()
+    }
+
+    /**
+     * 把当前视频推送到 DLNA 电视并从当前进度续播；本机暂停，画面仍留在播放页。
+     *
+     * 地址、标题、MIME、起播位置都在进入协程前取定：建连要 1~3 秒，这段时间里
+     * 用户可能已经换了下一集，绝不能把上一集的地址配下一集的标题投出去。
+     */
     fun selectDlna(device: DlnaDevice) {
-        val url = castUrl()
-        if (url == null) {
-            _state.update { it.copy(error = "当前视频没有可投屏的地址") }
-            return
-        }
-        // 地址、标题、MIME 必须在**进入协程之前**取定：建连要 1~3 秒，这段时间里
-        // 用户完全可能已经换了下一集。旧实现把它们放在协程里读，会把上一集的地址
-        // 配下一集的标题投出去，投完之后还把手机暂停掉（看起来就是「投错片」）。
+        // 换设备/重复点选：先结束旧会话（stopCasting 会清掉旧局域网 token，必须赶在
+        // castUrl 生成新地址之前，否则新地址 token 会被一并清掉）
+        if (isCastingOrConnecting()) stopCasting(notifyDevice = activeDlnaDevice != null)
+        // 重新向同一设备发起投屏：开始的这一刻清掉上次失败的记录，避免错误卡残留
+        lastFailedDlnaDevice = null
+        // 投屏面板收起/点选设备后不再需要 SSDP 扫描：停止发现避免与投屏供流争抢组播/省电
+        stopDlnaDiscovery()
+        val s = _state.value
+        val durationMs = s.durationMs.takeIf { it > 0L }
+            ?: s.item?.durationMs ?: 0L
         val seq = ++castSeq
-        val item = _state.value.item
+        val item = s.item
         val title = item?.fileName ?: "视频"
         // MIME 必须和真实封装一致：电视按 protocolInfo 决定能不能拉，
         // mkv 谎报成 video/mp4 时部分机型直接拒绝播放（放不出来）
         val mime = item?.fileName?.let { com.yaoahos.mypureplayer.core.Formats.videoMimeOf(it) }
             ?: "video/mp4"
+        val startPositionMs = currentSeekBaseMs()
+        val sizeBytes = item?.sizeBytes ?: -1L
+        // 记下连接前本机是否在播：仅供用户主动「取消投屏回本机」时恢复，
+        // 连接失败时**不**自动恢复（见失败分支）
+        castLocalWasPlaying = s.playing
+        // 立刻进入投屏控制页的「正在连接」态，不等字幕准备与 SOAP 握手；
+        // playing 明确写 false：投屏期间本机只允许暂停占位，不能显示/驱动本机播放
+        _state.update { it.copy(castConnecting = device.name, playing = false, error = null) }
+        // 本机立刻停声并收起播放通知/系统媒体卡片：投屏期间不允许播放通知并存，
+        // 它的按键只会驱动本机 ExoPlayer（点了就会手机与电视双出声）
+        runCatching {
+            player?.let {
+                it.playWhenReady = false
+                if (it.isPlaying) it.pause()
+            }
+        }
+        PlaybackSessionService.stop(app)
         scope.launch {
-            val ok = DlnaRenderer.play(device, url, title, mime)
+            // 流地址构造（枚举网卡选源 IP、登记 token）与字幕准备一起放 IO：
+            // 这些都会做网络接口枚举/磁盘读取，留在主线程会在点投屏瞬间卡一下。
+            val url = withContext(Dispatchers.IO) {
+                if (seq != castSeq) return@withContext null
+                castUrl(device, durationMs)
+            }
+            if (seq != castSeq) return@launch
+            if (url == null) {
+                lastFailedDlnaDevice = device
+                _state.update {
+                    it.copy(
+                        castConnecting = if (it.castConnecting == device.name) "" else it.castConnecting,
+                        error = "投屏失败：无法获取视频地址",
+                    )
+                }
+                return@launch
+            }
+            // 外挂字幕：标准 DLNA 无字幕轨切换动作，只能按三星 CaptionInfoEx 扩展
+            // 附带一份字幕地址（支持的接收端才会自行拉取）；文件解析/偏移副本生成放 IO，
+            // 且与手机上当前的字幕延迟保持一致。
+            val subtitleUrl = withContext(Dispatchers.IO) {
+                runCatching {
+                    castSubtitleFile()?.let { LocalStreamServer.subtitleUrlFor(app, it, device.host) }
+                }.getOrNull()
+            }
+            // 字幕准备期间用户可能已经取消/换设备：作废本次投屏，别白占资源也别发 SOAP
+            if (seq != castSeq) return@launch
+            // 供流资源在开播前就位：SetAVTransportURI/Play 一发出电视就会开始拉流
+            acquireCastResources()
+            val ok = DlnaRenderer.play(
+                device, url, title, mime, sizeBytes, durationMs, startPositionMs,
+                subtitleUrl = subtitleUrl,
+            )
             // 建连期间用户换片/断开投屏：这次结果作废，把刚连上的那台关掉
             if (seq != castSeq) {
                 runCatching { DlnaRenderer.stop(device) }
                 return@launch
             }
             if (!ok) {
-                _state.update { it.copy(error = "投屏失败，请确认电视支持 DLNA 且在同一局域网") }
+                val detail = DlnaRenderer.lastError
+                releaseCastResources()
+                // 立即失效局域网 token：接收端若解析不了封装会持续重连重读开头，
+                // 不清 token 会一直打到本地服务（实测小米电视遇 MKV 失败后仍每秒几十次）
+                runCatching { LocalStreamServer.stopLan() }
+                // 失败后保持本机暂停在原位置、不自动续播：用户点投屏就是要切到电视，
+                // 电视没接起来就自动让手机继续出声，既违背意图又会掩盖失败原因。
+                // 用户想继续本机播放，点播放键或「回本机」即可。
+                castLocalWasPlaying = false
+                lastFailedDlnaDevice = device
+                _state.update {
+                    it.copy(
+                        castConnecting = if (it.castConnecting == device.name) "" else it.castConnecting,
+                        playing = false,
+                        // 文案只保留失败事实，不再附加操作建议：切换设备由顶栏投屏按钮
+                        // 负责，错误卡「重试」按钮负责重试投屏。
+                        error = if (detail.isNullOrBlank()) {
+                            "投屏失败：接收端无响应"
+                        } else {
+                            "投屏失败：$detail"
+                        },
+                    )
+                }
                 return@launch
             }
+            lastFailedDlnaDevice = null
             activeDlnaDevice = device
-            _state.update { it.copy(rendererName = device.name) }
-            // 投屏期间本机不再解码，但仍要替电视供流：Wi-Fi 一旦进省电，
-            // 每个 1MB 分片都会被 DTIM 攒包拖慢，电视端就是「一顿一顿、波动很大」。
-            // 锁在整个投屏会话期间持有，断开投屏时释放。
+            lastCastSpec = CastSpec(
+                device = device, url = url, title = title, mime = mime,
+                sizeBytes = sizeBytes, durationMs = durationMs, subtitleUrl = subtitleUrl,
+            )
+            castLocalWasPlaying = false
+            _state.update {
+                it.copy(
+                    rendererName = device.name,
+                    castConnecting = "",
+                    playing = true,
+                    ended = false,
+                )
+            }
+            // 投屏成功后媒体会话已停（上面连接开始时已 stop），只保留投屏前台服务通知
+            PlaybackSessionService.stop(app)
+            // 进度先锚在起播位置：后续同步回读若设备忽略 seek 才会如实跳回实际位置
+            setPosition(startPositionMs)
+            synchronized(castSeekLock) { pendingCastSeekMs = null }
+            castSeekInFlight = false
+            castSeekGraceUntil = android.os.SystemClock.elapsedRealtime() + 2_500L
+            // WifiPerf / 唤醒锁 / 缩略图暂停已在 acquireCastResources() 里按幂等方式持有
+            blankVideoSurface()
+            CastHostService.start(app, device.name)
+            startCastHealthCheck(device)
+            Log.i(TAG, "已投屏到 DLNA 设备 ${device.name}，起播位置=${startPositionMs}ms")
+        }
+    }
+
+    /** 投屏重推(retry)所需的全部参数：连接成功后保存，供健康检查发现卡住时重发 */
+    private data class CastSpec(
+        val device: DlnaDevice,
+        val url: String,
+        val title: String,
+        val mime: String,
+        val sizeBytes: Long,
+        val durationMs: Long,
+        val subtitleUrl: String?,
+    )
+
+    @Volatile
+    private var lastCastSpec: CastSpec? = null
+
+    /** 最近一次失败的投屏设备：错误卡「重试」用于重新向同一设备投屏，不是切回本机播放 */
+    @Volatile
+    private var lastFailedDlnaDevice: DlnaDevice? = null
+
+    /**
+     * 错误卡里的「重试」：投屏失败时重试投屏（同一设备、当前进度），
+     * 其它播放错误才走本地重新起播。成功投屏或主动断开后失败设备信息作废。
+     */
+    fun retryCastOrPlay() {
+        val s = _state.value
+        val failed = lastFailedDlnaDevice
+        if (s.error?.startsWith("投屏失败：") == true && failed != null) {
+            selectDlna(failed)
+        } else {
+            playAt(s.queueIndex)
+        }
+    }
+
+    /** 本次点选投屏前本机是否在播：连接失败时据此恢复本机 */
+    @Volatile
+    private var castLocalWasPlaying = false
+
+    /** 幂等持有投屏期资源：低延迟 Wi-Fi、CPU 唤醒锁、压住网络缩略图 */
+    private fun acquireCastResources() {
+        if (!castWifiHeld) {
             com.yaoahos.mypureplayer.data.WifiPerf.acquire(app)
             castWifiHeld = true
-            // 投屏时本机画面已经暂停，系统会很快让 CPU 睡下去；本地流服务要靠
-            // CPU 持续从 SMB 拉数据喂电视，不持有唤醒锁就会「放着放着停住」
+        }
+        if (castWakeLock == null) {
             runCatching {
                 val pm = app.getSystemService(android.content.Context.POWER_SERVICE)
                     as? android.os.PowerManager
@@ -4518,9 +5260,26 @@ object Playback {
                     "mypureplayer:cast",
                 )?.apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) }
             }
-            pause()
-            Log.i(TAG, "已投屏到 DLNA 设备 ${device.name}")
         }
+        // 投屏期间压住网络缩略图抽帧：真机实测大文件投屏后抽帧会重启并重建
+        // SMB 会话，与供流抢同一条 2.4G 链路，电视端一直停在「接受中」
+        Thumbnails.holdForCast(true)
+        Thumbnails.pauseRemoteThumbs()
+    }
+
+    /** 释放投屏期资源（不碰电视端） */
+    private fun releaseCastResources() {
+        if (castWifiHeld) {
+            com.yaoahos.mypureplayer.data.WifiPerf.release()
+            castWifiHeld = false
+        }
+        runCatching { castWakeLock?.takeIf { it.isHeld }?.release() }
+        castWakeLock = null
+        // 只解除「投屏期间压住缩略图」的持锁，**不在这里广播唤醒**：
+        // 投屏失败/断开后仍在播放页，列表缩略图此刻不可见；立刻 resumeRemoteThumbs
+        // 会让后台整屏卡片同时重取/重抽，直接造成「投屏后卡顿」。等用户退出播放页
+        // 走 releaseMedia() 时再恢复，语义与普通播完一致。
+        Thumbnails.holdForCast(false)
     }
 
     /**
@@ -4528,35 +5287,357 @@ object Playback {
      * 建连是挂起操作，回来时若代次已经变了，这次投屏结果作废（见 selectDlna）。
      */
     private var castSeq = 0L
+    private var castHealthJob: Job? = null
+    private var castSeekJob: Job? = null
+    private val castSeekLock = Any()
+    private var pendingCastSeekMs: Long? = null
+    @Volatile
+    private var castSeekGraceUntil = 0L
+    @Volatile
+    private var castSeekInFlight = false
 
-    /** 断开所有投屏回到本机播放 */
-    fun stopCasting() {
-        castSeq++
-        activeDlnaDevice?.let { device ->
-            scope.launch { DlnaRenderer.stop(device) }
-            activeDlnaDevice = null
+    /** 当前是否正在向 DLNA 设备投屏 */
+    fun isCasting(): Boolean = activeDlnaDevice != null
+
+    /** 投屏已建立，或正在连接接收端（尚未拿到 PLAYING，但界面已进入投屏控制页） */
+    fun isCastingOrConnecting(): Boolean =
+        activeDlnaDevice != null ||
+            _state.value.rendererName.isNotBlank() ||
+            _state.value.castConnecting.isNotBlank()
+
+    /**
+     * 投屏会话状态与进度同步（参考 UPnPCast / BubbleUPnP 的轮询方式）。
+     *
+     * 与旧实现的关键差别：
+     *  · 每 ~0.8s 一轮（旧版先 delay(3s) 再串行查两次，电视遥控器操作要 ~7s 才反映）；
+     *  · 并行查询 GetTransportInfo + GetPositionInfo，同时同步电视端的播放/暂停态；
+     *  · 用户刚在手机上拖动时给短暂宽限期，避免旧位置把乐观更新冲回去；
+     *  · 手机离网（给家人投屏后外出）不轮询、不发 Stop、不清状态，回同网段自动恢复；
+     *  · 仅设备明确 STOPPED/NO_MEDIA_PRESENT 或持续 ~30s 不可达才清本机状态。
+     */
+    private fun startCastHealthCheck(device: DlnaDevice) {
+        castHealthJob?.cancel()
+        castHealthJob = scope.launch(Dispatchers.IO) {
+            var stoppedRounds = 0
+            var unreachableRounds = 0
+            var transitioningRounds = 0
+            var lastHistory = SystemClock.elapsedRealtime()
+            var pendingBackwardPos: Long? = null
+            var lastRecoveryAt = 0L
+            var recoveryAttempts = 0
+            while (isActive && activeDlnaDevice?.controlUrl == device.controlUrl) {
+                if (!NetworkState.hasLan() || NetworkState.lanMismatch(device.host)) {
+                    Log.i(TAG, "手机已离开投屏设备所在网络，电视继续播放，暂停状态轮询")
+                    stoppedRounds = 0
+                    unreachableRounds = 0
+                    transitioningRounds = 0
+                    delay(1_200)
+                    continue
+                }
+                val status = runCatching { DlnaRenderer.status(device) }.getOrNull()
+                if (status == null ||
+                    (status.transportState == null && status.positionMs == null)
+                ) {
+                    unreachableRounds++
+                    if (unreachableRounds >= 10) {
+                        Log.i(TAG, "投屏设备 ${device.name} 持续不可达，仅清除本机投屏状态")
+                        withContext(Dispatchers.Main.immediate) {
+                            stopCasting(notifyDevice = false)
+                        }
+                        break
+                    }
+                } else {
+                    unreachableRounds = 0
+                    val transport = status.transportState
+                    if (transport == "STOPPED" || transport == "NO_MEDIA_PRESENT") {
+                        transitioningRounds = 0
+                        stoppedRounds++
+                        if (stoppedRounds >= 3) {
+                            Log.i(TAG, "投屏设备 ${device.name} 已停止播放，清除投屏态")
+                            withContext(Dispatchers.Main.immediate) { stopCasting() }
+                            break
+                        }
+                    } else if (transport == "TRANSITIONING") {
+                        stoppedRounds = 0
+                        transitioningRounds++
+                        // 小米等接收端可能长时间停在 TRANSITIONING（界面「一直接收中」）：
+                        // 先补发一次 Play，再无改善就冷却后重推完整地址，而不是干等或误判已停
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (transitioningRounds >= 6 && !castSeekInFlight &&
+                            nowElapsed - lastRecoveryAt > 12_000L && recoveryAttempts < 2
+                        ) {
+                            lastRecoveryAt = nowElapsed
+                            recoveryAttempts++
+                            val spec = lastCastSpec
+                            Log.w(TAG, "投屏设备 ${device.name} 持续 TRANSITIONING，第${recoveryAttempts}次恢复")
+                            if (recoveryAttempts == 1) {
+                                runCatching { DlnaRenderer.resume(device) }
+                            } else if (spec != null && isActive) {
+                                val resumeAt = withContext(Dispatchers.Main.immediate) { _positionMs.value }
+                                val ok = runCatching {
+                                    DlnaRenderer.play(
+                                        spec.device, spec.url, spec.title, spec.mime,
+                                        spec.sizeBytes, spec.durationMs, resumeAt, spec.subtitleUrl,
+                                    )
+                                }.getOrDefault(false)
+                                Log.w(TAG, "重推投屏地址 ok=$ok target=${resumeAt}ms")
+                            }
+                            castSeekGraceUntil = SystemClock.elapsedRealtime() + 3_000L
+                            transitioningRounds = 0
+                        }
+                    } else {
+                        stoppedRounds = 0
+                        transitioningRounds = 0
+                        if (transport == "PLAYING") recoveryAttempts = 0
+                        withContext(Dispatchers.Main.immediate) {
+                            if (activeDlnaDevice?.controlUrl != device.controlUrl) {
+                                return@withContext
+                            }
+                            val cur = _state.value
+                            var nextPlaying = cur.playing
+                            if (transport == "PLAYING") nextPlaying = true
+                            else if (transport == "PAUSED_PLAYBACK") nextPlaying = false
+                            var nextDuration = cur.durationMs
+                            val remoteDuration = status.durationMs
+                            if (remoteDuration != null && remoteDuration > 0L &&
+                                (cur.durationMs <= 0L ||
+                                    kotlin.math.abs(cur.durationMs - remoteDuration) > 1_500L)
+                            ) {
+                                nextDuration = remoteDuration
+                            }
+                            if (nextPlaying != cur.playing || nextDuration != cur.durationMs) {
+                                _state.update {
+                                    it.copy(playing = nextPlaying, durationMs = nextDuration)
+                                }
+                            }
+                            val remote = status.positionMs
+                            val nowElapsed = SystemClock.elapsedRealtime()
+                            if (remote != null && !castSeekInFlight &&
+                                nowElapsed >= castSeekGraceUntil
+                            ) {
+                                // 用外推后的本机位置和电视回读比较：电视 RelTime 是整秒精度
+                                // 且回读有延迟，直接和 positionMs 比会每轮都差几百毫秒，阈值
+                                // 350ms 就会反复往回写 —— 进度条与画面来回跳的根因之一
+                                val localBase = _positionMs.value
+                                val localNow = if (nextPlaying) {
+                                    localBase + (nowElapsed - positionStampAt).coerceIn(0L, 1_500L)
+                                } else localBase
+                                val diff = remote - localNow
+                                val tolerance = if (nextPlaying) 1_100L else 500L
+                                if (kotlin.math.abs(diff) > tolerance) {
+                                    if (diff < 0L) {
+                                        // 明显落后：连续两轮都落在同一处才认（避免单次旧读数把
+                                        // 进度拉回；若电视遥控器真的回退，两轮后照样会跟上）
+                                        val prev = pendingBackwardPos
+                                        if (prev != null && kotlin.math.abs(remote - prev) < 1_500L) {
+                                            setPosition(remote)
+                                            pendingBackwardPos = null
+                                        } else {
+                                            pendingBackwardPos = remote
+                                        }
+                                    } else {
+                                        setPosition(remote)
+                                        pendingBackwardPos = null
+                                    }
+                                } else {
+                                    pendingBackwardPos = null
+                                }
+                            }
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastHistory > HISTORY_TICK_MS) {
+                            lastHistory = now
+                            recordHistory(force = false)
+                        }
+                    }
+                }
+                // 1s 一次（每轮并行 2 条 SOAP）：进度由 CastingView 每 100ms 本地外推，
+                // 无需 700ms 高频轮询；降低 SOAP 占用与电视端控制通道压力，
+                // 也减少旧 SOAP 未返回时与下一轮重叠的可能。
+                delay(1_000)
+            }
         }
-        if (castWifiHeld) {
-            com.yaoahos.mypureplayer.data.WifiPerf.release()
-            castWifiHeld = false
-        }
-        runCatching { castWakeLock?.takeIf { it.isHeld }?.release() }
-        castWakeLock = null
-        // 投屏结束就把本地流服务收回回环：不再对局域网开放，局域网 token 也随 TTL 失效
-        runCatching { LocalStreamServer.stopLan() }
-        _state.update { it.copy(rendererName = "") }
     }
 
+    /**
+     * 投屏拖动定位：串行 worker + 合并连点，只对最新目标发 SOAP。
+     *
+     * 每次 key/拖动都会发一次 Seek；若不合并，连续按快进会并发多条 SOAP 互相覆盖，
+     * 加上每条 ABS→REL→BYTE 的降级等待，电视端就表现为越按越卡、最终停在不确定的位置。
+     */
+    private fun enqueueCastSeek(target: Long) {
+        castSeekGraceUntil = SystemClock.elapsedRealtime() + 3_000L
+        synchronized(castSeekLock) {
+            pendingCastSeekMs = target
+            if (castSeekJob?.isActive == true) return
+            castSeekJob = scope.launch(Dispatchers.IO) {
+                while (isActive && activeDlnaDevice != null) {
+                    val first = synchronized(castSeekLock) {
+                        val pending = pendingCastSeekMs
+                        if (pending == null) {
+                            castSeekJob = null
+                            return@launch
+                        }
+                        pendingCastSeekMs = null
+                        pending
+                    }
+                    // 80ms 合并窗口：方向键连按 / 拖动松手后的连续定位只保留最后目标
+                    delay(80)
+                    val targetMs = synchronized(castSeekLock) {
+                        val latest = pendingCastSeekMs
+                        pendingCastSeekMs = null
+                        latest ?: first
+                    }
+                    val device = activeDlnaDevice ?: break
+                    val s = _state.value
+                    castSeekInFlight = true
+                    var seekOk = false
+                    try {
+                        seekOk = DlnaRenderer.seekWithFallback(
+                            device, targetMs, s.item?.sizeBytes ?: -1L, s.durationMs,
+                            verify = true,
+                        )
+                        Log.i(TAG, "投屏定位 target=${targetMs}ms ok=$seekOk")
+                    } finally {
+                        castSeekInFlight = false
+                        // 定位成功后电视解码/缓冲要一点时间才能把位置回读到目标附近：
+                        // 宽限期太短会让旧位置回写把进度条拉回去，再被下一次轮询拉回来
+                        castSeekGraceUntil = SystemClock.elapsedRealtime() +
+                            if (seekOk) 1_400L else 400L
+                    }
+                }
+                synchronized(castSeekLock) { castSeekJob = null }
+            }
+        }
+    }
+
+    /** 断开投屏；[notifyDevice] 为 false 时仅清本机状态，不给可能失联的设备发 Stop */
+    fun stopCasting(notifyDevice: Boolean = true) {
+        lastFailedDlnaDevice = null
+        castSeq++
+        stopDlnaDiscovery()
+        recordHistory(force = true)
+        castHealthJob?.cancel()
+        castHealthJob = null
+        castSeekJob?.cancel()
+        castSeekJob = null
+        synchronized(castSeekLock) { pendingCastSeekMs = null }
+        castSeekInFlight = false
+        castSeekGraceUntil = 0L
+        val device = activeDlnaDevice
+        activeDlnaDevice = null
+        lastCastSpec = null
+        castLocalWasPlaying = false
+        if (device != null && notifyDevice) scope.launch { DlnaRenderer.stop(device) }
+        releaseCastResources()
+        CastHostService.stop(app)
+        // 投屏结束失效局域网 token：不再对局域网开放，且端口不重绑以免打断本机播放
+        runCatching { LocalStreamServer.stopLan() }
+        // 投屏时 blankVideoSurface() 把 SurfaceView 置为 INVISIBLE 并销毁 Surface；
+        // 断开时必须在这里恢复可见，不能只依赖后续 resume()（player 可能已释放）
+        runCatching {
+            playerView?.videoSurfaceView?.let { sv ->
+                if (sv.visibility != android.view.View.VISIBLE) {
+                    sv.visibility = android.view.View.VISIBLE
+                }
+            }
+        }
+        videoFrameLive = false
+        _state.update {
+            it.copy(rendererName = "", castConnecting = "", playing = false)
+        }
+    }
+
+    /**
+     * 断开投屏并回到本机播放：本机从电视当前进度续播。
+     *
+     * 投屏期间本机播放器一直停在投屏前的位置，直接 resume() 会跳回旧进度；
+     * 这里先用同步得到的电视位置 seek 本机再恢复播放。
+     */
+    fun switchToLocalPlayback() {
+        if (activeDlnaDevice == null) {
+            // 用户点「本机播放/取消投屏」：投屏失败的错误卡要一并清掉，否则回到本机
+            // 仍被「投屏失败」提示压在中央；连接中则作废这次请求并按连接前状态恢复
+            lastFailedDlnaDevice = null
+            if (_state.value.error?.startsWith("投屏失败：") == true) {
+                _state.update { it.copy(error = null) }
+            }
+            if (_state.value.castConnecting.isNotBlank()) {
+                val wasPlaying = castLocalWasPlaying
+                stopCasting()
+                if (wasPlaying) resume()
+            }
+            return
+        }
+        val resumeAt = currentSeekBaseMs()
+        val duration = _state.value.durationMs
+        stopCasting()
+        val p = player ?: return
+        val target = if (duration > 0L) {
+            resumeAt.coerceIn(0L, duration)
+        } else {
+            resumeAt.coerceAtLeast(0L)
+        }
+        runCatching { p.seekTo(target) }
+        setPosition(target)
+        resume()
+    }
+
+    /** 当前选中的外挂字幕若已落在本地文件（同目录自动加载 / 缓存），转成可投屏的本地文件 */
+    private fun castSubtitleFile(): File? {
+        val state = _state.value
+        if (state.activeSubtitleId < 0 && state.autoSubtitleName == null && !state.subtitlesEnabled) {
+            return null
+        }
+        val target = forcedSubtitle ?: subtitleBasePath ?: return null
+        val path = when {
+            target.startsWith("file://") -> runCatching { Uri.parse(target).path }.getOrNull()
+            target.startsWith("/") -> target
+            else -> null
+        } ?: return null
+        val baseFile = File(path).takeIf { it.isFile && it.length() > 0L } ?: return null
+        // 字幕延迟当前由渲染器/偏移副本实现：投屏文件必须带上同样的时间偏移，
+        // 否则手机上对过口型、电视上却按原时间轴出字（两者差着用户调过的秒数）。
+        val shift = _subtitleShiftMs.value
+        val basePath = subtitleBasePath
+        val baseName = subtitleBaseName
+        if (shift != 0L && basePath != null && baseName != null &&
+            path == basePath && !isShiftedCopy(path) && SubtitleShift.supports(baseName)
+        ) {
+            runCatching { buildShiftedSubtitle(basePath, baseName, shift) }
+                .getOrNull()
+                ?.takeIf { it.isFile && it.length() > 0L }
+                ?.let { return castReadySubtitle(it) }
+        }
+        return castReadySubtitle(baseFile)
+    }
+
+    /**
+     * 投屏字幕统一给 UTF-8 副本：手机端解析器/播放器会按编码猜，但电视的
+     * CaptionInfoEx 侧载字幕多数只认 UTF-8，GBK 中文字幕直接拉过去会乱码或整份不显示。
+     * 转换失败则退回原文件，不影响投屏本身。
+     */
+    private fun castReadySubtitle(file: File): File =
+        runCatching { File(utf8SubtitlePath(file.absolutePath)) }
+            .getOrNull()
+            ?.takeIf { it.isFile && it.length() > 0L }
+            ?: file
+
     /** 投屏地址：本机和 SMB 视频都转成局域网 HTTP，DLNA 电视能直接拉流 */
-    fun castUrl(): String? {
+    fun castUrl(device: DlnaDevice? = null, durationMs: Long = 0L): String? {
         val s = _state.value
         val item = s.item ?: return null
+        // 电视 IP 用来挑同网段的本机地址，避免多网卡时给它一个不可达的源 IP
+        val peer = device?.host
+        val dur = durationMs.takeIf { it > 0L } ?: s.durationMs
         return when (item.source) {
-            MediaSource.LOCAL -> LocalStreamServer.lanUrlFor(app, item)
+            MediaSource.LOCAL -> LocalStreamServer.lanUrlFor(app, item, peer, dur)
             MediaSource.SMB -> {
                 // 与播放走同一套匹配：共享已经不在当前配置里就不投，别把电视引到一个空地址
                 val server = serverFor(item)
-                if (server != null) LocalStreamServer.lanUrlForSmb(app, item, server) else null
+                if (server != null) {
+                    LocalStreamServer.lanUrlForSmb(app, item, server, peer, dur)
+                } else null
             }
             MediaSource.STREAM -> item.uri
         }
@@ -5104,7 +6185,7 @@ object Playback {
         }
         val activeId = list.firstOrNull { it.selected }?.id ?: -1
         // 当前字幕是否可调样式：没有选中轨时按可调处理（面板本身会收起），
-        // 选中图形字幕时置灰四项并在面板内说明原因。
+        // 选中图形字幕时置灰字号/颜色/描边并在面板内说明原因（位置仍可调）。
         val activeTrack = list.firstOrNull { it.selected }
         val adjustable = activeTrack?.adjustable ?: true
         // 描边比其它三项更严：ASS/SSA 的字号颜色能调，描边由 cue 自带样式决定。
@@ -5211,7 +6292,7 @@ object Playback {
      *  - ASS / SSA：走 libass 渲染，整行按片源样式画成位图（Cue.setBitmap），
      *    字号、颜色、描边、位置都烘焙进像素，SubtitleView 的样式设置对它无效。
      *
-     * 只有真正的文本字幕（SRT / WebVTT / TTML）由播放器排版，四项才可调。
+     * 只有真正的文本字幕（SRT / WebVTT / TTML）由播放器排版，字号/颜色/描边才可调。
      * 未知格式一律按可调处理：误把可调字幕置灰，比留几个无效按钮更让人困惑。
      */
     /**
@@ -5227,7 +6308,8 @@ object Playback {
      * 是不是**真·图形字幕**（逐帧图片，没有文字层）。
      *
      * 只有 PGS / VobSub / DVB 这三种：它们的 cue 本身就是位图，字号、颜色、描边、
-     * 位置全部烘焙在像素里，任何播放器都改不了 —— 四项一起置灰是对的。
+     * 外观全部烘焙在像素里，任何播放器都改不了 —— 字号/颜色/描边一起置灰是对的，
+     * 但整条字幕的位置由 SubtitleView 平移，仍然可调。
      *
      * **ASS / SSA 不算**。这是之前最要命的一处误判：
      * 旧实现把 `TEXT_SSA` 和 `"ssa"/"ass"` 子串都算进图形字幕，于是"模范出租车"
@@ -5659,6 +6741,10 @@ object Playback {
                         "READY +${SystemClock.elapsedRealtime() - startElapsedRealtime}ms " +
                             "firstFrame=$firstFrameShown playing=${p.isPlaying}",
                     )
+                    // 投屏中/建连中本机只是暂停占位：它的异步 READY 回调绝不能把
+                    // playing 改回 true 或把投屏失败提示清掉（真机表现为「投屏还在转，
+                    // 本机却像在播」「失败提示一闪就没了」）。
+                    if (isCastingOrConnecting()) return
                     _state.update {
                         it.copy(
                             // 用 playWhenReady 兜底：seek 期间 isPlaying 会短暂为 false，
@@ -5778,6 +6864,8 @@ object Playback {
                     )
                 }
             }
+            // 投屏/建连期间本机播放器的任何 isPlaying 回调都不代表电视状态
+            if (isCastingOrConnecting()) return
             _state.update { it.copy(playing = isPlaying || held) }
             // 等开播的途中用户自己按了暂停：要立刻撤圈，否则会停在"暂停 + 转圈"
             if (!isPlaying && awaitingPlayStart && p?.playWhenReady == false) {
@@ -6215,7 +7303,8 @@ object Playback {
             3 -> requestStart(index, 0L) // 单集循环：从头重播当前这一集
             2 -> if (size > 0) startNext(if (hasNext) index + 1 else 0) else finishQueue()
             4 -> {
-                val picked = nextShuffleIndex()
+                val picked = shuffleDeck.next()
+                syncShuffleState()
                 // 一轮里的每集都播过一次了：停在最后一帧，不重新开始下一轮
                 if (picked != null) startNext(picked) else finishQueue()
             }
@@ -6252,7 +7341,7 @@ object Playback {
                 ended = true,
                 buffering = false,
                 preparing = false,
-                shuffleLeft = 0,
+                shuffleHasNext = false,
             )
         }
     }
@@ -6790,7 +7879,77 @@ object Playback {
                 it.pause()
             }
         }
+        // 投屏中按 Home 退后台：本机占位播放器静默暂停即可，绝不能把 state.playing 置 false ——
+        // 投屏态的 playing 表示电视正在播，置 false 会让回前台后的控制页显示「已暂停」。
+        if (isCastingOrConnecting()) return
         autoPausedAt = SystemClock.elapsedRealtime()
         _state.update { it.copy(playing = false) }
+    }
+}
+
+/**
+ * 随机播放一轮的确定性顺序。
+ *
+ * 一轮开始就把全部下标洗成一条固定顺序，当前集固定排在首位；
+ * 「下一个 / 上一个」只移动游标，绝不重新洗牌，也绝不把已经走过的集数重新放回。
+ * 这样「上一曲 / 下一曲」始终与本轮实际播放顺序一致，也不会出现
+ * 「洗牌袋与历史栈不同步导致播完一个就完毕或一直循环」。
+ */
+internal class ShuffleDeck {
+    private var order: List<Int> = emptyList()
+    private var cursor: Int = -1
+    private var size: Int = 0
+
+    fun reset(queueSize: Int, currentIndex: Int) {
+        size = queueSize
+        if (queueSize <= 0 || currentIndex !in 0 until queueSize) {
+            order = emptyList()
+            cursor = -1
+            return
+        }
+        val rest = (0 until queueSize).filter { it != currentIndex }.shuffled(kotlin.random.Random)
+        order = listOf(currentIndex) + rest
+        cursor = 0
+    }
+
+    /**
+     * 起播对齐：
+     *  - 正常由 next() / previous() 推进到当前游标指向的视频：保持本轮顺序与游标，不重洗；
+     *  - 用户在列表里点播了本轮其它位置（或队列变了）：以点播的这一集为首重开新一轮，
+     *    其余全部重新随机排在后面，保证这一轮能放完所有视频，不会因为点到的视频
+     *    恰好排在旧顺序末尾而「放几个就结束」。
+     */
+    fun ensure(queueSize: Int, currentIndex: Int): Boolean {
+        if (queueSize <= 0 || currentIndex !in 0 until queueSize ||
+            size != queueSize || currentIndex != order.getOrNull(cursor)
+        ) {
+            reset(queueSize, currentIndex)
+            return true
+        }
+        return false
+    }
+
+    val roundSize: Int get() = size
+    val currentIndex: Int get() = order.getOrNull(cursor) ?: -1
+    val hasPrevious: Boolean get() = cursor > 0
+    val hasNext: Boolean get() = cursor >= 0 && cursor < order.lastIndex
+    val remaining: Int get() = if (cursor < 0) 0 else (order.lastIndex - cursor).coerceAtLeast(0)
+
+    fun next(): Int? {
+        if (!hasNext) return null
+        cursor++
+        return order[cursor]
+    }
+
+    fun previous(): Int? {
+        if (!hasPrevious) return null
+        cursor--
+        return order[cursor]
+    }
+
+    fun clear() {
+        order = emptyList()
+        cursor = -1
+        size = 0
     }
 }

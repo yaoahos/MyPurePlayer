@@ -20,6 +20,13 @@ object SmbInput {
     /** [port] 未填写时是 SMB 默认的 445；填了 `host:1000` 就用 1000。 */
     data class Parsed(val host: String, val share: String, val port: Int = DEFAULT_PORT)
 
+    /**
+     * 把解析结果还原成可写回配置/拼地址的「主机」形式：
+     * 默认 445 只写主机；自定义端口（如 1445）必须带 `:端口`，否则下次打开会丢端口。
+     */
+    fun address(parsed: Parsed): String =
+        if (parsed.port == DEFAULT_PORT) parsed.host else "${parsed.host}:${parsed.port}"
+
     fun parse(raw: String): Parsed {
         var s = raw.trim().replace('\u3000', ' ').trim().trim('"', '\'').trim()
         if (s.isEmpty()) return Parsed("", "", DEFAULT_PORT)
@@ -82,7 +89,21 @@ object SmbInput {
         return Parsed(host, share, port)
     }
 
-    private val IP_WITH_TAIL = Regex("""^(\d{1,3}(?:\.\d{1,3}){3})([A-Za-z0-9_\-\u4e00-\u9fa5].*)$""")
+    // 注意：尾段首字符**不能是数字或冒号**。写成 [A-Za-z0-9...] 时正则会在
+    // `192.168.1.100:1445` 上回溯，把最后一位 `2` 归进「共享名」，误拆成
+    // host=192.168.1.10、share="0:1445"。这里只接受字母/下划线/中文开头的尾段。
+    private val IP_WITH_TAIL = Regex("""^(\d{1,3}(?:\.\d{1,3}){3})([A-Za-z_\-\u4e00-\u9fa5].*)$""")
+
+    /** 上一版 repair 的误伤形态：host 末段被剪掉一位数，共享目录变成 `一位数字:端口` */
+    private val BROKEN_PORT_SHARE = Regex("""^(\d)(?::(\d{1,5}))$""")
+
+    private fun validIPv4(ip: String): Boolean =
+        ip.split('.').let { parts ->
+            parts.size == 4 && parts.all { p ->
+                val n = p.toIntOrNull()
+                n != null && n in 0..255
+            }
+        }
 
     /**
      * 修复历史坏数据：早期版本把「地址」和「共享目录」直接字符串相加，落库成
@@ -92,9 +113,36 @@ object SmbInput {
      * 返回 null 表示无需修复。
      */
     fun repair(host: String, share: String): Parsed? {
-        if (share.isNotBlank()) return null
-        val hit = IP_WITH_TAIL.find(host.trim()) ?: return null
+        val h = host.trim()
+        // 已经带冒号的地址（合法 host:port / IPv6）一律不动：此前正是这里把
+        // 192.168.1.100:1445 拆坏。旧版本真正的坏数据只有「IP 后紧跟字母」形态。
+        if (h.contains(':')) {
+            // 唯一例外：上一版误拆后的 3 段式 IP + 共享目录 `一位数字:端口`，
+            // 例如 host=192.168.1.10、share=0:1445 —— 还原为 192.168.1.100 / 1445。
+            val broken = BROKEN_PORT_SHARE.find(share.trim()) ?: return null
+            val ip = h + broken.groupValues[1]
+            val parts = h.split('.')
+            if (parts.size == 4 && parts[3].length in 1..2 && validIPv4(ip)) {
+                val port = broken.groupValues[2].toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PORT
+                return Parsed(ip, "", port)
+            }
+            return null
+        }
+        // 共享目录非空但正是上一版误拆的产物（带 :端口）：同样还原
+        if (share.isNotBlank()) {
+            val broken = BROKEN_PORT_SHARE.find(share.trim()) ?: return null
+            val parts = h.split('.')
+            if (parts.size == 4 && validIPv4(h)) {
+                val ip = h + broken.groupValues[1]
+                if (!validIPv4(ip)) return null
+                val port = broken.groupValues[2].toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PORT
+                return Parsed(ip, "", port)
+            }
+            return null
+        }
+        val hit = IP_WITH_TAIL.find(h) ?: return null
         val ip = hit.groupValues[1]
+        if (!validIPv4(ip)) return null
         val tail = hit.groupValues[2].trim().trim('/')
         if (tail.isBlank()) return null
         return Parsed(ip, tail, DEFAULT_PORT)

@@ -64,7 +64,9 @@ class ServerRepo(context: Context) {
         val fixed = SmbInput.repair(s.host, s.share)
         SmbServer(
             id = s.id, name = s.name,
-            host = fixed?.host ?: s.host,
+            // repair 只返回拆好的 host/share/port；带自定义端口的地址必须把 :端口 一起还原，
+            // 否则下一次打开又退回 445（或被旧正则误拆成 IP 末位 + 共享目录）。
+            host = fixed?.let { SmbInput.address(it) } ?: s.host,
             username = s.username,
             password = cipher.decrypt(s.password),
             domain = s.domain,

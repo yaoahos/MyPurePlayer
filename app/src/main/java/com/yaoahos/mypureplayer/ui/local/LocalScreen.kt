@@ -117,6 +117,7 @@ import com.yaoahos.mypureplayer.ui.components.SelectionActionBar
 import com.yaoahos.mypureplayer.ui.components.SelectionMoreSheet
 import com.yaoahos.mypureplayer.ui.components.SortLayoutSheet
 import com.yaoahos.mypureplayer.ui.components.Notice
+import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS
 import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
@@ -157,15 +158,31 @@ fun LocalScreen(
         initialValue = Graph.settings.currentOrNull() ?: com.yaoahos.mypureplayer.data.AppSettings(),
     )
 
-    var searchOpen by rememberSaveable { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var gridMode by rememberSaveable { mutableStateOf(settings.localGrid) }
-    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
-    var sortName by rememberSaveable { mutableStateOf(settings.localSort) }
-    var ascending by rememberSaveable { mutableStateOf(settings.localAscending) }
     // null = 全部视频（首页）；非 null = 本页所在的文件夹目的地（固定不变）。
     // 目录层级改由 NavHost 目的地承载：进文件夹 push、返回 pop，不再在页内改这个值。
     val currentFolderKey: String? = initialFolderKey
+    val levelKey = com.yaoahos.mypureplayer.data.LevelLayoutRepo.localKey(currentFolderKey)
+    val levelLayouts by Graph.levelLayouts.layouts.collectAsStateWithLifecycle()
+    // 全局模式读设置；逐层模式优先读本层保存值，没改过则沿用全局当前值作为起点
+    fun initialLayout(): com.yaoahos.mypureplayer.data.LevelLayout {
+        if (!settings.layoutAllLevels) {
+            levelLayouts[levelKey]?.let { return it }
+        }
+        return com.yaoahos.mypureplayer.data.LevelLayout(
+            grid = settings.localGrid,
+            sort = settings.localSort,
+            ascending = settings.localAscending,
+            browseMode = settings.localBrowseMode,
+        )
+    }
+
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val initial = initialLayout()
+    var gridMode by rememberSaveable { mutableStateOf(initial.grid) }
+    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sortName by rememberSaveable { mutableStateOf(initial.sort) }
+    var ascending by rememberSaveable { mutableStateOf(initial.ascending) }
 
     // 进文件夹防连点：flashClick 只是延后动作、并不拦重复点击，快速连点同一张
     // 文件夹卡片会连 push 两层相同目的地，返回时要按两次才退出来。转场期间旧页
@@ -186,13 +203,18 @@ fun LocalScreen(
         navController.navigateOnce(Routes.localFolder(key))
     }
     // 1 文件夹 / 2 视频：本地视频的「文件夹 / 视频」浏览方式切换（2026-11-22 按用户要求恢复）
-    var browseMode by rememberSaveable { mutableIntStateOf(settings.localBrowseMode) }
-    // 设置在别处被改（配置恢复）时同步；只盯这几个字段，改主题等不会覆盖页内草稿
-    LaunchedEffect(settings.localGrid, settings.localSort, settings.localAscending, settings.localBrowseMode) {
-        gridMode = settings.localGrid
-        sortName = settings.localSort
-        ascending = settings.localAscending
-        browseMode = settings.localBrowseMode
+    var browseMode by rememberSaveable { mutableIntStateOf(initial.browseMode ?: settings.localBrowseMode) }
+    // 设置在别处被改（配置恢复 / 切换全局层级开关 / 本层覆盖更新）时同步；
+    // 只盯与排列排序有关的字段，改主题等不会覆盖页内草稿。
+    LaunchedEffect(
+        settings.localGrid, settings.localSort, settings.localAscending,
+        settings.localBrowseMode, settings.layoutAllLevels, levelLayouts[levelKey],
+    ) {
+        val sync = initialLayout()
+        gridMode = sync.grid
+        sortName = sync.sort
+        ascending = sync.ascending
+        browseMode = sync.browseMode ?: settings.localBrowseMode
     }
 
     // 返回统一交给 NavHost：文件夹目的地 pop 掉自己就露出下面的首页（带常驻底栏）。
@@ -1167,9 +1189,23 @@ fun LocalScreen(
                 ascending = asc
                 sortDraft = null
                 sortScrollSnapshot = null
-                scope.launch {
+                scope.launchUi {
                     gridState.scrollToItem(0)
-                    Graph.settings.setLocalLayout(grid, key.name, asc, browseMode)
+                    if (settings.layoutAllLevels) {
+                        Graph.settings.setLocalLayout(grid, key.name, asc, browseMode)
+                    } else {
+                        // 逐层模式：只写本层，其它层级与全局设置都不受影响。
+                        // 「媒体浏览方式」只在本地首页有，层级里只在首页键保存它。
+                        Graph.levelLayouts.put(
+                            levelKey,
+                            com.yaoahos.mypureplayer.data.LevelLayout(
+                                grid = grid,
+                                sort = key.name,
+                                ascending = asc,
+                                browseMode = if (currentFolderKey == null) browseMode else null,
+                            ),
+                        )
+                    }
                 }
             },
         )

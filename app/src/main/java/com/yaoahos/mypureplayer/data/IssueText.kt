@@ -106,6 +106,10 @@ object IssueText {
     const val NEED_CREDENTIALS = "这个共享需要账号和密码"
     const val EMPTY_PASSWORD = "密码为空"
     const val EMPTY_USERNAME = "账号为空"
+    /** 用户名留空时已自动尝试匿名与 Guest，两者都被服务器拒绝。 */
+    const val ANONYMOUS_DENIED = "匿名与访客访问被拒"
+    /** 用户名留空且匿名/访客被拒时的完整说明：不是漏填必填项，而是服务器不接受匿名。 */
+    const val ANONYMOUS_DENIED_FULL = "服务器不接受匿名或访客访问，请填写账号和密码"
     const val BAD_PASSWORD_SHORT = "密码错误"
     const val BAD_CREDENTIALS_SHORT = "账号或密码错误"
     const val UNKNOWN_USER_SHORT = "账号不存在"

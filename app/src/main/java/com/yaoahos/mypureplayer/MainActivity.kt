@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Rational
+import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -114,6 +115,20 @@ class MainActivity : FragmentActivity() {
         handleOpenPlayer(intent)
         handleViewIntent(intent)
         handleInstallIntent(intent)
+    }
+
+    /**
+     * 静音是播放器内部音量 0，不跟随系统媒体音量；用户按硬件「音量+」显然是想出声，
+     * 顺手解除静音（只在播放器打开时），否则会出现「按了音量键却一直没声」。
+     * 不消费按键，系统媒体音量照常增大。
+     */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP &&
+            Playback.state.value.item != null && Playback.state.value.muted
+        ) {
+            Playback.setMuted(false)
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onStart() {
@@ -297,6 +312,9 @@ class MainActivity : FragmentActivity() {
                 // 保险箱视频不进小窗：内容会直接挂在桌面之上，且小窗里的 FLAG_SECURE
                 // 表现因机型而异，不能指望它挡住画面
                 state.item.id.startsWith("vault:") != true &&
+                // 投屏控制页不进小窗：手机端没有本机视频画面（电视已在播放），
+                // 退到后台由投屏前台服务保活，回控制页走投屏通知
+                !Playback.isCastingOrConnecting() &&
                 state.playing &&
                 !state.backgroundAudio &&
                 !Playback.pictureInPicture
@@ -353,6 +371,7 @@ class MainActivity : FragmentActivity() {
         ) return
         val state = Playback.state.value
         if (!Playback.settings.pipOnHome) return
+        if (Playback.isCastingOrConnecting()) return
         if (state.item?.id?.startsWith("vault:") == true) return
         if (state.item == null || !state.playing || state.backgroundAudio || Playback.pictureInPicture) return
         val ratio = if (state.videoWidth > 0 && state.videoHeight > 0) {
