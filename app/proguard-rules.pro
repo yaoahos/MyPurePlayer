@@ -99,3 +99,22 @@
 -keep class com.yaoahos.mypureplayer.data.VaultEntry { *; }
 -keep class com.yaoahos.mypureplayer.data.VaultConfig { *; }
 -keep class com.yaoahos.mypureplayer.data.MediaSource { *; }
+
+# ---------------------------------------------------------------- FFmpeg 缩略图软解
+# 原生 `ffmpeg_hevc_jni.cpp` 通过 GetStaticMethodID 回调两个 Kotlin 方法：
+#   · acceptArgb([III)Z —— 逐个候选帧交给 Kotlin 的 frameScore 终审
+#   · judgeFrame / frameScore —— 被 acceptArgb 调用
+# 名字被混淆或整段被裁掉都会让回调静默失效（退回纯 native 判据，两套标准又开始打架）。
+-keep class com.yaoahos.mypureplayer.media.FfmpegFrame {
+    public static boolean acceptArgb(int[], int, int);
+    native <methods>;
+}
+-keep class com.yaoahos.mypureplayer.media.Thumbnails {
+    *** judgeFrame(android.graphics.Bitmap);
+}
+-keepclassmembers class com.yaoahos.mypureplayer.media.Thumbnails {
+    *** judgeFrame(android.graphics.Bitmap);
+}
+-keepclasseswithmembernames class com.yaoahos.mypureplayer.media.FfmpegFrame {
+    native <methods>;
+}

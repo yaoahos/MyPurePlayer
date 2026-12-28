@@ -53,7 +53,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -85,6 +85,7 @@ import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.FileLocation
 import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.navigateOnce
+import com.yaoahos.mypureplayer.ui.components.AddVideoSourceSheet
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.EmptyState
 import com.yaoahos.mypureplayer.ui.components.FabInsets
@@ -121,6 +122,7 @@ import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.rememberMediaDuration
 import com.yaoahos.mypureplayer.ui.components.rememberResumePosition
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 import com.yaoahos.mypureplayer.media.Thumbnails
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -226,17 +228,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     }
     // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与其它五个列表页同语义）。
     // 宫格与列表两种容器各一个状态，按当前模式复位。
-    val playlistGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
-    // 列表模式在宽屏用 LazyVerticalGrid(columns = listRowColumns()) 分 2~3 列，状态同用 LazyGridState
-    val playlistListState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     var lastSortPlaylist by remember { mutableStateOf(sortKey) }
     var lastAscPlaylist by remember { mutableStateOf(ascending) }
-    LaunchedEffect(sortKey, ascending) {
-        if (sortKey == lastSortPlaylist && ascending == lastAscPlaylist) return@LaunchedEffect
-        lastSortPlaylist = sortKey
-        lastAscPlaylist = ascending
-        if (gridMode) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
-    }
     // 进入本页就清掉「取不出画面」的判定并恢复抽帧排队。
     //
     // 历史页早就这么做了，播放列表页一直没有 —— 同一批网络视频在这里永远只剩图标，
@@ -266,7 +259,6 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     // 与其它五页共用同一套 snapshot 模式，不再让本页成为「另一套机制」。
     var sortScrollSnapshotPlaylist by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var addSheetOpen by remember { mutableStateOf(false) }
-    var serverPickerOpen by remember { mutableStateOf(false) }
 
     val members = remember(allMembers, query) {
         val q = query.trim()
@@ -279,6 +271,21 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         }
     }
     val shownMembers = previewSort?.let { (k, asc) -> sortedVideos(members, k, asc) } ?: members
+    val playlistKeys = remember(shownMembers, isNowPlaying) {
+        buildList {
+            if (isNowPlaying) add("now-hero")
+            add("play-all")
+            addAll(shownMembers.map { it.id })
+        }
+    }
+    val playlistGridState = rememberRestoredGridState(playlistKeys, playlistKeys.isNotEmpty())
+    val playlistListState = rememberRestoredGridState(playlistKeys, playlistKeys.isNotEmpty())
+    LaunchedEffect(sortKey, ascending) {
+        if (sortKey == lastSortPlaylist && ascending == lastAscPlaylist) return@LaunchedEffect
+        lastSortPlaylist = sortKey
+        lastAscPlaylist = ascending
+        if (gridMode) playlistGridState.scrollToItem(0) else playlistListState.scrollToItem(0)
+    }
     // **按列表顺序注册缩略图排队序号**（2026-12-14）。
     //
     // 与网络浏览页、历史页同一套机制：卡片各自的 LaunchedEffect 启动先后
@@ -307,6 +314,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = title,
@@ -324,13 +332,13 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                     // 空列表（含「正在播放」队列为空）时搜索/清空/排序都没有对象，右上角只留返回键。
                     // 判断用 allMembers 而不是 members：搜索没命中时按钮必须还在，否则关不掉搜索。
                     if (!searchOpen && !selection.active && !gone && allMembers.isNotEmpty()) {
-                        IconButton(onClick = { searchOpen = true }) {
+                        GlassIconButton(onClick = { searchOpen = true }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
-                        IconButton(onClick = { pendingClear = true }) {
+                        GlassIconButton(onClick = { pendingClear = true }) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空")
                         }
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             sortScrollSnapshotPlaylist = if (gridMode)
                                 playlistGridState.firstVisibleItemIndex to playlistGridState.firstVisibleItemScrollOffset
                             else
@@ -340,7 +348,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                         }
                     } else if (selection.active) {
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             if (selectedItems.size == members.size) selection.clear()
                             else selection.replaceAll(members.map { it.id })
                         }) {
@@ -424,7 +432,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                             },
                         ),
                         forceMore = true,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
             }
@@ -550,8 +558,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 contentPadding = PaddingValues(
                                     start = PageMetrics.HPad,
                                     end = PageMetrics.HPad,
-                                    top = 8.dp,
-                                    bottom = 96.dp,
+                                    top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                                    bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -591,8 +599,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                                 contentPadding = PaddingValues(
                                     start = PageMetrics.HPad,
                                     end = PageMetrics.HPad,
-                                    top = 8.dp,
-                                    bottom = 96.dp,
+                                    top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                                    bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -748,7 +756,7 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
                     contentDescription = "添加视频",
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = FabInsets.margin, bottom = FabInsets.margin),
+                        .padding(end = FabInsets.margin, bottom = FabInsets.margin + FabInsets.bottomBarHeight),
                 )
             }
         }
@@ -839,8 +847,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     pendingHistoryDelete?.let { targets ->
         ConfirmDialog(
             title = "删除观看记录",
-            message = "已选中的 ${targets.size} 个视频的观看记录将被删除，视频仍保留在列表里。",
-            confirmText = "删除",
+            message = "是否删除已选中的 ${targets.size} 个视频的观看记录？视频仍保留在列表里。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingHistoryDelete = null
@@ -859,11 +867,11 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
         ConfirmDialog(
             title = if (isNowPlaying) "移出正在播放" else "从列表移除",
             message = if (isNowPlaying) {
-                "已选中的 ${ids.size} 个视频将从正在播放移除，不会删除本地文件。"
+                "是否将已选中的 ${ids.size} 个视频从正在播放移除？不会删除本地文件。"
             } else {
-                "已选中的 ${ids.size} 个视频将从「$title」移除，不会删除本地文件。"
+                "是否将已选中的 ${ids.size} 个视频从「$title」移除？不会删除本地文件。"
             },
-            confirmText = "移除",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 if (isNowPlaying) {
@@ -889,8 +897,8 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     if (pendingClear) {
         ConfirmDialog(
             title = if (isNowPlaying) "清空正在播放" else "清空列表",
-            message = "确定清空「$title」中的 ${allMembers.size} 个视频吗？不会删除本地文件。",
-            confirmText = "清空",
+            message = "是否清空「$title」中的 ${allMembers.size} 个视频？不会删除本地文件。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 if (isNowPlaying) Playback.clearQueue()
@@ -904,51 +912,30 @@ fun PlaylistDetailScreen(navController: NavHostController, playlistId: String) {
     }
 
     if (addSheetOpen) {
-        AddVideoSheet(
+        AddVideoSourceSheet(
             videos = videos,
             servers = servers,
             onDismiss = { addSheetOpen = false },
-            // 本机与网络一样：先进整页来源选择，再进目录选视频。不是弹窗。
-            onLocal = {
+            // 本机：先进整页来源选择，再进目录选视频。不是弹窗。
+            onPickLocal = {
                 addSheetOpen = false
                 navController.navigateOnce(
                     Routes.localFolderPicker(targetPlaylist = if (isNowPlaying) "" else playlistId)
                 )
             },
-            onNetwork = { addSheetOpen = false; serverPickerOpen = true },
+            // 网络：在同一个弹窗面板内切到「选择共享位置」，共用二层转场
+            onPickServer = { server ->
+                addSheetOpen = false
+                navController.navigateOnce(
+                    Routes.smb(
+                        server.id,
+                        server.rootPath,
+                        addMode = true,
+                        targetPlaylist = if (isNowPlaying) "" else playlistId,
+                    )
+                )
+            },
         )
-    }
-
-    if (serverPickerOpen) {
-        GlassChoiceDialog(title = "选择共享位置", onDismiss = { serverPickerOpen = false }) {
-            // 同上：只保留弹窗自己画的标题
-            LazyColumn(
-                Modifier.heightIn(max = 280.dp),
-                verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
-            ) {
-                items(servers, key = { it.id }) { server ->
-                    GlassChoiceRow(
-                        icon = Icons.Rounded.Cloud,
-                        title = server.name,
-                        subtitle = server.displayHost,
-                    ) {
-                        serverPickerOpen = false
-                        navController.navigateOnce(
-                            Routes.smb(
-                                server.id,
-                                server.rootPath,
-                                addMode = true,
-                                targetPlaylist = if (isNowPlaying) "" else playlistId,
-                            )
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                GlassDialogButton(onClick = { serverPickerOpen = false }) { Text("取消") }
-            }
-        }
     }
 }
 

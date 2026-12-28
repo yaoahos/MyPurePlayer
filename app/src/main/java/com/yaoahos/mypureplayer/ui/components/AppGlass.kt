@@ -1046,7 +1046,9 @@ fun GlassDialogButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
     ) {
-        androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides contentColor) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalContentColor provides if (enabled) contentColor else contentColor.copy(alpha = 0.38f)
+        ) {
             content()
         }
     }
@@ -1100,6 +1102,8 @@ fun GlassButton(
  */
 object FabInsets {
     val margin = 20.dp
+    /** 常驻底栏高度：无底栏的内层页按这个高度补 bottom，FAB 与底栏页落在同一水平线 */
+    val bottomBarHeight = 56.dp
 }
 
 /**
@@ -1180,6 +1184,12 @@ fun Modifier.glassPressable(
      */
     fillOverride: Color? = null,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
+    /**
+     * 亮片向外扩出的量：只在**布局不允许留内边距**的地方用（如信息面板「位置」行，
+     * 一留内边距文字就和上面几行对不齐）。亮片按自身外框向外画大一圈，
+     * 文字位置完全不动；四角圆弧也因此落在字形之外的空白区。
+     */
+    expand: Dp = 0.dp,
     /** 行内长按动作：从根上避免子元素再做 pointerInput 吞掉整行点击 */
     onLongClick: (() -> Unit)? = null,
     // onClick 放最后：这样 `glassPressable { ... }` 的尾随 lambda 才会绑到它，
@@ -1203,14 +1213,17 @@ fun Modifier.glassPressable(
             // 四角会留出一弯没盖住的白弧 —— 用户截图里「圆角外多一条白线」就是它。
             // 内缩之后，描边永远是一整圈，按压片完整落在描边之内。
             val inset = 1.dp.toPx()
-            val w = (size.width - inset * 2f).coerceAtLeast(0f)
-            val h = (size.height - inset * 2f).coerceAtLeast(0f)
-            val outline = shape.createOutline(
+            val grow = expand.toPx()
+            val w = (size.width - inset * 2f + grow * 2f).coerceAtLeast(0f)
+            val h = (size.height - inset * 2f + grow * 2f).coerceAtLeast(0f)
+            // 外扩时圆角按比例放大一点，避免亮片变宽后四角显得更尖
+            val shapeEx = RoundedCornerShape(radius + expand)
+            val outline = shapeEx.createOutline(
                 androidx.compose.ui.geometry.Size(w, h), layoutDirection, this,
             )
             val path = Path().apply {
                 addOutline(outline)
-                translate(androidx.compose.ui.geometry.Offset(inset, inset))
+                translate(androidx.compose.ui.geometry.Offset(inset - grow, inset - grow))
             }
             onDrawBehind { drawPath(path, fill.copy(alpha = fill.alpha * level)) }
         }

@@ -51,7 +51,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -114,6 +114,7 @@ import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -162,8 +163,6 @@ fun NetworkScreen(navController: NavHostController) {
     // 回收站 / 保险箱统一为 LazyVerticalGrid(columns = listRowColumns())，平板上分 2~3 列，
     // 不再单列铺满。LazyGridState 同样提供 firstVisibleItemIndex / firstVisibleItemScrollOffset
     // 与 scrollToItem，下面的排序快照与回滚逻辑不用改。
-    val networkGridState = rememberLazyGridState()
-    val networkListState = rememberLazyGridState()
     var sortScrollSnapshotNetwork by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var refreshing by remember { mutableStateOf(false) }
 
@@ -293,6 +292,9 @@ fun NetworkScreen(navController: NavHostController) {
         }
         base.sortedWith(if (ascending) comparator else comparator.reversed())
     }
+    val filteredKeys = remember(filtered) { filtered.map { it.id.toString() } }
+    val networkGridState = rememberRestoredGridState(filteredKeys, filteredKeys.isNotEmpty())
+    val networkListState = rememberRestoredGridState(filteredKeys, filteredKeys.isNotEmpty())
 
     LaunchedEffect(Unit) { reload() }
 
@@ -324,7 +326,7 @@ fun NetworkScreen(navController: NavHostController) {
                     backLabel = "退出选择",
                     actions = {
                         val allSelected = servers.isNotEmpty() && selectedServers.size == servers.size
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             if (allSelected) selection.clear()
                             else selection.replaceAll(servers.map { it.id.toString() })
                         }) {
@@ -348,10 +350,10 @@ fun NetworkScreen(navController: NavHostController) {
                         // 没有共享位置时搜索/排序都没有对象，右上角只留返回键。
                         // 用全量 servers 而不是 filtered：搜索没命中时按钮必须还在，否则关不掉搜索。
                         if (servers.isNotEmpty()) {
-                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                            GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                                 Icon(Icons.Rounded.Search, contentDescription = "搜索")
                             }
-                            IconButton(onClick = {
+                            GlassIconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending)
                                 sortScrollSnapshotNetwork = if (gridMode)
                                     networkGridState.firstVisibleItemIndex to networkGridState.firstVisibleItemScrollOffset
@@ -392,7 +394,7 @@ fun NetworkScreen(navController: NavHostController) {
                             pendingDelete = selectedServers.toList()
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                 )
             }
         },
@@ -426,7 +428,7 @@ fun NetworkScreen(navController: NavHostController) {
                     state = networkGridState,
                     columns = adaptiveMediaGridCells(),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 96.dp),
+                    contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -451,7 +453,7 @@ fun NetworkScreen(navController: NavHostController) {
                     state = networkListState,
                     columns = listRowColumns(),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 96.dp),
+                    contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -496,11 +498,11 @@ fun NetworkScreen(navController: NavHostController) {
         ConfirmDialog(
             title = if (targets.size == 1) "删除共享" else "删除共享位置",
             message = if (targets.size == 1) {
-                "确定删除「${targets.first().name}」吗？已加入播放列表的条目不受影响。"
+                "是否删除「${targets.first().name}」？已加入播放列表的条目不受影响。"
             } else {
-                "选中的 ${targets.size} 个共享位置将被删除。已加入播放列表的条目不受影响。"
+                "是否删除选中的 ${targets.size} 个共享位置？已加入播放列表的条目不受影响。"
             },
-            confirmText = "删除",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 scope.launchUi {
@@ -858,7 +860,7 @@ private fun ServerEditSheet(
     // 打开面板不标红、按钮也不置灰；点了测试/保存发现地址为空才走顶部圆角提示卡片
     // （复用全站 Notice）+ 标红该框。面板是应用内浮层，根部 Notice 会盖在面板上方。
     val scope = rememberCoroutineScope()
-    // 旧坏数据兜底：host 里若混入共享目录（例如历史修复后的 192.168.31.19 + share 2:1445），
+    // 旧坏数据兜底：host 里若混入共享目录（例如历史修复后的 192.168.1.19 + share 2:1445），
     // 打开编辑时按 SmbInput 重新规整，避免再次保存把错位值落回去。
     val normalizedInitial = remember(initial) {
         if (initial == null) null else {
@@ -887,6 +889,7 @@ private fun ServerEditSheet(
         }
     }
     var name by remember { mutableStateOf(normalizedInitial?.name.orEmpty()) }
+    var nameError by remember { mutableStateOf(false) }
     var host by remember { mutableStateOf(normalizedInitial?.host.orEmpty()) }
     var submitAttempted by remember { mutableStateOf(false) }
     val hostError = submitAttempted && host.isBlank()
@@ -965,7 +968,7 @@ private fun ServerEditSheet(
                                         // 地址和共享目录都没填，且服务器不允许枚举共享：
                                         // 这一步测试「通过」却进不去，必须直接指出缺共享目录。
                                         shareError = true
-                                        Notice.error("请填写：共享目录（服务器不允许列出共享）")
+                                        Notice.error("请填写：共享文件夹（服务器不允许列出共享）")
                                     }
                                 } else {
                                     Notice.success("连接成功")
@@ -979,8 +982,9 @@ private fun ServerEditSheet(
 
             OutlinedInput(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = { name = it; nameError = false },
                 label = "名称（如：家庭服务器）",
+                isError = nameError,
             )
             OutlinedInput(
                 value = host,
@@ -997,7 +1001,7 @@ private fun ServerEditSheet(
             OutlinedInput(
                 value = share,
                 onValueChange = { share = it; shareError = false },
-                label = "共享目录（留空则列出服务器共享）",
+                label = "共享文件夹（留空则列出服务器共享）",
                 isError = shareError,
                 placeholder = "media",
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
@@ -1041,6 +1045,14 @@ private fun ServerEditSheet(
             // 现在两个都用 GlassDialogButton、文字都不写 style（跟随弹窗默认），
             // 间距 8dp、右对齐；面板 Column 统一的 12dp 间距正好与 SortLayoutSheet 一致，
             // 不再在密码框和按钮之间额外垫 12dp（那里曾出现 24dp 的大空档）。
+            val draftNow = buildServer(initial, name, host, share, user, password)
+            val unchanged = initial != null && draftNow != null &&
+                draftNow.name == initial.name &&
+                draftNow.host == initial.host &&
+                draftNow.share == initial.share &&
+                draftNow.username == initial.username &&
+                draftNow.password == initial.password &&
+                draftNow.domain == initial.domain
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 GlassDialogButton(onClick = runTest, enabled = !saving) {
                     Text(if (testing) "测试中…" else "测试")
@@ -1053,11 +1065,16 @@ private fun ServerEditSheet(
                             submitAttempted = true
                             Notice.error("请填写：服务器地址")
                         } else if (!saving) {
-                            // 地址与共享目录都没填时，保存前必须先确认服务器真能列出共享；
-                            // 否则会出现「保存成功、点进去却提示不允许列出共享」。
-                            if (draft.share.isBlank()) {
-                                saving = true
-                                scope.launchUi {
+                            scope.launchUi {
+                                if (Graph.servers.nameTaken(draft.name, draft.id)) {
+                                    nameError = true
+                                    Notice.error("已存在同名 SMB 名称")
+                                    return@launchUi
+                                }
+                                // 地址与共享目录都没填时，保存前必须先确认服务器真能列出共享；
+                                // 否则会出现「保存成功、点进去却提示不允许列出共享」。
+                                if (draft.share.isBlank()) {
+                                    saving = true
                                     val result = SmbClient.test(draft)
                                     saving = false
                                     val probe = result.getOrNull()
@@ -1067,7 +1084,7 @@ private fun ServerEditSheet(
                                         Notice.error(SmbErrors.describe(failure))
                                     } else if (probe == null || probe.hint != null || probe.shares.isEmpty()) {
                                         shareError = true
-                                        Notice.error("请填写：共享目录（服务器不允许列出共享）")
+                                        Notice.error("请填写：共享文件夹（服务器不允许列出共享）")
                                     } else {
                                         shareError = false
                                         SmbClient.invalidate(draft.id)
@@ -1075,9 +1092,7 @@ private fun ServerEditSheet(
                                         Notice.success(if (initial == null) "已添加共享" else "已保存修改")
                                         onSaved()
                                     }
-                                }
-                            } else {
-                                scope.launchUi {
+                                } else {
                                     SmbClient.invalidate(draft.id)
                                     Graph.servers.upsert(draft)
                                     Notice.success(if (initial == null) "已添加共享" else "已保存修改")
@@ -1088,7 +1103,7 @@ private fun ServerEditSheet(
                     },
                     // 主操作在**最右**且用强调色，与「确定」同一位置、同一语气
                     tone = GlassButtonTone.Accent,
-                    enabled = !saving && !testing,
+                    enabled = !saving && !testing && !unchanged,
                 ) { Text(if (saving) "保存中…" else "保存") }
             }
         }

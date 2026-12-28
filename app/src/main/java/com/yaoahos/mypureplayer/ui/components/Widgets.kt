@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Movie
@@ -37,7 +38,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -199,6 +200,24 @@ fun VideoThumb(
             } else Thumbnails.memoryCached(item))?.let { BitmapHolder(it) }
         )
     }
+    // 选择页（allowGenerate=false）与列表页共用同一份磁盘缓存：列表里已经出过的图
+    // 存在 cache/thumbs 的磁盘目录里，memoryCached 只查内存 LRU。选择页原先只用
+    // 内存结果，LRU 淘汰或冷启动后全部退回占位图标，必须「去播放/看一遍」才回来。
+    // 这里补一次只读磁盘（cached() 不抽帧、不联网），命中就解出来显示，不阻塞组合。
+    if (!allowGenerate) {
+        LaunchedEffect(item.id, item.dateModified, item.sizeBytes, vaultStoredName, server?.id) {
+            if (bitmap != null) return@LaunchedEffect
+            val app = context.applicationContext
+            val disk = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (vaultStoredName != null) Thumbnails.vaultThumb(app, vaultStoredName)
+                else runCatching { Thumbnails.cached(app, item) }.getOrNull()
+                    // 隐藏 / .nomedia 视频的缓存可能在关闭开关或保存扫描范围后被清掉，
+                    // 选择页只读缓存就拿不到图；按真实路径补一次系统缩略图，不抽帧。
+                    ?: runCatching { Thumbnails.systemThumb(app, item) }.getOrNull()
+            }
+            if (disk != null) bitmap = BitmapHolder(disk)
+        }
+    }
     // 上一次见到的 epoch，用来判断「这次是不是真的换了图」（与 bitmap 分开记，
     // 不参与 remember，所以不会因为重建而丢）
     var lastEpoch by remember(item.id) { mutableStateOf(thumbEpoch) }
@@ -212,11 +231,6 @@ fun VideoThumb(
         // 把已经在内存里的图白白重解码一遍。
         val epochChanged = lastEpoch != thumbEpoch
         lastEpoch = thumbEpoch
-        android.util.Log.w(
-            "MPPcard",
-            "进入 id=${item.id} name=${item.fileName.take(28)} bitmapNull=${bitmap == null} " +
-                "epochChanged=$epochChanged serverId=${server?.id} epoch=$thumbEpoch",
-        )
         if (bitmap == null || epochChanged) {
             val loaded = (vaultStoredName?.let { Thumbnails.vaultThumb(context, it) }
                 ?: Thumbnails.load(context, item, server))?.let { BitmapHolder(it) }
@@ -427,6 +441,15 @@ internal fun Modifier.roundedBrush(
  */
 object PageMetrics {
     val HPad = 16.dp
+    /** 顶栏与列表第一行之间的统一留白（全站内容页/选择页同一档） */
+    val ContentTopGap = 8.dp
+    /**
+     * 列表最后一行与内容区底部的统一留白。
+     * 所有列表/浏览页的 Scaffold 统一 contentWindowInsets = 0（顶部由 PageTopBar
+     * 自己处理状态栏、底部由各页自己的底栏处理），因此同一档 28dp 即为统一底距，
+     * 本地文件夹内部与网络文件夹内部完全一致。
+     */
+    val ContentBottomGap = 28.dp
     val CardRadius = 20.dp
     val ThumbRadius = 12.dp
     val IconTileRadius = 14.dp
@@ -507,8 +530,9 @@ class ListSelection {
 }
 
 /**
- * 多选选中角标：用主题色实心对勾放在缩略图右上角。
- * 默认不绘制，所以其它页面的卡片不受影响。
+ * 多选选中角标：半透明深色圆底 + 白色实心对勾，放缩略图右上角。
+ * 原 CheckCircle 的对勾是镂空的，会漏出缩略图底色，亮画面上几乎看不清；
+ * 换成实心白色对勾后，无论底色明暗都一眼可辨。
  */
 @Composable
 fun SelectionBadge(
@@ -516,12 +540,22 @@ fun SelectionBadge(
     modifier: Modifier = Modifier,
 ) {
     if (!selected) return
-    Icon(
-        Icons.Rounded.CheckCircle,
-        contentDescription = "已选择",
-        tint = com.yaoahos.mypureplayer.ui.components.appGlass().accent,
-        modifier = modifier.size(20.dp),
-    )
+    Box(
+        // 20 → 18dp：与「新」角标（labelSmall + 上下 1dp，实测约 18dp 高）同高
+        //（2026-12-28 用户要求「圆形对勾稍微调小一点，和新字标识差不多大小」）。
+        modifier
+            .size(18.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Rounded.Check,
+            contentDescription = "已选择",
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(12.dp),
+        )
+    }
 }
 
 /**
@@ -750,7 +784,9 @@ fun SectionLabel(
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = if (compact) 4.dp else 6.dp),
+            // 顶部不留额外间距：首个分类标题到顶栏 = ContentTopGap(8)，
+            // 与文件夹/视频卡片直接到顶栏的距离一致；下方仍留 6dp 与卡片分隔。
+            .padding(start = 4.dp, end = 4.dp, top = 0.dp, bottom = if (compact) 4.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -877,7 +913,7 @@ fun listRowColumns(): GridCells {
  */
 @Composable
 fun PasswordEye(visible: Boolean, onToggle: () -> Unit) {
-    IconButton(onClick = onToggle) {
+    GlassIconButton(onClick = onToggle) {
         Icon(
             imageVector = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
             contentDescription = if (visible) "隐藏密码" else "显示密码",
@@ -1782,7 +1818,7 @@ fun SearchField(
             //   · 输入框为空 → 点一下才退出搜索
             // 两个动作都用 Close 图标，但语义与提示不同，用户按「有没有字」直觉就能猜对。
             val hasText = query.isNotEmpty()
-            IconButton(
+            GlassIconButton(
                 onClick = {
                     if (hasText) {
                         onQueryChange("")

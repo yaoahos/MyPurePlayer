@@ -548,7 +548,7 @@ fun BackupScreen(navController: NavHostController) {
                     GlassTextField(
                         value = davFolder,
                         onValueChange = { davFolder = it },
-                        label = "目录",
+                        label = "文件夹",
                         placeholder = ConfigBackup.DEFAULT_FOLDER,
                         modifier = Modifier.weight(1f),
                     )
@@ -857,10 +857,10 @@ fun BackupScreen(navController: NavHostController) {
     pending?.let { payload ->
         ConfirmDialog(
             title = "恢复配置",
-            message = "将用备份覆盖外观、播放选项、排序（含各层级的排列与排序）、SMB 共享、串流地址、" +
-                "观看历史、正在播放队列与自建播放列表。回收站与保险箱不受影响。\n\n" +
+            message = "是否用备份覆盖外观、播放选项、排序（含各层级的排列与排序）、SMB 共享、串流地址、" +
+                "观看历史、正在播放队列与自建播放列表？回收站与保险箱不受影响。\n\n" +
                 "密码不在备份中，需要时重新填写。",
-            confirmText = "恢复",
+            confirmText = "确定",
             onConfirm = {
                 pending = null
                 scope.launch {

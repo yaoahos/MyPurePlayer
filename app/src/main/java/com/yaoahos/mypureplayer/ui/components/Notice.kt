@@ -78,6 +78,29 @@ object Notice {
     val message: StateFlow<NoticeMessage?> = _message.asStateFlow()
 
     /**
+     * 同一条消息只交给一个 NoticeHost 渲染。
+     *
+     * 独立窗口 AlertDialog 内会另挂一个 NoticeHost（根部 NoticeOverlay 会被它盖住），
+     * 两个宿主若各自订阅同一条消息，用户就会看到两条一模一样的顶部提示。
+     * 由宿主按优先级认领：弹窗内 priority=1、根部 priority=0，
+     * 高优先级宿主后组合时抢占，低优先级宿主自动隐藏。
+     */
+    data class RenderOwner(val messageId: Long, val hostId: Long, val priority: Int)
+
+    private val _owner = MutableStateFlow<RenderOwner?>(null)
+    val owner: StateFlow<RenderOwner?> = _owner.asStateFlow()
+    private val hostSeq = AtomicLong(0L)
+    fun nextHostId(): Long = hostSeq.incrementAndGet()
+
+    @Synchronized
+    fun claim(messageId: Long, hostId: Long, priority: Int): Boolean {
+        val cur = _owner.value
+        if (cur != null && cur.messageId == messageId && cur.priority > priority) return false
+        _owner.value = RenderOwner(messageId, hostId, priority)
+        return true
+    }
+
+    /**
      * 显式语气，不再靠中文文案关键词猜测（换语言/改文案都会导致语气错乱）。
      * 调用方用 info/success/warn/error 语义方法，或显式传入 tone。
      */
@@ -97,7 +120,9 @@ object Notice {
         val now = android.os.SystemClock.elapsedRealtime()
         val key = text to tone
         val prev = lastShown.get()
-        if (prev == key && now - lastShownAt.get() < DEDUPE_WINDOW_MS) return
+        // 错误提示窗口收紧：连续在不同表单点出同一句同名错误时，后一次也要看得到
+        val window = if (tone == NoticeTone.ERROR) 400L else DEDUPE_WINDOW_MS
+        if (prev == key && now - lastShownAt.get() < window) return
         lastShown.set(key)
         lastShownAt.set(now)
         _message.value = NoticeMessage(counter.incrementAndGet(), text, tone)
@@ -178,6 +203,7 @@ object Notice {
      */
     fun clear() {
         _message.value = null
+        _owner.value = null
         lastShown.set(null)
         lastShownAt.set(0L)
     }
@@ -229,18 +255,24 @@ private fun NoticeTone.accent(): Color {
  * 阴影也用语义色而不是主题色：卡片底下的光晕和它的内容是一个颜色。
  */
 @Composable
-fun NoticeHost(modifier: Modifier = Modifier) {
+fun NoticeHost(modifier: Modifier = Modifier, priority: Int = 0) {
+    val hostId = remember { Notice.nextHostId() }
     val incoming by Notice.message.collectAsStateWithLifecycle()
+    val owner by Notice.owner.collectAsStateWithLifecycle()
     var shown by remember { mutableStateOf<NoticeMessage?>(null) }
     var visible by remember { mutableStateOf(false) }
 
+    // 高优先级宿主（独立窗口弹窗内）抢占渲染权，根部宿主随即隐藏
     LaunchedEffect(incoming?.id) {
-        if (incoming != null) {
-            shown = incoming
-            visible = true
-        } else {
-            visible = false
+        val msg = incoming ?: return@LaunchedEffect
+        Notice.claim(msg.id, hostId, priority)
+    }
+    LaunchedEffect(owner?.messageId, owner?.hostId, incoming?.id) {
+        val owned = incoming?.takeIf {
+            owner?.messageId == it.id && owner?.hostId == hostId
         }
+        shown = owned
+        visible = owned != null
     }
 
     LaunchedEffect(shown?.id) {

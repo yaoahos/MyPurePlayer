@@ -129,7 +129,7 @@ object WebDavClient {
         403 -> "没有访问权限，请检查 WebDAV 服务的权限设置"
         404 -> "路径不存在，请检查地址与备份文件夹"
         405 -> "服务端不允许该操作"
-        409 -> "父目录不存在，请检查地址与备份文件夹"
+        409 -> "上级文件夹不存在，请检查地址与备份文件夹"
         500, 502, 503, 504 -> "服务端错误，多为存储离线或超时（HTTP $code）"
         in 200..299 -> fallback
         else -> "$fallback（HTTP $code）"
@@ -147,7 +147,7 @@ object WebDavClient {
                 .apply { isNamespaceAware = true }
                 .newDocumentBuilder()
                 .parse(xml.byteInputStream(Charsets.UTF_8))
-        }.getOrElse { throw IllegalStateException("云端返回的目录列表无法解析") }
+        }.getOrElse { throw IllegalStateException("云端返回的文件夹列表无法解析") }
 
         val nodes = doc.getElementsByTagNameNS("DAV:", "response")
         val out = mutableListOf<Entry>()

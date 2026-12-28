@@ -89,18 +89,91 @@ object Formats {
     }
 
     /**
+     * 把 `file://` 地址还原成真实文件路径（2026-12-28）。
+     *
+     * 不用 `Uri.parse(uri).path`：Android 的 Uri 会把 `#` 当 fragment 起点、
+     * `?` 当 query 起点，而两个字符合法出现在字幕/视频文件名里（如
+     * `[字幕组] 剧名 #01.chs.srt`、`A?B.srt`）。用 Uri.parse 会截掉后缀，
+     * 得到别的（或根本不存在的）路径，表现为「选了字幕却挂不上 / 找不到文件」。
+     * 这里手工剥掉 `file://`（允许 `file:/` 简写），只解 %xx 百分号转义。
+     * 传入非 file:// 的绝对路径时原样返回；其它 scheme 返回 null。
+     *
+     * 不依赖 `android.net.Uri`（纯 JVM 可测）：`%XX` 逐字节解码，无效转义保留原样。
+     */
+    fun fileUriToPath(uri: String): String? {
+        if (uri.startsWith("/")) return uri
+        val head = "file://"
+        if (!uri.startsWith(head, ignoreCase = true)) return null
+        var rest = uri.substring(head.length)
+        // 允许 file://localhost/... 与 file:///... 两种写法
+        if (rest.startsWith("localhost/", ignoreCase = true)) rest = rest.substring("localhost".length)
+        if (rest.indexOf('%') < 0) return rest
+        // 手写百分号解码：URLDecoder 会把 '+' 当空格（文件名里的 + 是字面量），
+        // 这里只把合法 %XX 解成字节，其余原样保留。
+        val bytes = java.io.ByteArrayOutputStream(rest.length)
+        var i = 0
+        while (i < rest.length) {
+            val c = rest[i]
+            if (c == '%' && i + 2 < rest.length) {
+                val v = rest.substring(i + 1, i + 3).toIntOrNull(16)
+                if (v != null) {
+                    bytes.write(v)
+                    i += 3
+                    continue
+                }
+            }
+            // 非 %XX：按 UTF-8 原样写入（逐字符，代理对也能正确编码）
+            val cp = rest.codePointAt(i)
+            val chars = String(Character.toChars(cp)).toByteArray(Charsets.UTF_8)
+            bytes.write(chars)
+            i += Character.charCount(cp)
+        }
+        return String(bytes.toByteArray(), Charsets.UTF_8)
+    }
+
+    /**
      * 是否是同一部影片的字幕。
      *
      * 判定放宽为「从第一个字符开始的前缀匹配」：视频 `abcd.mp4` 与字幕
      * `abcd123.srt` / `abcd.chs.srt` / `abcd_2.srt` 都算同名，而 `aabcd123.srt`
      * 因为首字符就对不上，不算。以前要求「片名 + 分隔符」才算，导致
      * `abcd123.srt` 这类「片名直接接序号」的字幕在列表里根本不出现。
+     *
+     * 2026-12-28 补：文件名里的 `[]`、`#`、`～`/`~` 等符号不影响匹配 —— 这里只做
+     * 前缀比较、不做任何转义；另有「首部方括号组」与「字幕带方括号组」的宽松兜底
+     * （`[字幕组] 剧名.mkv` ↔ `剧名.chs.srt`、`剧名.mkv` ↔ `[字幕组] 剧名.srt`）。
      */
     fun matchesVideo(videoName: String, subtitleName: String): Boolean {
         val v = stripExtension(videoName).lowercase(Locale.ROOT)
         val s = stripExtension(subtitleName).lowercase(Locale.ROOT)
         if (v.isEmpty()) return false
-        return s.startsWith(v)
+        if (s.startsWith(v)) return true
+        // 宽松兜底：去掉「开头的方括号组」（字幕组/发布组标签）后再比前缀
+        val vCore = stripLeadingBracketGroups(v).trim()
+        val sCore = stripLeadingBracketGroups(s).trim()
+        if (vCore.isNotEmpty() && sCore.startsWith(vCore)) return true
+        return false
+    }
+
+    /** 去掉文件名开头连续的 `[...]` / `（...）` 组（含内部空格），如 `[字幕组] 剧名` → `剧名` */
+    private fun stripLeadingBracketGroups(name: String): String {
+        var t = name
+        while (true) {
+            if (t.startsWith("[")) {
+                val end = t.indexOf(']')
+                if (end <= 0) break
+                t = t.substring(end + 1).trimStart(' ', '-', '_', '.')
+                continue
+            }
+            if (t.startsWith("（")) {
+                val end = t.indexOf('）')
+                if (end <= 0) break
+                t = t.substring(end + 1).trimStart(' ', '-', '_', '.')
+                continue
+            }
+            break
+        }
+        return t
     }
 
     /**

@@ -27,7 +27,7 @@ object FfmpegFrame {
      * 足够跨过片头雾景/黑场找到正片画面；间隔再小会让每个候选都多解一帧、
      * 反而减少候选总数。
      */
-    private const val SAMPLE_STRIDE = 24
+    private const val SAMPLE_STRIDE = 12
 
     /**
      * 最多读多少个包。
@@ -38,8 +38,17 @@ object FfmpegFrame {
      */
     private const val MAX_PACKETS = 800
 
-    /** 自动路径的时间门限：优先列表流畅（用户定调「以速度为主」） */
-    private const val BUDGET_MS_AUTO = 8_000
+    /**
+     * 自动路径的时间门限：优先列表流畅（用户定调「以速度为主」）。
+     *
+     * 8 → 5 秒（2026-12-28 真机）：4K 重片源首轮抽帧总预算只有 10 秒，切片段
+     * 就要 3~4 秒，8 秒的 ffmpeg 预算必然把它顶穿 —— 日志里 S04E08 就是
+     * 「ffmpeg 无画面 9347ms」紧接着「抽帧超时，中断执行线程」。判废帧通常
+     * 在头 2~3 个候选内就能看出（半黑/撕裂/纯色都是持续几秒的），5 秒够扫
+     * 20~30 个候选；真正能出图的片段首帧（或第 2~3 帧）就达标收工，
+     * 实测 4K x265 只需 1.2~1.5 秒。
+     */
+    private const val BUDGET_MS_AUTO = 5_000
 
     /**
      * 手动重置的 ffmpeg 时间门限。
@@ -133,9 +142,14 @@ object FfmpegFrame {
             //   手动：20s / 间隔 12  → 用户主动等，换更好的画面
             val stride = if (thorough) STRIDE_THOROUGH else SAMPLE_STRIDE
             val budgetMs = if (thorough) BUDGET_MS_THOROUGH else BUDGET_MS_AUTO
+            // 达标早停门槛（与 Kotlin 侧 GOOD_ENOUGH_SCORE 同口径）：片段起点就是
+            // Cues 命中的正片关键帧，首帧打分达标即可直接返回，不再把整段 GOP 的
+            // 几百帧全部解完再挑最优（原先 1080p x265 单张解码 3.5 秒）。首帧是
+            // 黑场/纯色（打分为负）时继续往后找，不影响健壮性。手动重置要求更高一点。
+            val earlyStopScore = if (thorough) 1200 else 600
             val pixels = IntArray(dstW * dstH)
             val ret = nativeGrabBest(
-                file.absolutePath, pixels, dstW, dstH, stride, maxPackets, budgetMs,
+                file.absolutePath, pixels, dstW, dstH, stride, maxPackets, budgetMs, earlyStopScore,
             )
             if (ret != 0) {
                 Log.w(TAG, "软解失败 code=$ret ${file.name}")
@@ -151,6 +165,34 @@ object FfmpegFrame {
         }
     }
 
+    /**
+     * 挑帧时给 native 回调的判帧函数：用与落盘/展示完全同一套 [Thumbnails.judgeFrame]。
+     *
+     * 背景（2026-12-28 真机）：native 的 `scoreFrame` 只看亮度方差与局部对比度，
+     * Kotlin 的 `frameScore` 还额外拦截撕裂帧、半黑帧、字幕黑图、白闪等。
+     * 两套标准打架时会出现：native 认为候选达标提前收工，Kotlin 拿到图却判无画面，
+     * 整段白白解完、还要换档重抽，用户看到的就是「出图慢、还会卡住」。
+     * 现在 native 每出一个候选帧就回调这里，Kotlin 判废的帧 native 直接丢掉继续找。
+     *
+     * 复用线程内的同一张 Bitmap（`setPixels` 覆写像素，不再每次分配 1MB），
+     * 校验本身异常时放行 —— 宁可出图，不能因为校验器坏了导致一张都出不来。
+     */
+    @JvmStatic
+    fun acceptArgb(pixels: IntArray, w: Int, h: Int): Boolean {
+        return runCatching {
+            var bmp = judgeBitmap.get()
+            if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
+                runCatching { bmp?.recycle() }
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                judgeBitmap.set(bmp)
+            }
+            bmp.setPixels(pixels, 0, w, 0, 0, w, h)
+            Thumbnails.judgeFrame(bmp) >= 0
+        }.getOrDefault(true)
+    }
+
+    private val judgeBitmap = ThreadLocal<Bitmap>()
+
     // 符号名是 `FfmpegFrame_xxx`（不是 `FfmpegFrame_00024Companion_xxx`）：
     // object 里的 external fun 在字节码层面挂在类本身，不挂 Companion。
     // 写错会抛 UnsatisfiedLinkError，且很容易被 runCatching 静默吞掉。
@@ -164,5 +206,6 @@ object FfmpegFrame {
         sampleStride: Int,
         maxPackets: Int,
         budgetMs: Int,
+        earlyStopScore: Int,
     ): Int
 }

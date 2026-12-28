@@ -11,8 +11,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.yaoahos.mypureplayer.ui.components.collectPressedWithTap
 import androidx.compose.foundation.horizontalScroll
@@ -21,11 +19,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -61,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -261,8 +260,6 @@ fun PlayerSidePanel(
             // 竖屏本来就只有一屏宽，留出一条画面缝隙，让人知道这是浮层而不是新页面
             (maxWidth * 0.90f).coerceIn(280.dp, 560.dp)
         }
-        val shape = RoundedCornerShape(26.dp)
-
         AnimatedVisibility(
             visible = visible,
             enter = fadeIn(tween(180)),
@@ -298,6 +295,12 @@ fun PlayerSidePanel(
                 Modifier
                     .width(sideWidth)
                     .fillMaxHeight()
+                    // 圆角裁剪合并进同一个图层：内容（选中行底色、滚动列表）超出面板高度或贴到
+                    // 左侧圆角时必须被裁在圆角内，否则左上/左下会露出方角，滚动时还会越出边界。
+                    .graphicsLayer {
+                        shape = panelShape
+                        clip = true
+                    }
                     // 面板自己吃掉落在它身上的点击。遮罩层的 clickable 就在下一层，
                     // 面板不消费的话，点面板里的空白（标题旁、行与行之间、可滚动内容的间隙）
                     // 会一路穿到遮罩上，把面板直接关掉 —— 手感是"点一下面板就没了"。
@@ -311,7 +314,8 @@ fun PlayerSidePanel(
                         indication = null,
                     ) { /* 吞掉空白点击，不关闭面板 */ }
                     .background(glass.panelBrush, panelShape)
-                    .background(glass.panelSheen)
+                    // 斜向高光同样按圆角裁：不带 shape 时它铺满矩形，圆角外侧露出一块半透明直角
+                    .background(glass.panelSheen, panelShape)
                     // 顶亮底暗的一圈高光边：玻璃边缘反光的观感，比单色描边更像一层材质
                     .border(
                         1.dp,
@@ -379,10 +383,20 @@ fun PlayerPopupCard(
                 Modifier
                     .width(width)
                     .fillMaxHeight()
-                    // 同侧栏：面板自己吃掉点击，否则点面板里的空白会穿到遮罩上直接关掉面板
-                    .pointerInput(Unit) { detectTapGestures { } }
+                    // 圆角裁剪（同侧栏）：内容超长滚动时裁在圆角内
+                    .graphicsLayer {
+                        shape = panelShape
+                        clip = true
+                    }
+                    // 同侧栏：面板自己吃掉点击，否则点面板里的空白会穿到遮罩上直接关掉面板。
+                    // 用 clickable 而不是 pointerInput + detectTapGestures：后者一上来就把
+                    // down 事件消费掉，面板里的行要全靠子项先抢到事件，稳不住（见 PlayerSidePanel 注释）。
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白点击，不关闭面板 */ }
                     .background(glass.panelBrush, panelShape)
-                    .background(glass.panelSheen)
+                    .background(glass.panelSheen, panelShape)
                     .border(
                         1.dp,
                         Brush.verticalGradient(listOf(glass.edgeTop, glass.edgeBottom)),
@@ -546,7 +560,9 @@ fun GlassPanelHeader(
                     top = if (compact) 6.dp else 14.dp,
                     bottom = if (compact) 6.dp else 10.dp,
                 ),
-            verticalAlignment = Alignment.CenterVertically,
+            // 顶部对齐：标题首行与右侧 48dp 图标按钮（投屏刷新 / 面包屑返回等）中心对齐，
+            // 有副标题时图标不会被副标题拖下去，与全站 PageTopBar 同一套对齐规则。
+            verticalAlignment = Alignment.Top,
         ) {
             if (onBack != null) {
                 GlassIconButton(onClick = onBack, fillOverride = PlayerPressFill) {
@@ -557,7 +573,13 @@ fun GlassPanelHeader(
                     )
                 }
             }
-            Column(Modifier.weight(1f)) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    // 图标按钮 48dp 中心在 24dp，titleMedium 行高 24dp → 上内边距 12dp，
+                    // 让标题行中线与图标中线重合，副标题自然落在下方。
+                    .padding(top = 12.dp),
+            ) {
                 Text(
                     title,
                     style = MaterialTheme.typography.titleMedium,
@@ -617,7 +639,9 @@ fun PickerBreadcrumb(
         modifier
             .fillMaxWidth()
             .horizontalScroll(scroll)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            // 每级已是 48dp 触控高，上下再留 8dp 会把整条面包屑撑高一大截，
+            // 收成 2dp 只留呼吸量，标题到列表之间不再多出一段空档。
+            .padding(horizontal = 12.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         crumbs.forEachIndexed { index, crumb ->
@@ -630,24 +654,32 @@ fun PickerBreadcrumb(
                 )
             }
             val last = index == crumbs.lastIndex
-            Text(
-                crumb.label,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (last) glass.onGlass else glass.accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            // 触控目标补到 48dp 高：面包屑文字只有十几 dp 高，原先只有文字+2dp 内边距，
+            // 点「这一段空白」没反应，必须正好点到字上。用 Box 让文字在 48dp 内垂直居中。
+            Box(
                 modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
                     .then(
-                        if (crumb.clickable && !last) {
+                        // 只要有面包屑就一律可点（含当前级，点击即回到该级，不显示为不可点）
+                        if (crumb.clickable) {
                             Modifier.glassPressable(
-                                radius = 6.dp,
+                                radius = 8.dp,
                                 role = Role.Button,
                                 fillOverride = PlayerPressFill,
                             ) { onNavigate(crumb.path) }
                         } else Modifier.clip(RoundedCornerShape(6.dp)),
                     )
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            )
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    crumb.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (last) glass.onGlass else glass.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -671,7 +703,6 @@ fun PlayerPickerPanel(
     val glass = rememberPlayerGlassColors()
     val configuration = LocalConfiguration.current
     val landscape = configuration.screenWidthDp > configuration.screenHeightDp
-    val shape = RoundedCornerShape(26.dp)
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
 
@@ -706,8 +737,19 @@ fun PlayerPickerPanel(
                 Modifier
                     .width(sideWidth)
                     .fillMaxHeight()
+                    // 圆角裁剪（同侧栏）：列表滚动时裁在圆角内
+                    .graphicsLayer {
+                        shape = panelShape
+                        clip = true
+                    }
+                    // 面板自己吃掉落在它身上的点击（同侧栏）：目录选择器的遮罩也在下一层，
+                    // 不消费的话点面板空白（面包屑旁、列表间隙）会穿到遮罩直接把浮层关掉。
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白点击，不关闭面板 */ }
                     .background(glass.panelBrush, panelShape)
-                    .background(glass.panelSheen)
+                    .background(glass.panelSheen, panelShape)
                     .border(
                         1.dp,
                         Brush.verticalGradient(listOf(glass.edgeTop, glass.edgeBottom)),
@@ -721,6 +763,8 @@ fun PlayerPickerPanel(
                     Column(
                         Modifier
                             .fillMaxWidth()
+                            // 浮层形态下与应用同一窗口（沉浸式系统栏隐藏），inset 恒为 0；
+                            // 退回独立 Dialog 窗口时系统栏可见，这里才需要让开状态栏。
                             .statusBarsPadding()
                             .padding(top = 4.dp),
                     ) {
@@ -734,9 +778,12 @@ fun PlayerPickerPanel(
                     if (breadcrumb != null) {
                         Column(Modifier.fillMaxWidth()) {
                             breadcrumb()
+                            // 与 GlassPanelHeader 底部分隔线同款：左右同样收 inset，
+                            // 不再出现「上面一条左右留空、下面一条铺满」的样式差。
                             Box(
                                 Modifier
                                     .fillMaxWidth()
+                                    .padding(horizontal = 12.dp)
                                     .height(1.dp)
                                     .background(glass.divider),
                             )

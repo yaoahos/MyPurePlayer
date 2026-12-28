@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,12 +19,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,7 +48,6 @@ import com.yaoahos.mypureplayer.data.SmbEntry
 import com.yaoahos.mypureplayer.data.SmbErrors
 import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.playback.Playback
-import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
 import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.glassPressable
@@ -121,14 +121,10 @@ fun NetworkSubtitlePickerDialog(
         loading = false
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        // 宽度由我们自己控制：横屏要能一次看到更多文件名，竖屏也不该被默认宽度挤成一条
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
+    // 有应用内浮层就画在同一窗口：独立 Dialog 窗口会把播放页隐藏的系统栏重新露出来，
+    // 面板里 statusBarsPadding() 取到状态栏高度，标题上方就空出「状态栏 + 18dp」。
+    val host = com.yaoahos.mypureplayer.ui.components.LocalAppOverlayHost.current
+    val panel: @Composable () -> Unit = {
         PlayerPickerPanel(
             onDismiss = onDismiss,
             title = "选择网络字幕",
@@ -140,11 +136,17 @@ fun NetworkSubtitlePickerDialog(
             },
             actions = {
                 val glass = playerGlass()
-                IconButton(onClick = { path = srv?.rootPath ?: "smb:///" }) {
-                    Icon(Icons.Rounded.Home, contentDescription = "回到共享根目录", tint = glass.onGlass)
-                }
-                IconButton(onClick = { reloadKey++ }) {
+                GlassIconButton(
+                    onClick = { reloadKey++ },
+                    fillOverride = PlayerPressFill,
+                ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = glass.onGlass)
+                }
+                GlassIconButton(
+                    onClick = { path = srv?.rootPath ?: "smb:///" },
+                    fillOverride = PlayerPressFill,
+                ) {
+                    Icon(Icons.Outlined.Home, contentDescription = "回到共享根目录", tint = glass.onGlass)
                 }
             },
             breadcrumb = {
@@ -166,7 +168,7 @@ fun NetworkSubtitlePickerDialog(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        "无法打开这个目录",
+                        "无法打开这个文件夹",
                         style = MaterialTheme.typography.bodyMedium,
                         color = glass.onGlass,
                     )
@@ -177,7 +179,16 @@ fun NetworkSubtitlePickerDialog(
                         color = glass.onGlassSecondary,
                     )
                     Spacer(Modifier.height(10.dp))
-                    androidx.compose.material3.TextButton(onClick = { reloadKey++ }) {
+                    Box(
+                        Modifier
+                            .defaultMinSize(minHeight = 44.dp)
+                            .glassPressable(
+                                radius = 10.dp,
+                                fillOverride = com.yaoahos.mypureplayer.ui.player.PlayerPressFill,
+                            ) { reloadKey++ }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text("重试", color = glass.accent)
                     }
                 }
@@ -220,7 +231,8 @@ fun NetworkSubtitlePickerDialog(
                                     } else {
                                         Playback.selectSubtitleUrl(entry.url, entry.name)
                                         onDismiss()
-                                        Notice.success("已加载字幕：${entry.name}")
+                                        // 与切软字幕一致：不再在播放界面弹「已加载字幕」，
+                                        // 只在字幕面板里用对应行的选中态表达
                                     }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 11.dp),
@@ -261,6 +273,20 @@ fun NetworkSubtitlePickerDialog(
                     }
                 }
             }
+        }
+    }
+    if (host != null) {
+        com.yaoahos.mypureplayer.ui.components.AppOverlaySlot { panel() }
+    } else {
+        Dialog(
+            onDismissRequest = onDismiss,
+            // 宽度由我们自己控制：横屏要能一次看到更多文件名，竖屏也不该被默认宽度挤成一条
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            panel()
         }
     }
 }

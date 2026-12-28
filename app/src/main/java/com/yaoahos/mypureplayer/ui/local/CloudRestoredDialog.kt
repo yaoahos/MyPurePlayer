@@ -154,9 +154,9 @@ fun CloudRestoredDialog(
     if (confirmClear) {
         ConfirmDialog(
             title = "忽略本次恢复",
-            message = "该标记将被移除，本应用不再提示本次系统相册的恢复。\n\n" +
+            message = "是否忽略本次恢复？该标记将被移除，本应用不再提示本次系统相册的恢复。\n\n" +
                 "文件不受影响。此后若系统相册再次还原该视频，将作为一次新的恢复重新标记。",
-            confirmText = "忽略",
+            confirmText = "确定",
             onConfirm = {
                 // 只摘标记，**不动任何文件**：用户可能就是想留下这份。
                 if (path.isNotBlank()) CloudRestoreMarks.clear(context, path)
@@ -210,7 +210,7 @@ fun CloudRestoredDialog(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "彻底解决：于相册内删除该视频，并关闭系统相册中对应目录的云同步。",
+                    "彻底解决：于相册内删除该视频，并关闭系统相册中对应文件夹的云同步。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

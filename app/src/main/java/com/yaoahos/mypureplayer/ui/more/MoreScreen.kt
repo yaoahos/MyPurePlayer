@@ -60,16 +60,17 @@ fun MoreScreen(navController: NavHostController) {
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 与顶栏拉开距离：卡片紧贴标题会显得挤，也让「更多」这一页没呼吸感
-            Spacer(Modifier.height(10.dp))
+            // 与顶栏拉开距离：与全站列表页首行统一用 ContentTopGap（8dp）
+            Spacer(Modifier.height(com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap))
             // 顶部是「身份 + 用了什么」，**不再是「关于」的入口**。
             // 之前整张卡可点、点开就是关于页，而下面的「关于」行也指向同一页：
             // 两个入口通向同一个页面，用户点哪个都像是「介绍页」，重复且费解。
             TechSummaryCard()
-            Spacer(Modifier.height(10.dp))
+            // 卡片上下同为 8dp：上方是 ContentTopGap，这里是卡片到「设置」的间距
+            Spacer(Modifier.height(8.dp))
 
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MoreRow(
                 icon = Icons.Rounded.Settings,
                 title = "设置",
@@ -106,7 +107,7 @@ fun MoreScreen(navController: NavHostController) {
                 subtitle = "版本、权限说明与开源协议",
                 onClick = { navController.navigateOnce(Routes.ABOUT) },
             )
-
+            }
             Spacer(Modifier.height(16.dp))
         }
     }

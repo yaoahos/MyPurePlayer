@@ -12,6 +12,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
@@ -30,11 +31,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +91,7 @@ import com.yaoahos.mypureplayer.ui.more.HistoryScreen
 import com.yaoahos.mypureplayer.ui.more.MoreScreen
 import com.yaoahos.mypureplayer.ui.more.SettingsScreen
 import com.yaoahos.mypureplayer.ui.more.StorageScreen
+import com.yaoahos.mypureplayer.ui.more.ScanFoldersScreen
 import com.yaoahos.mypureplayer.ui.more.StreamsScreen
 import com.yaoahos.mypureplayer.ui.more.TrashScreen
 import com.yaoahos.mypureplayer.ui.more.VaultScreen
@@ -210,6 +216,9 @@ object Routes {
     const val TRASH = "trash"
     const val VAULT = "vault"
     const val STORAGE = "storage"
+    const val SCAN_FOLDERS_PATTERN = "scanFolders?path={path}"
+
+    fun scanFolders(path: String = ""): String = "scanFolders?path=${encode(path)}"
     const val PLAYLIST_DETAIL = "playlist/{playlistId}"
 
     // targetPlaylist：加入的目标。空串 = 加入「正在播放」队列；否则为该自建列表 id。
@@ -256,6 +265,11 @@ object Routes {
         ""
     }
 }
+
+/** 添加视频到播放列表时的跨层级勾选态，与指定扫描范围一样由根部共享 */
+val LocalAddPlaylistSelection = androidx.compose.runtime.staticCompositionLocalOf<
+    com.yaoahos.mypureplayer.ui.components.ListSelection
+> { error("AddPlaylistSelection 未注入") }
 
 enum class MainTab(
     val route: String,
@@ -337,6 +351,7 @@ fun MainScaffold(
  * **参数只有 `tab` 一个**（枚举，稳定）：路由变化时 AppShell 能被整块跳过。
  * 控制器从 [LocalNavController] 读，不占参数位置 —— 详见该 Local 的注释。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppShell(tab: MainTab, animateTabChange: Boolean) {
     val navController = LocalNavController.current ?: return
@@ -443,12 +458,21 @@ private fun AppShell(tab: MainTab, animateTabChange: Boolean) {
             // **悬浮玻璃长条**：本身收窄居中，看起来浮在背景之上，和弹窗同一种材质。
             // 竖屏手机仍是原来的贴底满宽玻璃条（本就满宽，不触发限宽）。
             val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
+            // 用「忽略可见性」的系统栏 inset：播放页沉浸全屏隐藏系统栏时，底层壳层
+            // 底栏高度不会跟着跳动，退出播放后列表也不会因可用高度变化而位移；
+            // 普通页面读到的仍是真实值（不是历史最大值），不会出现与手势条重叠。
+            // 普通页面会自己处理底部手势条避让；只有底栏页由壳层统一处理，因此这里
+            // 只在底栏页需要把整条抬到导航栏上方，内页不会双重叠加。
+            val bottomBarInset = Modifier.windowInsetsPadding(
+                WindowInsets.systemBarsIgnoringVisibility
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+            )
             if (wide) {
                 Box(
                     Modifier
                         // 自绘行不再吸收系统手势区，这层 padding 把整条抬到手势横条上方，
                         // 且落在玻璃**外面**，不会像之前那样在胶囊内部空出一截。
-                        .navigationBarsPadding()
+                        .then(bottomBarInset)
                         .align(Alignment.CenterHorizontally)
                         // 先限宽再 fillMaxWidth：反了会被撑满整屏，widthIn(max) 收不回来。
                         .widthIn(max = PageMetrics.SheetMaxWidth)
@@ -479,7 +503,7 @@ private fun AppShell(tab: MainTab, animateTabChange: Boolean) {
                         .appGlassBar(com.yaoahos.mypureplayer.ui.components.GlassEdge.TOP)
                         // 自绘紧凑行后，手势区不再由 M3 NavigationBar 内部吸收，
                         // 这里显式补上，避免图标文字压到系统手势条。
-                        .navigationBarsPadding(),
+                        .then(bottomBarInset),
                 ) {
                     MainBottomBar(tab, navController)
                 }
@@ -489,7 +513,7 @@ private fun AppShell(tab: MainTab, animateTabChange: Boolean) {
 }
 
 /** 点击底栏与左右滑动共用同一条导航路径，避免两处行为日后走偏。 */
-private fun navigateToTab(navController: NavHostController, tab: MainTab) {
+internal fun navigateToTab(navController: NavHostController, tab: MainTab) {
     navController.navigateOnce(tab.route) {
         popUpTo(navController.graph.findStartDestination().id) {
             saveState = true
@@ -715,6 +739,24 @@ fun AppRoot() {
     }
     // 整个应用只有一个浮层宿主：同一时刻只会有一个面板/确认框，复用同一个槽位即可
     val overlayHost = remember { AppOverlayHost() }
+    // 指定扫描范围的多级选择态：按层级压栈时所有层级共享同一份勾选
+    val scanSelection = remember { com.yaoahos.mypureplayer.ui.more.ScanSelectionState() }
+    // 添加视频到播放列表的多级选择态：与扫描范围同策略挂在根部，
+    // 下钻进子文件夹、返回上一级都不丢勾选，外层还能显示「部分已选」。
+    val addSelection = remember { com.yaoahos.mypureplayer.ui.components.ListSelection() }
+    // 同一批勾选只在「添加视频到播放列表」这条流程里有效：离开详情/添加页就清掉，
+    // 下次再进不会带着上次的勾选。
+    androidx.compose.runtime.LaunchedEffect(navController) {
+        navController.currentBackStack.collect { stack ->
+            val top = stack.lastOrNull()
+            val route = top?.destination?.route.orEmpty()
+            val inAddFlow = route == Routes.PLAYLIST_DETAIL ||
+                (route.startsWith("smb/") && top?.arguments?.getBoolean("addMode") == true)
+            if (!inAddFlow && addSelection.count > 0) addSelection.clear()
+        }
+    }
+    // 壳层页面的系统栏 inset 快照：只在非播放页时更新，播放页沉浸隐藏/恢复系统栏
+    // 不会改写底层壳层的顶栏与底栏高度，避免返回瞬间列表重新布局导致位置上滑。
     val openPlayerSignal by com.yaoahos.mypureplayer.playback.Playback.openPlayerSignal
         .collectAsStateWithLifecycle()
     val exitPlayerSignal by com.yaoahos.mypureplayer.playback.Playback.exitPlayerSignal
@@ -901,9 +943,11 @@ fun AppRoot() {
     // 把用户当前页面踢走，但信号照样消费，避免下次进播放页被旧值影响。
     androidx.compose.runtime.LaunchedEffect(exitPlayerSignal) {
         if (exitPlayerSignal <= 0) return@LaunchedEffect
+        // 播完自动退出由 PlayerScreen 自己收：它要先抓下最后一帧再 pop，
+        // 与手动返回走同一条「抓帧 → 滑出」路径，避免退出瞬间视频层闪黑。
+        // 这里只负责「当前不在播放页」时的信号消费，避免旧值残留到下次进播放页。
         val shouldPop = route == Routes.PLAYER
-        com.yaoahos.mypureplayer.playback.Playback.consumeExitPlayer()
-        if (shouldPop) navController.popBackStack()
+        if (!shouldPop) com.yaoahos.mypureplayer.playback.Playback.consumeExitPlayer()
     }
 
     // 两层层级（与 MySafePass 同构）：
@@ -935,6 +979,8 @@ fun AppRoot() {
             // 浮层宿主：动作面板 / 确认框都挂到这里，画在同一个窗口里，
             // 不再各自去开一个 Dialog 窗口（开窗那一帧实测 50~65ms）
             LocalAppOverlayHost provides overlayHost,
+            com.yaoahos.mypureplayer.ui.more.LocalScanSelection provides scanSelection,
+            LocalAddPlaylistSelection provides addSelection,
         ) {
             AppShell(tab = tab, animateTabChange = userTabSwitch)
 
@@ -1035,6 +1081,15 @@ private fun AppNavHost() {
         composable(Routes.TRASH) { PageRoot { TrashScreen(navController) } }
         composable(Routes.VAULT) { PageRoot { VaultScreen(navController) } }
         composable(Routes.STORAGE) { PageRoot { StorageScreen(navController) } }
+        composable(
+            route = Routes.SCAN_FOLDERS_PATTERN,
+            arguments = listOf(
+                navArgument("path") { type = NavType.StringType; defaultValue = "" },
+            ),
+        ) { entry ->
+            val path = Routes.decode(entry.arguments?.getString("path").orEmpty())
+            PageRoot { ScanFoldersScreen(navController, path) }
+        }
 
         composable(
             route = Routes.SMB_PATTERN,

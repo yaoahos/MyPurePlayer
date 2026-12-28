@@ -32,7 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -73,6 +73,7 @@ import com.yaoahos.mypureplayer.ui.components.EmptyState
 import com.yaoahos.mypureplayer.ui.components.MediaSectionLabel
 import com.yaoahos.mypureplayer.ui.components.SearchField
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
+import com.yaoahos.mypureplayer.ui.components.selectionCounts
 import com.yaoahos.mypureplayer.ui.components.VideoThumb
 
 /**
@@ -111,13 +112,16 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         // 页面级不透明背景：转场时遮住下面那一页，避免残影
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        // 与 MainScaffold 统一 inset 基准：顶部由 PageTopBar 自己处理状态栏，
+        // 底部由本页底栏处理，不再让 Scaffold 额外扣一次手势条。
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = folderName,
-                subtitle = "${videos.size} 个可选视频",
+                subtitle = selectionCounts(0, shown.size),
                 onBack = { navController.popBackStack() },
                 actions = {
-                    IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                    GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                         Icon(
                             Icons.Rounded.Search,
                             contentDescription = if (searchOpen) "关闭搜索" else "搜索",
@@ -125,7 +129,7 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                             else MaterialTheme.colorScheme.onSurface,
                         )
                     }
-                    IconButton(
+                    GlassIconButton(
                         onClick = {
                             if (allShownSelected) {
                                 selected.removeAll(shown.map { it.id }.toSet())
@@ -156,7 +160,7 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
                     .navigationBarsPadding(),
             ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(16.dp),
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -211,8 +215,8 @@ fun LocalPickerScreen(navController: NavHostController, folderKey: String, targe
             contentPadding = PaddingValues(
                 start = PageMetrics.HPad,
                 end = PageMetrics.HPad,
-                top = 4.dp,
-                bottom = 16.dp,
+                top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
             ),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -375,13 +379,16 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        // 与 MainScaffold 统一 inset 基准：顶部由 PageTopBar 自己处理状态栏，
+        // 底部由本页底栏处理，不再让 Scaffold 额外扣一次手势条。
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = "选择文件夹",
-                subtitle = "${groups.sumOf { it.videos.size }} 个视频可选",
+                subtitle = selectionCounts(shownGroups.size, 0),
                 onBack = { navController.popBackStack() },
                 actions = {
-                    IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                    GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                         Icon(
                             Icons.Rounded.Search,
                             contentDescription = if (searchOpen) "关闭搜索" else "搜索",
@@ -389,7 +396,7 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                             else MaterialTheme.colorScheme.onSurface,
                         )
                     }
-                    IconButton(
+                    GlassIconButton(
                         onClick = {
                             if (allShownSelected) {
                                 selected.removeAll(shownGroups.map { it.key }.toSet())
@@ -416,7 +423,7 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                     .navigationBarsPadding(),
             ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(16.dp),
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -451,8 +458,8 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 4.dp,
-                        bottom = 16.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -479,21 +486,22 @@ fun LocalFolderPickerScreen(navController: NavHostController, targetPlaylist: St
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .mediaCardOutline(pressed = false)
+                                // 亮片铺满整个选项行（含右侧复选框），不只落在名称上
+                                .glassPressable(
+                                    role = Role.Button,
+                                    onClickLabel = "打开文件夹",
+                                ) {
+                                    navController.navigateOnce(
+                                        Routes.picker(group.key, targetPlaylist = targetPlaylist)
+                                    )
+                                }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .glassPressable(
-                                        role = Role.Button,
-                                        onClickLabel = "打开文件夹",
-                                    ) {
-                                        navController.navigateOnce(
-                                            Routes.picker(group.key, targetPlaylist = targetPlaylist)
-                                        )
-                                    }
-                                    // 亮片铺满点击区，但图标向右让出 6dp，避免触感亮片贴着图标左侧
+                                    // 图标向右让出 6dp，避免贴着亮片左侧
                                     .padding(start = 6.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {

@@ -92,10 +92,10 @@ object IssueText {
     fun serverRemoved(fileName: CharSequence) = "$fileName 所属网络位置已移除"
 
     /** 弹窗用：缺共享名或路径，无法拼出地址。 */
-    fun noDirInfo(fileName: CharSequence) = "$fileName 没有可用的目录信息"
+    fun noDirInfo(fileName: CharSequence) = "$fileName 没有可用的文件夹信息"
 
     /** 弹窗用：位置被限制到子目录后，旧条目落到了配置之外。 */
-    fun outsideRoot(fileName: CharSequence) = "$fileName 已不在当前共享目录内"
+    fun outsideRoot(fileName: CharSequence) = "$fileName 已不在当前共享文件夹内"
 
     /** 弹窗用：账号密码验证没过（重新保存配置后自动恢复）。 */
     fun authRejected(fileName: CharSequence) = "$fileName 的网络凭据未通过验证"
@@ -118,7 +118,7 @@ object IssueText {
 
     // ---------------------------------------------------------------- 兜底
 
-    const val SHARE_MISSING_SHORT = "共享目录不存在"
+    const val SHARE_MISSING_SHORT = "共享文件夹不存在"
     const val PATH_MISSING_SHORT = "路径不存在"
     const val CONNECT_FAILED_SHORT = "连接失败"
 

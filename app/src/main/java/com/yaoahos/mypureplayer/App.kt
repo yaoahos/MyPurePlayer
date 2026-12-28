@@ -11,6 +11,7 @@ import android.util.Log
 import com.yaoahos.mypureplayer.data.BackupPrefs
 import com.yaoahos.mypureplayer.data.CloudBackupScheduler
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.UpdateChannel
 import com.yaoahos.mypureplayer.data.UpdateChecker
 import com.yaoahos.mypureplayer.data.UpdateLog
 import com.yaoahos.mypureplayer.data.UpdatePrompt
@@ -266,7 +267,8 @@ class App : Application() {
             val now = System.currentTimeMillis()
             if (!force && now - settings.lastUpdateCheck < checkIntervalMs) return
 
-            val result = UpdateChecker.check(UpdateChecker.DEFAULT_REPO, BuildConfig.VERSION_NAME)
+            val channel = UpdateChannel.fromKey(settings.updateChannel)
+            val result = UpdateChecker.check(channel, BuildConfig.VERSION_NAME)
                 .getOrNull() ?: return
             // 请求成功才写回；失败保留原时间戳，下次进来重试
             runCatching { Graph.settings.setLastUpdateCheck(now) }

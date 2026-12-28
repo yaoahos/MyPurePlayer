@@ -921,9 +921,9 @@ class TrashRepo(
         val originalPath = recorded.ifBlank { File(fallbackDir(), fileName).absolutePath }
 
         val parent = File(originalPath).parentFile
-            ?: return Result.failure(IllegalStateException("原目录不可用"))
+            ?: return Result.failure(IllegalStateException("原文件夹不可用"))
         if (!parent.exists() && !parent.mkdirs()) {
-            return Result.failure(IllegalStateException("无法创建原目录"))
+            return Result.failure(IllegalStateException("无法创建原文件夹"))
         }
 
         val target = if (File(originalPath).exists()) {
@@ -978,7 +978,7 @@ class TrashRepo(
         // listFiles() 返回 null 是 IO 错误（目录读不了），不能当成"目录是空的"：
         // 那样会直接删掉 bucket 并抹掉记录，用户以为文件被清空了。
         val files = bucket.listFiles()?.filter { it.isFile && it.extension.equals(DATA_SUFFIX, true) }
-            ?: return Result.failure(IllegalStateException("无法读取回收站目录"))
+            ?: return Result.failure(IllegalStateException("无法读取回收站文件夹"))
         if (files.isEmpty()) {
             // 只剩空壳：没有可恢复的内容，直接收掉这条记录
             runCatching { bucket.deleteRecursively() }
@@ -992,7 +992,7 @@ class TrashRepo(
         }
         val dir = File(originalPath)
         if (!dir.exists() && !dir.mkdirs()) {
-            return Result.failure(IllegalStateException("无法创建原目录"))
+            return Result.failure(IllegalStateException("无法创建原文件夹"))
         }
 
         var moved = 0

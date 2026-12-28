@@ -258,7 +258,7 @@ object FileOps {
             val source = File(path)
             if (!source.exists()) return@withContext Result.failure(IllegalStateException("文件已不存在"))
             if (!dir.exists() && !dir.mkdirs()) {
-                return@withContext Result.failure(IllegalStateException("目标目录不可写"))
+                return@withContext Result.failure(IllegalStateException("目标文件夹不可写"))
             }
             val target = uniqueTarget(dir, item.fileName)
             if (!copyFile(source, target, onProgress)) {
@@ -284,7 +284,7 @@ object FileOps {
             val source = File(path)
             if (!source.exists()) return@withContext Result.failure(IllegalStateException("文件已不存在"))
             if (!dir.exists() && !dir.mkdirs()) {
-                return@withContext Result.failure(IllegalStateException("目标目录不可写"))
+                return@withContext Result.failure(IllegalStateException("目标文件夹不可写"))
             }
             val target = uniqueTarget(dir, item.fileName)
             val ok = source.renameTo(target) || (copyFile(source, target, onProgress) && source.delete())

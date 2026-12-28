@@ -511,7 +511,7 @@ class MainActivity : FragmentActivity() {
                 server = Graph.servers.upsert(
                     SmbServer(
                         id = System.currentTimeMillis(),
-                        name = parsed.host,
+                        name = Graph.servers.uniqueName(parsed.host),
                         host = parsed.host,
                         username = user,
                         password = pass,

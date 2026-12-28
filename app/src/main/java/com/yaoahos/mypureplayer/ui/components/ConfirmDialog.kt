@@ -3,7 +3,9 @@ package com.yaoahos.mypureplayer.ui.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -140,7 +142,14 @@ private fun ConfirmBody(
                 }
                 // 与其它弹窗统一为首页渐变面板：淡底色 + 上亮下暗描边 + 轻投影，
                 // 不再用平涂的 panelStrong。elevation 保持轻，避免首帧大范围模糊。
-                .appDialogSurface(RoundedCornerShape(PageMetrics.PanelRadius)),
+                .appDialogSurface(RoundedCornerShape(PageMetrics.PanelRadius))
+                // 卡片自己吞掉落在空白处的点击（与 ChoiceBody 同一写法）：否则点标题/正文
+                // 右侧的空白会穿到下一层的遮罩，直接把确认框误关掉。
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
             Column(Modifier.padding(top = 24.dp, start = 24.dp, end = 24.dp, bottom = 12.dp)) {
                 Text(title, style = MaterialTheme.typography.headlineSmall)
@@ -150,7 +159,7 @@ private fun ConfirmBody(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(DialogActionGap))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),

@@ -1,5 +1,7 @@
 package com.yaoahos.mypureplayer.ui.more
 
+import android.os.Build
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,7 +38,6 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -98,6 +99,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(navController: NavHostController) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val scanSelection = LocalScanSelection.current
     // 保留 null：见下方 if —— 真实设置还没读到时不能先画默认值，
     // 否则「硬件解码」这种被用户改过的开关会从默认位置滑到真实位置。
     val settingsState by Graph.settings.settings.collectAsStateWithLifecycle(
@@ -109,23 +111,6 @@ fun SettingsScreen(navController: NavHostController) {
     val vaultEntries by Graph.vault.entries.collectAsStateWithLifecycle()
     val vaultConfig by Graph.vault.config.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { Graph.vault.load() }
-    // 存储占用只看总量：明细与逐类清理在独立页面里做。
-    // 目录里可能几万个缩略图文件，listFiles + 逐项 length() 全是系统调用，
-    // 不能在 remember 初值里同步做（那是组合期、主线程），否则每次进设置页都先卡一下；
-    // 放到 IO 里算完再填。
-    var cacheSize by remember { mutableStateOf(0L) }
-    LaunchedEffect(Unit) {
-        cacheSize = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            AppStorage.measure(
-                context = context,
-                trashSize = Graph.trash.totalSize(),
-                trashCount = Graph.trash.entries.value.size,
-                vaultSize = Graph.vault.totalSize(),
-                vaultCount = Graph.vault.entries.value.size,
-            ).total
-        }
-    }
-    val storageText = if (cacheSize > 0) Formats.formatSize(cacheSize) else "暂无缓存"
     var playModeDialog by remember { mutableStateOf(false) }
     var trashDaysDialog by remember { mutableStateOf(false) }
     var vaultModeDialog by remember { mutableStateOf(false) }
@@ -141,7 +126,7 @@ fun SettingsScreen(navController: NavHostController) {
             // 否则从「更多」点进来时标题会从 16dp 跳到 64dp、高度也矮一截
             PageTopBar(
                 title = "设置",
-                subtitle = "外观、播放、存储",
+                subtitle = "外观、显示、播放、存储",
                 onBack = { navController.popBackStack() },
             )
         },
@@ -157,6 +142,8 @@ fun SettingsScreen(navController: NavHostController) {
                 .padding(padding)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
+                // 与列表页首行统一：顶栏与第一个分组标题之间留 ContentTopGap。
+                .padding(top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -245,7 +232,7 @@ fun SettingsScreen(navController: NavHostController) {
                 )
                 SettingsSwitchRow(
                     title = "动态取色",
-                    subtitle = "跟随壁纸取色，会覆盖上面的主题色",
+                    subtitle = "从壁纸提取主题色，覆盖上方配色",
                     checked = settings.dynamicColor,
                     onCheckedChange = { scope.launchUi { Graph.settings.setDynamicColor(it) } },
                 )
@@ -269,7 +256,7 @@ fun SettingsScreen(navController: NavHostController) {
                 // 这里只在这套原色上做亮度/饱和度微调，页面底色不参与。
                 SettingsSwitchRow(
                     title = "主题色调节",
-                    subtitle = "仅影响主题色，不改变页面底色",
+                    subtitle = "调节强调色深浅，不改变页面底色",
                     checked = settings.accentAdjustEnabled,
                     onCheckedChange = {
                         scope.launchUi { Graph.settings.setAccentAdjustEnabled(it) }
@@ -287,12 +274,15 @@ fun SettingsScreen(navController: NavHostController) {
                         },
                     )
                 }
-                // 排列与排序的作用范围：属浏览展示行为，与主题同放「外观」。
+            }
+
+            SettingsGroup("显示") {
+                // 排列与排序的作用范围：属浏览展示行为，归入「显示」。
                 // 关闭后每个层级（本地首页/文件夹、SMB 各目录）各自独立；
                 // 重新开启时按用户要求先把所有页面的排列与排序重置为默认，再统一生效。
                 SettingsSwitchRow(
                     title = "排列与排序应用到所有层级",
-                    subtitle = "关闭后每个层级单独生效，开启后调整对所有层级生效",
+                    subtitle = "统一应用到所有层级",
                     checked = settings.layoutAllLevels,
                     onCheckedChange = { on ->
                         scope.launchUi {
@@ -306,6 +296,89 @@ fun SettingsScreen(navController: NavHostController) {
                         }
                     },
                 )
+                SettingsSwitchRow(
+                    title = "缩略图",
+                    subtitle = "关闭后不再生成，本地只用系统缩略图",
+                    checked = settings.thumbnails,
+                    onCheckedChange = { on ->
+                        scope.launchUi {
+                            Graph.settings.setThumbnails(on)
+                            if (on) {
+                                Thumbnails.enableAll()
+                                Notice.success("已开启缩略图")
+                            } else {
+                                Thumbnails.disableAll(context)
+                                Notice.success("已关闭缩略图")
+                            }
+                        }
+                    },
+                )
+                SettingsSwitchRow(
+                    title = "显示 .nomedia 忽略的视频",
+                    subtitle = "显示被 .nomedia 忽略的视频",
+                    checked = settings.showNomediaVideos,
+                    onCheckedChange = {
+                        scope.launchUi {
+                            Graph.settings.setShowNomediaVideos(it)
+                            if (it && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                !android.os.Environment.isExternalStorageManager()
+                            ) {
+                                Notice.warn("需文件访问权限才能显示隐藏内容")
+                            }
+                            Graph.local.scan(silent = true)
+                        }
+                    },
+                )
+                SettingsSwitchRow(
+                    title = "显示 . 开头隐藏的视频",
+                    subtitle = "包含以「.」开头的文件",
+                    checked = settings.showDotHiddenVideos,
+                    onCheckedChange = {
+                        scope.launchUi {
+                            Graph.settings.setShowDotHiddenVideos(it)
+                            if (it && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                !android.os.Environment.isExternalStorageManager()
+                            ) {
+                                Notice.warn("需文件访问权限才能显示隐藏内容")
+                            }
+                            Graph.local.scan(silent = true)
+                        }
+                    },
+                )
+                SettingsSwitchRow(
+                    title = "指定扫描范围",
+                    subtitle = "仅扫描所选项目；未选时本地视频展示为空",
+                    checked = settings.scanSelectedFolders,
+                    onCheckedChange = {
+                        scope.launchUi {
+                            Graph.settings.setScanSelectedFolders(it)
+                            Graph.local.scan(silent = true)
+                        }
+                    },
+                )
+                if (settings.scanSelectedFolders) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glassPressable(onClick = {
+                                scanSelection.ready = false
+                                navController.navigateOnce(Routes.scanFolders())
+                            })
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("选择扫描内容", style = MaterialTheme.typography.titleSmall)
+                            Spacer(Modifier.height(3.dp))
+                            val count = settings.scanFolderPaths.size + settings.scanVideoPaths.size
+                            Text(
+                                if (count == 0) "未选择" else "已选 $count 项",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
 
             SettingsGroup("播放") {
@@ -339,49 +412,32 @@ fun SettingsScreen(navController: NavHostController) {
                 // 现在把开启侧整句去掉，既不再有歧义，也更短。
                 SettingsSwitchRow(
                     title = "播完退出播放界面",
-                    subtitle = "关闭时播完停在视频最后一帧",
+                    subtitle = "关闭时播完停在最后一帧",
                     checked = settings.exitPlayerWhenDone,
                     onCheckedChange = { scope.launchUi { Graph.settings.setExitPlayerWhenDone(it) } },
                 )
                 SettingsSwitchRow(
                     title = "自动加载同名字幕",
-                    subtitle = "播放时自动加载同目录下的同名字幕",
+                    subtitle = "播放时自动匹配",
                     checked = settings.autoLoadSubtitle,
                     onCheckedChange = { scope.launchUi { Graph.settings.setAutoLoadSubtitle(it) } },
                 )
                 SettingsSwitchRow(
-                    title = "缩略图",
-                    subtitle = "关闭后清除已生成的缩略图，浏览时不再出图，本地视频只用系统缩略图",
-                    checked = settings.thumbnails,
-                    onCheckedChange = { on ->
-                        scope.launchUi {
-                            Graph.settings.setThumbnails(on)
-                            if (on) {
-                                Thumbnails.enableAll()
-                                Notice.success("已开启缩略图")
-                            } else {
-                                Thumbnails.disableAll(context)
-                                Notice.success("已关闭缩略图，缓存已清除")
-                            }
-                        }
-                    },
-                )
-                SettingsSwitchRow(
                     title = "硬件解码",
-                    subtitle = "关闭后使用软件解码，兼容性更好但更耗电",
+                    subtitle = "关闭后改用软件解码",
                     checked = settings.hardwareDecode,
                     onCheckedChange = { scope.launchUi { Graph.settings.setHardwareDecode(it) } },
                 )
                 SettingsSwitchRow(
                     title = "记忆播放进度",
-                    subtitle = "从历史记录中的上次位置继续播放",
+                    subtitle = "从上次位置继续播放",
                     checked = settings.resumePlayback,
                     onCheckedChange = { scope.launchUi { Graph.settings.setResumePlayback(it) } },
                 )
                 // 无痕放在「记忆播放进度」下方：两者都是「记不记」的事，挨着读得通
                 SettingsSwitchRow(
                     title = "无痕播放",
-                    subtitle = "不记录新的观看历史与播放进度，已有记录不受影响",
+                    subtitle = "不记录新的观看记录",
                     checked = settings.incognito,
                     onCheckedChange = {
                         scope.launchUi { Graph.settings.setIncognito(it) }
@@ -390,13 +446,13 @@ fun SettingsScreen(navController: NavHostController) {
                 )
                 SettingsSwitchRow(
                     title = "回到桌面时开启小窗",
-                    subtitle = "播放中回到桌面时自动进入画中画",
+                    subtitle = "回到桌面时自动进入小窗",
                     checked = settings.pipOnHome,
                     onCheckedChange = { scope.launchUi { Graph.settings.setPipOnHome(it) } },
                 )
                 SettingsSwitchRow(
                     title = "跟随视频方向自动转屏",
-                    subtitle = "关闭后播放时不随视频宽高比切换屏幕方向",
+                    subtitle = "关闭后不随视频自动转屏",
                     checked = settings.followVideoOrientation,
                     onCheckedChange = { scope.launchUi { Graph.settings.setFollowVideoOrientation(it) } },
                 )
@@ -405,7 +461,7 @@ fun SettingsScreen(navController: NavHostController) {
                 // 前者管「已经处于横屏时是否允许 180° 翻转」（含手动横屏的场景），互不依赖。
                 SettingsSwitchRow(
                     title = "横屏时允许翻转",
-                    subtitle = "关闭后只保留一个横屏方向",
+                    subtitle = "关闭后不翻转横屏方向",
                     checked = settings.landscapeFlip,
                     onCheckedChange = { scope.launchUi { Graph.settings.setLandscapeFlip(it) } },
                 )
@@ -414,7 +470,7 @@ fun SettingsScreen(navController: NavHostController) {
             SettingsGroup("存储") {
                 SettingsSwitchRow(
                     title = "回收站自动清理",
-                    subtitle = "超过保留天数就从最旧的开始清理",
+                    subtitle = "超过天数按最旧开始清理",
                     checked = settings.trashAutoClean,
                     onCheckedChange = { scope.launchUi { Graph.settings.setTrashAutoClean(it) } },
                 )
@@ -484,9 +540,8 @@ fun SettingsScreen(navController: NavHostController) {
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            // 这里只报总量，明细按类放在独立页面：此前只有「缩略图缓存」
-                            // 一项，用户看着系统里几个 G 的占用找不到能清的地方
-                            "缩略图缓存、其它缓存、日志，以及回收站与保险箱；当前共 $storageText",
+                            // 明细与当前大小都在独立页面里看，这里只说明包含哪些内容
+                            "缩略图缓存、其它缓存、日志，以及回收站与保险箱",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -616,7 +671,7 @@ fun SettingsScreen(navController: NavHostController) {
             GlassChoiceRow(
                 icon = Icons.Rounded.VisibilityOff,
                 title = "隐藏保存",
-                subtitle = "混淆文件名称，移入移出更快，不做加密",
+                subtitle = "仅混淆文件名，移入移出更快",
                 selected = vaultConfig.mode == VaultRepo.MODE_HIDDEN,
                 enabled = canSwitch,
                 onClick = {
@@ -635,7 +690,7 @@ fun SettingsScreen(navController: NavHostController) {
             GlassChoiceRow(
                 icon = Icons.Rounded.Lock,
                 title = "加密保存",
-                subtitle = "内容加密改写，移入移出较慢，安全性高",
+                subtitle = "加密改写内容，移入移出较慢",
                 selected = vaultConfig.mode != VaultRepo.MODE_HIDDEN,
                 enabled = canSwitch,
                 onClick = {
@@ -684,7 +739,7 @@ fun SettingsScreen(navController: NavHostController) {
             GlassChoiceRow(
                 icon = Icons.Rounded.Restore,
                 title = "全部标记为新",
-                subtitle = "所有视频都带标记，看过的也会重新标上",
+                subtitle = "全部标记为新",
                 onClick = {
                     newBadgeDialog = false
                     scope.launchUi {
@@ -697,7 +752,7 @@ fun SettingsScreen(navController: NavHostController) {
             GlassChoiceRow(
                 icon = Icons.Rounded.DeleteSweep,
                 title = "清除全部标识",
-                subtitle = "移除所有标记，之后新增的视频仍会标上",
+                subtitle = "清除全部标记",
                 onClick = {
                     newBadgeDialog = false
                     scope.launchUi {

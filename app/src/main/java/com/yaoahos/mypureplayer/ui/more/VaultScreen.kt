@@ -4,6 +4,9 @@ import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
 import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -54,12 +57,13 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -128,6 +132,7 @@ import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.roundedBitmap
 import com.yaoahos.mypureplayer.ui.components.roundedBrush
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -159,6 +164,21 @@ fun VaultScreen(navController: NavHostController) {
     val context = LocalContext.current
     val activity = remember(context) { context.findFragmentActivity() }
 
+    // 保险箱内禁止截屏 / 录屏（FLAG_SECURE）：整个保险箱页面（含锁定态、解锁面板、
+    // 列表与详情弹窗）都受保护，而不仅是播放保险箱视频那一个界面。是否开启由
+    // 「更多」里的开关控制（默认开启），关闭后仅本页不设 FLAG_SECURE。
+    // 播放页单独按「保险箱播放 + 该开关」判断，离开本页后由 VaultScreen 的
+    // onDispose 清掉，互不残留。
+    DisposableEffect(config.blockCapture) {
+        val window = activity?.window
+        if (config.blockCapture) window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        else window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            // 离开保险箱：只清自己加的那一份；播放页/标题仍会按需重设
+            if (config.blockCapture) window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     var setupOpen by remember { mutableStateOf(false) }
     // 打开对话框那一刻是否已经启用过：首次设置完要说"保险箱已启用"，
     // 说"密码已更新"会让第一次用的用户以为点了什么危险操作
@@ -183,7 +203,6 @@ fun VaultScreen(navController: NavHostController) {
     // 列表滚动状态提升到页面作用域（2026-12-15）：
     // 原来它在内容分支里 `remember`，每次重组都新建一个，滚动位置也就无法在排序
     // 变化后主动复位 —— 用户切换排序时第一屏不是新顺序的开头。与回收站、本地页同语义。
-    val vaultGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     // 回顶只在确定时做（2026-12-17），取消按打开面板前的快照恢复。
     var sortScrollSnapshotVault by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
@@ -210,7 +229,7 @@ fun VaultScreen(navController: NavHostController) {
     // 「修改密码」刚验证过的原密码：改密码时要靠它解出原数据密钥再重包，
     // 否则新密码会绑到一把新密钥上，旧文件全部解不开。
     var verifiedOldPin by remember { mutableStateOf<String?>(null) }
-    var message by remember { mutableStateOf<String?>(null) }
+    // 操作结果一律走顶部通用提示卡（Notice），不再在列表上方挂一行局部小字。
     // 解密播放、移出、关闭保险箱共用同一个进度弹窗：标题 / 当前文件（或第几个）/ 0~1 进度。
     // 三者都是「把整个文件解一遍」的长任务，用同一套信息顺序，用户不用重新适应。
     var progressTitle by remember { mutableStateOf<String?>(null) }
@@ -253,6 +272,8 @@ fun VaultScreen(navController: NavHostController) {
         }
         base.sortedWith(if (ascending) comparator else comparator.reversed())
     }
+    val filteredKeys = remember(filtered) { filtered.map { it.id.toString() } }
+    val vaultGridState = rememberRestoredGridState(filteredKeys, filteredKeys.isNotEmpty())
     val selectedEntries = remember(entries, selection.ids) {
         entries.filter { selection.contains("v:${it.id}") }
     }
@@ -268,7 +289,7 @@ fun VaultScreen(navController: NavHostController) {
     // 取消全选后 selectedCount == 0 是合法状态，顶栏应保持「已选择 0 项」+ X。
 
     // 返回键只负责退出多选：内容已平铺，没有文件夹层级需要逐层退回。
-    BackHandler(enabled = selection.active) { selection.exit() }
+    BackHandler(enabled = selection.active && infoEntry == null) { selection.exit() }
 
     // 搜索框打开时返回键先收搜索框，再退出页面。
     // 写在上面那条之后，保证同时启用时它先拿到事件。
@@ -311,9 +332,7 @@ fun VaultScreen(navController: NavHostController) {
                 throw cancel
             } catch (t: Throwable) {
                 progressTitle = null
-                // 失败走弹窗：列表上方那行小字同时承载「正在解密…」进度与结果，
-                // 失败与成功同色同位置，很容易被当成一条普通说明滑过去。
-                message = null
+                // 失败走弹窗（阻断性结果），不能只给一条轻量顶部提示。
                 Alerts.error(
                     t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试",
                     Alerts.Title.OPERATION,
@@ -324,15 +343,23 @@ fun VaultScreen(navController: NavHostController) {
 
     fun play(entry: VaultEntry) {
         launchUi {
-            val source = Graph.vault.fileOf(entry)
             // MV4（1.0.5 起）可以边读边解：不用先解密一份完整副本，
             // 也就没有「点开等几十秒」和「磁盘空间不够播不了」这两个问题。
             // 只有老文件（MV3 整体 CBC）还需要走下面的整体解密。
-            val randomAccessible = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Graph.vault.isRandomAccessible(entry)
+            // 保险箱播放用当前列表顺序构造临时队列（仍不污染「正在播放」），
+            // 这样「上一曲 / 下一曲」与播完连播、退出都按真实顺序生效。
+            // 仅 MV3 老密文需要整体解密，退化为单条目播放。
+            val queue = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val playable = filtered.filter { Graph.vault.isRandomAccessible(it) }
+                val idx = playable.indexOfFirst { it.id == entry.id }
+                if (idx >= 0) {
+                    idx to playable.map { Graph.vault.entryToVideoItem(it, Graph.vault.fileOf(it)) }
+                } else {
+                    null
+                }
             }
-            if (randomAccessible) {
-                Playback.play(listOf(Graph.vault.entryToVideoItem(entry, source)), 0, ephemeral = true)
+            if (queue != null) {
+                Playback.play(queue.second, queue.first, ephemeral = true)
                 navController.openPlayer()
                 return@launchUi
             }
@@ -349,8 +376,7 @@ fun VaultScreen(navController: NavHostController) {
             } else {
                 // 分两种：文件没了 / 密钥对不上。以前统一写"文件可能已损坏"，
                 // 用户既不知道能不能救，也不知道该找谁 —— 现在按真实原因说话。
-                // 这是「点了没打开」，属于被阻断的操作，走弹窗而不是列表上方的小字。
-                message = null
+                // 这是「点了没打开」，属于被阻断的操作，走弹窗。
                 Alerts.error(
                     Graph.vault.lastPlaybackError ?: if (Graph.vault.isPlainStored(entry))
                         "无法打开，文件可能已损坏" else "解密失败，文件可能已损坏",
@@ -444,10 +470,11 @@ fun VaultScreen(navController: NavHostController) {
                 CloudRestoreWatch.completeWatch(context, succeededPaths)
             }
             if (failedPaths.isNotEmpty()) CloudRestoreWatch.resumeWatch(context, failedPaths)
-            message = when {
-                failed.isEmpty() && targets.size == 1 -> "已还原：${targets.first().fileName}"
-                failed.isEmpty() -> "已还原 $ok 个视频"
-                else -> "已还原 $ok 个，${failed.size} 个失败：${failed.first()}"
+            when {
+                failed.isEmpty() && targets.size == 1 ->
+                    Notice.success("已还原：${targets.first().fileName}")
+                failed.isEmpty() -> Notice.success("已还原 $ok 个视频")
+                else -> Notice.warn("已还原 $ok 个，${failed.size} 个失败：${failed.first()}")
             }
             selection.exit()
         }
@@ -466,6 +493,9 @@ fun VaultScreen(navController: NavHostController) {
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         // 页面级不透明背景：转场时遮住下面那一页，避免残影
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        // 与 MainScaffold 统一 inset 基准：本地文件夹内部与保险箱/网络文件夹
+        // 最后一行距底一致（Scaffold 不再额外扣一次手势条）。
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = if (selection.active) "已选择 $selectedCount 项" else "保险箱",
@@ -485,7 +515,7 @@ fun VaultScreen(navController: NavHostController) {
                     if (selection.active) {
                         val allKeys = filtered.map { "v:${it.id}" }
                         val allSelected = allKeys.isNotEmpty() && selectedCount == allKeys.size
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             if (allSelected) {
                                 // 取消全选只清勾选项，保留选择态
                                 selection.clear()
@@ -506,10 +536,10 @@ fun VaultScreen(navController: NavHostController) {
                     } else if (config.enabled && unlocked) {
                         // 没有条目时搜索与排序都没有对象，右上角只保留「更多」里的设置项。
                         if (entries.isNotEmpty()) {
-                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                            GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                                 Icon(Icons.Rounded.Search, contentDescription = "搜索")
                             }
-                            IconButton(onClick = {
+                            GlassIconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending)
                                 sortScrollSnapshotVault = vaultGridState.firstVisibleItemIndex to
                                     vaultGridState.firstVisibleItemScrollOffset
@@ -520,10 +550,25 @@ fun VaultScreen(navController: NavHostController) {
                         }
                         // 不再提供「立即锁定」按钮：退出保险箱页（或切后台）已由 AppNav / MainActivity 自动锁定
                         Box {
-                            IconButton(onClick = { menuOpen = true }) {
+                            GlassIconButton(onClick = { menuOpen = true }) {
                                 Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
                             }
                             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(if (config.blockCapture) "允许截屏" else "禁止截屏") },
+                                    onClick = {
+                                        menuOpen = false
+                                        val next = !config.blockCapture
+                                        scope.launch {
+                                            val ok = Graph.vault.setBlockCapture(next)
+                                            when {
+                                                !ok -> Notice.error("设置失败，请重试")
+                                                next -> Notice.success("已禁止在保险箱内截屏")
+                                                else -> Notice.success("已允许在保险箱内截屏")
+                                            }
+                                        }
+                                    },
+                                )
                                 DropdownMenuItem(
                                     text = { Text("修改密码") },
                                     onClick = {
@@ -542,12 +587,12 @@ fun VaultScreen(navController: NavHostController) {
                                             // 关闭指纹直接生效，无需验证
                                             scope.launch {
                                                 val ok = Graph.vault.setBiometric(false)
-                                                message = if (ok) "已关闭指纹" else "关闭失败，请重试"
+                                                if (ok) Notice.success("已关闭指纹") else Notice.error("关闭失败，请重试")
                                             }
                                         } else {
                                             val act = activity
                                             if (act == null || !VaultBiometric.available(context)) {
-                                                message = "当前设备未录入指纹，无法开启指纹"
+                                                Notice.error("当前设备未录入指纹，无法开启指纹")
                                             } else {
                                                 // 用生物密钥的加密 Cipher 走一次认证：
                                                 // 认证成功后系统才放行该密钥，才能封装数据密钥。
@@ -556,11 +601,11 @@ fun VaultScreen(navController: NavHostController) {
                                                     onAuthed = { cipher ->
                                                         scope.launch {
                                                             val ok = Graph.vault.setBiometricWithCipher(cipher)
-                                                            message = if (ok) "已开启指纹" else "开启失败，请重试"
+                                                            if (ok) Notice.success("已开启指纹") else Notice.error("开启失败，请重试")
                                                         }
                                                     },
                                                     // 取消返回空串：不要把它当成一条提示显示出来
-                                                    onError = { if (it.isNotBlank()) message = it },
+                                                    onError = { if (it.isNotBlank()) Notice.error(it) },
                                                 )
                                             }
                                         }
@@ -612,7 +657,7 @@ fun VaultScreen(navController: NavHostController) {
                             selection.exit()
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                     forceMore = true,
                 )
             }
@@ -622,15 +667,6 @@ fun VaultScreen(navController: NavHostController) {
             Modifier.padding(padding).fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            message?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = PageMetrics.HPad, vertical = 6.dp),
-                )
-            }
-
             when {
                 !config.enabled -> EmptyState(
                     icon = Icons.Rounded.Shield,
@@ -643,10 +679,7 @@ fun VaultScreen(navController: NavHostController) {
                     },
                 )
 
-                !unlocked -> VaultUnlockPanel(
-                    config = config,
-                    onUnlocked = { message = null },
-                )
+                !unlocked -> VaultUnlockPanel(config = config, onUnlocked = {})
 
                 entries.isEmpty() -> EmptyState(
                     icon = Icons.Rounded.LockOpen,
@@ -683,8 +716,8 @@ fun VaultScreen(navController: NavHostController) {
                             contentPadding = PaddingValues(
                                 start = PageMetrics.HPad,
                                 end = PageMetrics.HPad,
-                                top = 8.dp,
-                                bottom = 28.dp,
+                                top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                                bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                             ),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -714,8 +747,8 @@ fun VaultScreen(navController: NavHostController) {
                             contentPadding = PaddingValues(
                                 start = PageMetrics.HPad,
                                 end = PageMetrics.HPad,
-                                top = 4.dp,
-                                bottom = 28.dp,
+                                top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                                bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                             ),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -764,7 +797,12 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     // AlertDialog 是独立窗口：根部 NoticeOverlay 会被盖住，这里挂同一个宿主
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                        contentAlignment = Alignment.TopCenter,
+                    ) { NoticeHost(priority = 1) }
                     Text(
                         "修改密码前，请先输入当前密码确认身份。",
                         style = MaterialTheme.typography.bodySmall,
@@ -845,7 +883,7 @@ fun VaultScreen(navController: NavHostController) {
             onDone = {
                 setupOpen = false
                 verifiedOldPin = null
-                message = if (setupWasEnabled) "密码已更新" else "保险箱已启用"
+                Notice.success(if (setupWasEnabled) "密码已更新" else "保险箱已启用")
             },
             currentPin = verifiedOldPin,
         )
@@ -858,13 +896,13 @@ fun VaultScreen(navController: NavHostController) {
             modifier = Modifier.alertDialogGlassSurface(),
             tonalElevation = 0.dp,
             onDismissRequest = { restoreTarget = null },
-            title = { Text("还原到原目录") },
+            title = { Text("还原到原文件夹") },
             text = {
                 Text(
                     if (targets.size == 1) {
-                        "「${targets.first().fileName}」会被放回原目录，之后会重新出现在本地视频列表中。"
+                        "是否将「${targets.first().fileName}」还原到原文件夹？还原后会重新出现在本地视频列表中。"
                     } else {
-                        "选中的 ${targets.size} 个视频会被放回各自原来的目录。"
+                        "是否将选中的 ${targets.size} 个视频还原到各自原来的文件夹？"
                     },
                 )
             },
@@ -872,7 +910,7 @@ fun VaultScreen(navController: NavHostController) {
                 GlassDialogButton(onClick = {
                     restoreTarget = null
                     restoreEntries(targets)
-                }, tone = GlassButtonTone.Danger) { Text("还原") }
+                }, tone = GlassButtonTone.Danger) { Text("确定") }
             },
             dismissButton = { GlassDialogButton(onClick = { restoreTarget = null }) { Text("取消") } },
         )
@@ -889,9 +927,9 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Text(
                     if (targets.size == 1) {
-                        "「${targets.first().fileName}」将被永久删除，无法恢复。"
+                        "是否永久删除「${targets.first().fileName}」？无法恢复。"
                     } else {
-                        "选中的 ${targets.size} 个视频将被永久删除，无法恢复。"
+                        "是否永久删除选中的 ${targets.size} 个视频？无法恢复。"
                     },
                 )
             },
@@ -900,10 +938,12 @@ fun VaultScreen(navController: NavHostController) {
                     deleteTarget = null
                     launchUi {
                         Graph.vault.deletePermanently(targets)
-                        message = if (targets.size == 1) "已删除" else "已删除 ${targets.size} 个视频"
+                        Notice.success(
+                            if (targets.size == 1) "已删除" else "已删除 ${targets.size} 个视频",
+                        )
                         selection.exit()
                     }
-                }, tone = GlassButtonTone.Danger) { Text("删除") }
+                }, tone = GlassButtonTone.Danger) { Text("确定") }
             },
             dismissButton = { GlassDialogButton(onClick = { deleteTarget = null }) { Text("取消") } },
         )
@@ -937,8 +977,9 @@ fun VaultScreen(navController: NavHostController) {
                         report(((index + p) / total.coerceAtLeast(1)).coerceIn(0f, 1f))
                     }
                     Graph.local.scan(silent = true)
-                    // 失败时 message 里会写清原因（并且门禁仍然保留），成功时是"已移出 N 个"
-                    message = result.message
+                    // 关闭成功以配置里门禁已被清掉为准；失败时 result.message 写清原因（门禁仍保留）
+                    val closed = !Graph.vault.config.value.enabled
+                    if (closed) Notice.success(result.message) else Notice.error(result.message)
                 } finally {
                     progressTitle = null
                     disableBusy = false
@@ -974,7 +1015,7 @@ fun VaultScreen(navController: NavHostController) {
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
-                        "保险箱里的 ${entries.size} 个视频会被放回原目录，" +
+                        "是否关闭保险箱？保险箱里的 ${entries.size} 个视频会被放回原文件夹，" +
                             "密码与指纹设置一并清除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -997,7 +1038,29 @@ fun VaultScreen(navController: NavHostController) {
                             PasswordVisualTransformation()
                         },
                         trailingIcon = {
-                            PasswordEye(showDisablePin) { showDisablePin = !showDisablePin }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (config.biometric) {
+                                    val act = activity
+                                    GlassIconButton(
+                                        enabled = act != null && !disableBusy,
+                                        onClick = {
+                                            if (act == null) return@GlassIconButton
+                                            if (!VaultBiometric.available(context)) {
+                                                disableError = "当前设备未录入指纹，请改用密码"
+                                                return@GlassIconButton
+                                            }
+                                            VaultBiometric.authenticate(
+                                                act,
+                                                onSuccess = { closeVault() },
+                                                onError = { if (it.isNotBlank()) disableError = it },
+                                            )
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.Fingerprint, contentDescription = "用指纹确认")
+                                    }
+                                }
+                                PasswordEye(showDisablePin) { showDisablePin = !showDisablePin }
+                            }
                         },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
@@ -1009,33 +1072,6 @@ fun VaultScreen(navController: NavHostController) {
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(top = 4.dp),
                         )
-                    }
-                    if (config.biometric) {
-                        val act = activity
-                        GlassDialogButton(
-                            enabled = act != null && !disableBusy,
-                            onClick = {
-                                if (act == null) return@GlassDialogButton
-                                if (!VaultBiometric.available(context)) {
-                                    disableError = "当前设备未录入指纹，请改用密码"
-                                    return@GlassDialogButton
-                                }
-                                // 纯身份验证：不碰数据密钥，认证通过即视为机主确认
-                                VaultBiometric.authenticate(
-                                    act,
-                                    onSuccess = { closeVault() },
-                                    onError = { if (it.isNotBlank()) disableError = it },
-                                )
-                            },
-                        ) {
-                            Icon(
-                                Icons.Rounded.Fingerprint,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("用指纹确认")
-                        }
                     }
                 }
             },
@@ -1060,7 +1096,7 @@ fun VaultScreen(navController: NavHostController) {
                         }
                     },
                 tone = GlassButtonTone.Danger,
-                ) { Text(if (disableBusy) "处理中…" else "关闭") }
+                ) { Text(if (disableBusy) "处理中…" else "确定") }
             },
             dismissButton = {
                 GlassDialogButton(onClick = { dismissDialog() }, enabled = !disableBusy) { Text("取消") }

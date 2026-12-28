@@ -4,7 +4,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -201,7 +203,7 @@ fun UpdateAvailableDialog(
                 color = MaterialTheme.colorScheme.error,
             )
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(DialogActionGap))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
@@ -238,7 +240,7 @@ fun UpdateReadyDialog(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(DialogActionGap))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
@@ -320,19 +322,39 @@ private fun UpdateDialogBody(
                 .widthIn(min = 300.dp, max = PageMetrics.DialogMaxWidth)
                 .fillMaxWidth()
                 .heightIn(max = (windowHeight - 48.dp).coerceAtLeast(240.dp))
-                .verticalScroll(rememberScrollState())
                 .graphicsLayer {
                     alpha = enter.value
                     scaleX = 0.94f + 0.06f * enter.value
                     scaleY = 0.94f + 0.06f * enter.value
                 }
                 .appDialogSurface(RoundedCornerShape(26.dp))
-                .pointerInput(Unit) { detectTapGestures { } } // 吞掉点击，避免穿透到遮罩
-                .padding(horizontal = 22.dp, vertical = 20.dp),
+                // 吞掉面板上的点击，避免穿透到遮罩把弹窗误关：用 enabled 的 clickable + indication = null
+                //（与 ChoiceBody 同一写法）。原先用 pointerInput + detectTapGestures 一上来就把
+                // down 事件消费掉，子项要靠冒泡顺序才稳；clickable 能消费点击又不画水波纹，
+                // 且移动超过 touchSlop 就放弃，不妨碍弹窗自身的滚动。
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
-            Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            // 滚动必须放在面板内部：原先 verticalScroll 挂在 appDialogSurface 之前，
+            // 滚动的是带背景的整块（背景与圆角跟着滚走），内容上滑会越出弹窗边界。
+            // 现在背景固定在面板上，只有标题下方的正文滚动，超出部分被面板裁住。
+            Text(
+                title,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 22.dp, end = 22.dp, top = 20.dp),
+            )
             Spacer(Modifier.height(14.dp))
-            content()
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 22.dp, end = 22.dp, bottom = 20.dp),
+            ) {
+                content()
+            }
         }
     }
 }

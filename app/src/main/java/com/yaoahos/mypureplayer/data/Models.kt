@@ -469,6 +469,12 @@ data class VaultConfig(
      * 且只在保险箱为空时才允许切，不会出现一半加密一半隐藏的混合状态。
      */
     val mode: String = "hidden",
+    /**
+     * 保险箱内禁止截屏 / 录屏（FLAG_SECURE）。
+     * 默认开启：保险箱内页、解锁面板与保险箱视频播放都受保护；
+     * 关闭后允许在保险箱内截屏，由保险箱右上角「更多」里的开关控制。
+     */
+    val blockCapture: Boolean = true,
 )
 
 /** 排序字段 */

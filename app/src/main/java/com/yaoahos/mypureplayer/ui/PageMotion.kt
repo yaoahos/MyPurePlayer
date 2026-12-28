@@ -10,7 +10,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.ui.unit.IntOffset
 
 /**
@@ -187,3 +189,37 @@ fun tabEnter(toRight: Boolean): EnterTransition =
 
 fun tabExit(toRight: Boolean): ExitTransition =
     slideOutHorizontally(animationSpec = tabSpec) { if (toRight) -it else it }
+
+/**
+ * 弹窗内「点一下进入下一步」的统一转场（全站所有二层弹窗共用）。
+ *
+ * 设计：旧内容先快速淡出并轻微后退，新内容稍晚 60ms 淡入 + 横向滑入 + 极轻缩放；
+ * 两层用 336ms 同步过渡高度，避免两个步骤内容高度不同时面板硬切。
+ * 返回时方向镜像（[forward] = false），不再始终从左往右硬推。
+ * 所有数值只在这里定义，其他文件不要另写一套 tween。
+ */
+fun dialogStepTransform(forward: Boolean): androidx.compose.animation.ContentTransform {
+    val dir = if (forward) 1 else -1
+    // 旧内容先退（较短、轻淡出 + 轻微缩小），新内容稍后入场（淡入 + 小位移 + 微缩放），
+    // 两层有 70ms 交叠，不会出现「一闪就换了」或空白一帧。
+    val enter = fadeIn(tween(240, delayMillis = 70, easing = PageMotion.Easing)) +
+        slideInHorizontally(tween(340, delayMillis = 70, easing = PageMotion.Easing)) { dir * it / 10 } +
+        androidx.compose.animation.scaleIn(
+            animationSpec = tween(340, delayMillis = 70, easing = PageMotion.Easing),
+            initialScale = 0.97f,
+        )
+    val exit = fadeOut(tween(180, easing = PageMotion.Easing)) +
+        slideOutHorizontally(tween(300, easing = PageMotion.Easing)) { -dir * it / 14 } +
+        androidx.compose.animation.scaleOut(
+            animationSpec = tween(300, easing = PageMotion.Easing),
+            targetScale = 0.98f,
+        )
+    return androidx.compose.animation.ContentTransform(
+        targetContentEnter = enter,
+        initialContentExit = exit,
+        sizeTransform = androidx.compose.animation.SizeTransform(
+            clip = false,
+            sizeAnimationSpec = { _, _ -> tween(360, easing = PageMotion.Easing) },
+        ),
+    )
+}

@@ -44,6 +44,30 @@ internal class SmbConnection(
     private val shares = HashMap<String, DiskShare>()
     private val shareLock = Any()
 
+    /** 当前还开着几个随机读句柄（播放流、预览句柄池）；>0 时连接不能被当作空闲丢弃 */
+    private val openReaders = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 最近一次有请求落到这条连接上的时间，用于识别「空闲到可能已被服务端静默断开」的旧连接 */
+    @Volatile
+    var lastUsedAt: Long = System.currentTimeMillis()
+        private set
+
+    fun markUsed() {
+        lastUsedAt = System.currentTimeMillis()
+    }
+
+    /**
+     * 连接是否已经空闲到不能直接复用。
+     *
+     * 2026-12-28 真机实测：进入一个目录后空闲约 4 分钟，下一条目录请求复用旧连接时
+     * `Session.connectTree` 等了整整 25 秒才报 Timeout，页面上就是「连接超时 / 刷新超时」。
+     * 服务端或系统省电把空闲 SMB 会话静默回收后，本机 socket 仍是 ESTABLISHED、`isAlive`
+     * 照样 true，只能等满请求超时才发现。超过 [IDLE_REUSE_MS] 且没有打开的读句柄时，
+     * 直接换一条新连接（一次 TCP+认证握手，百毫秒级），比把用户按在 25 秒超时上划算得多。
+     */
+    fun isIdleUnused(now: Long, idleMs: Long): Boolean =
+        openReaders.get() == 0 && now - lastUsedAt >= idleMs
+
     val isAlive: Boolean get() = runCatching { connection.isConnected }.getOrDefault(false)
 
     /** 已协商的方言，用于日志与「为什么这么慢」的排查 */
@@ -127,7 +151,7 @@ internal class SmbConnection(
             session.connectShare("IPC$")
         } catch (t: Throwable) {
             Log.i("SmbClient", "IPC$ 不可用，无法枚举共享：${t.javaClass.simpleName} ${t.message}")
-            throw SmbFailure("服务器不允许查询共享列表，请手动填写共享目录", short = "无法列出共享", cause = t)
+            throw SmbFailure("服务器不允许查询共享列表，请手动填写共享文件夹", short = "无法列出共享", cause = t)
         }
         try {
             try {
@@ -169,7 +193,7 @@ internal class SmbConnection(
                 if (t is SmbFailure) throw t
                 // 已经连上 IPC$、但打开 srvsvc / 枚举被拒（例如 STATUS_ACCESS_DENIED）：
                 // 这属于服务器不允许列出共享，不要让它以「认证失败」或原始 NTSTATUS 冒出。
-                throw SmbFailure("服务器不允许查询共享列表，请手动填写共享目录", short = "无法列出共享", cause = t)
+                throw SmbFailure("服务器不允许查询共享列表，请手动填写共享文件夹", short = "无法列出共享", cause = t)
             }
         } finally {
             runCatching { ipc.close() }
@@ -179,7 +203,7 @@ internal class SmbConnection(
     /** 打开共享内的文件做随机读。调用方负责 close()。 */
     fun openReader(loc: SmbPath.Loc): SmbRandomReader {
         if (loc.share.isEmpty()) throw SmbFailure(NoShareHint)
-        if (loc.path.isEmpty()) throw SmbFailure("这是一个共享根目录，不是文件")
+        if (loc.path.isEmpty()) throw SmbFailure("这是一个共享根文件夹，不是文件")
         // **网络往返必须在锁外**（2026-12-14 真机实锤「出图越来越低 + 动不动超时」）。
         //
         // 原实现把「取共享 + openFile()(CREATE) + getLength()(QUERY_INFO)」整段包进
@@ -207,7 +231,8 @@ internal class SmbConnection(
             EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
         )
         val total = runCatching { file.getLength() }.getOrDefault(0L)
-        return SmbRandomReader(file, total)
+        openReaders.incrementAndGet()
+        return SmbRandomReader(file, total) { openReaders.updateAndGet { maxOf(0, it - 1) } }
     }
 
     /**
@@ -255,7 +280,7 @@ internal class SmbConnection(
 
         /** 列表/读取缺少共享名时的兜底提示（正常浏览会先经 IPC$ 枚举，不会走到这里） */
         const val NoShareHint =
-            "请填写共享目录，例如 media"
+            "请填写共享文件夹，例如 media"
 
         /**
          * 全局共享的配置。
@@ -295,8 +320,15 @@ internal class SmbConnection(
             // 之前 withTimeout(20s) 同时把读、写、事务设成 20s，稍慢的 4K 抽帧/播放读
             // 会被打断；现在分别设置：
             .withTransactTimeout(3, TimeUnit.SECONDS)
-            .withWriteTimeout(10, TimeUnit.SECONDS)
+            // 预览读的 10s 写等待同样会打断大片段 READ 请求（真机 s75: Timed out
+            // waiting for 10000 ms），与读/通用超时一并对齐到 25s。
+            .withWriteTimeout(25, TimeUnit.SECONDS)
             .withReadTimeout(25, TimeUnit.SECONDS)
+            // smbj 默认的 `withTimeout` 只有 10 秒（控制请求等待应答），
+            // 真机日志 `s75: Timed out waiting for 10000 ms` 正是它打断了 4K 蓝光
+            // 26~38MB 片段的 READ 应答等待。补上与 withReadTimeout 同档的 25 秒，
+            // 让大体积视频有足够时间返回，不再反复超时、始终出不了图。
+            .withTimeout(25, TimeUnit.SECONDS)
             // **soTimeout / readTimeout 从 60s 收到 20s**（2026-12-13 用户报
             // 「偶尔出图时还是会导致连接超时」）。
             //

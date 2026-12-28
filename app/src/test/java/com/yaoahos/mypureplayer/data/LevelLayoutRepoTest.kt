@@ -19,15 +19,15 @@ class LevelLayoutRepoTest {
 
     @Test
     fun smbKeys_includeServerAndFolder() {
-        val root = LevelLayoutRepo.smbKey(7L, "smb://192.168.31.10/Media/")
-        val child = LevelLayoutRepo.smbKey(7L, "smb://192.168.31.10/media/剧集/")
-        val otherServer = LevelLayoutRepo.smbKey(8L, "smb://192.168.31.10/Media/")
+        val root = LevelLayoutRepo.smbKey(7L, "smb://192.168.1.10/Media/")
+        val child = LevelLayoutRepo.smbKey(7L, "smb://192.168.1.10/media/剧集/")
+        val otherServer = LevelLayoutRepo.smbKey(8L, "smb://192.168.1.10/Media/")
         assertEquals("smb:7:Media/", root)
         assertEquals("smb:7:media/剧集", child)
         assertNotEquals(root, child)
         assertNotEquals(root, otherServer)
         // 不同主机但同共享/路径：层级键不含 host，改服务器地址后仍对得上
-        assertEquals(root, LevelLayoutRepo.smbKey(7L, "smb://192.168.31.20/Media"))
+        assertEquals(root, LevelLayoutRepo.smbKey(7L, "smb://192.168.1.20/Media"))
     }
 
     @Test

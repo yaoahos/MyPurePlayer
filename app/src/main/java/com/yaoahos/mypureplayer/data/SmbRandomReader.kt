@@ -23,6 +23,8 @@ import java.io.IOException
 class SmbRandomReader internal constructor(
     private val file: File,
     private val totalLength: Long,
+    /** 关闭回调：SmbConnection 用它维护「当前还有几个打开的读句柄」 */
+    private val onClose: (() -> Unit)? = null,
 ) : Closeable {
 
     private var position = 0L
@@ -78,6 +80,7 @@ class SmbRandomReader internal constructor(
         if (closed) return
         closed = true
         runCatching { file.close() }
+        runCatching { onClose?.invoke() }
     }
 
     private companion object {

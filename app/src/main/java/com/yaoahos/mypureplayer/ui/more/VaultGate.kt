@@ -35,7 +35,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -449,7 +449,7 @@ fun VaultUnlockPanel(
         val fingerprintSlot: (@Composable () -> Unit)? =
             if (config.biometric && activity != null && VaultBiometric.available(context)) {
                 {
-                    IconButton(onClick = { unlockWithBiometric() }) {
+                    GlassIconButton(onClick = { unlockWithBiometric() }) {
                         Icon(Icons.Rounded.Fingerprint, contentDescription = "指纹解锁")
                     }
                 }

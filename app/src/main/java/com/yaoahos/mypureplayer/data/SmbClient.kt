@@ -71,6 +71,9 @@ object SmbClient {
     /** 投屏供流专用连接：大文件经本机 HTTP 喂电视时，不与本机播放、缩略图抽帧抢同一条 SMB 会话 */
     private val castConnections = ConcurrentHashMap<Key, SmbConnection>()
 
+    /** 空闲多久后不再直接复用连接（见 SmbConnection.isIdleUnused） */
+    private const val IDLE_REUSE_MS = 45_000L
+
     /**
      * 关闭连接用的单线程。半死连接上的 close 可能要等共享锁很久，
      * 放到这里执行就不会把起播预检、列表刷新这些调用方一起拖住。
@@ -122,9 +125,20 @@ object SmbClient {
             cachedGeneration = gen
             dropAllConnections()
         }
+        var conn = map[key]
+        // 空闲复用保护（2026-12-28 真机「生图后进目录连接超时」）：服务端/系统会静默
+        // 回收空闲的 SMB 会话，而本机 socket 仍显示 ESTABLISHED；直接复用它，一次
+        // TREE_CONNECT 要等满 25 秒请求超时，上层 12 秒的列表等待早已报「刷新超时」。
+        // 空闲超过阈值且没有打开的读句柄时，主动丢弃换新连接（重新握手约百毫秒）。
+        if (conn != null && conn.isIdleUnused(System.currentTimeMillis(), IDLE_REUSE_MS)) {
+            if (map.remove(key, conn)) {
+                closeLater(conn)
+                connectionGeneration.remove(key)
+                conn = null
+            }
+        }
         // 建连（最长 20s 的 TCP 握手）放在 map 之外做，再用 putIfAbsent 原子登记：
         // computeIfAbsent 会把建连关进桶锁，同 key 并发请求会被一起阻塞到超时。
-        var conn = map[key]
         if (conn != null && connectionGeneration[key] != gen) {
             // 兜底：池子里还有换代之前建的连接（dropAll 之前已被别的线程取出）
             map.remove(key)?.let { closeLater(it) }
@@ -156,6 +170,7 @@ object SmbClient {
             }
         }
         return try {
+            conn.markUsed()
             val result = try {
                 block(conn)
             } catch (t: Throwable) {
@@ -167,17 +182,21 @@ object SmbClient {
                 // 原子替换：两个线程同时重建时只有 replace 成功的那条进 map，
                 // 输家关掉自己新建的连接，改用赢家那条 —— 否则先建的那条会永久泄漏。
                 val fresh = openTracked(server)
+                fresh.markUsed()
                 if (map.replace(key, conn, fresh)) {
-                    runCatching { conn.close() }
+                    // 异步关旧连接：同步 close 可能被旧连接上阻塞的请求/共享锁拖住，
+                    // 把调用方（列表、起播预检）一起按到超时。
+                    closeLater(conn)
                     block(fresh)
                 } else {
-                    runCatching { fresh.close() }
+                    closeLater(fresh)
                     val winner = map[key] ?: run {
                         // 极端情况：赢家刚建完又被第三个线程移走。兜底重建一条
                         val again = openTracked(server)
                         map[key] = again
                         again
                     }
+                    winner.markUsed()
                     block(winner)
                 }
             }
@@ -591,7 +610,7 @@ object SmbClient {
                 }
                 SmbProbe(
                     emptyList(),
-                    hint = if (enumError != null) "服务器不允许列出共享，请填写共享目录" else "已连上服务器，请填写共享目录",
+                    hint = if (enumError != null) "服务器不允许列出共享，请填写共享文件夹" else "已连上服务器，请填写共享文件夹",
                 )
             }
         }.recoverCatching { e ->
@@ -798,8 +817,11 @@ object SmbClient {
      * 只计量真实 IO 阻塞，不被限速等待占用预算。令牌按本次读长度预扣，多路并发共享，
      * 7.5MB/s 下单个片段 21MB 约 2.8s，远小于 [READ_WATCHDOG_MS] 的 20s，安全。
      */
-    private const val PREVIEW_RATE_BYTES_PER_SEC = 7L * 1024 * 1024 + 512L * 1024
-    private const val PREVIEW_BURST_BYTES = 2L * 1024 * 1024
+    // 2026-12-28：切片段读量降到 3~12MB（1080p）并恢复顺序单路后，7.5MB/s 的令牌桶
+    // 对单张仍会凭空多等 1~2 秒；提到 12MB/s（突发 3MB）既保留「不出现几十 MB/s 洪峰」
+    // 的保护，又不给本来就只有一路的顺序读加人工延迟。
+    private const val PREVIEW_RATE_BYTES_PER_SEC = 12L * 1024 * 1024
+    private const val PREVIEW_BURST_BYTES = 3L * 1024 * 1024
 
     /** 令牌桶状态：单调消耗、按墙钟补充，全局共享一条 SMB 会话的预览带宽 */
     private val previewRateLock = Any()
@@ -812,7 +834,7 @@ object SmbClient {
      * 调用方在 [readRange] 入口、拿句柄锁之前 `delay(waitMs)`，等待期间协程挂起、不占线程；
      * 令牌按所有预览读的总吞吐补充，天然把多路并发的总带宽压在 [PREVIEW_RATE_BYTES_PER_SEC]。
      */
-    private fun chargePreviewBandwidth(bytes: Int): Long {
+    internal fun chargePreviewBandwidth(bytes: Int): Long {
         if (bytes <= 0) return 0L
         return synchronized(previewRateLock) {
             val now = System.nanoTime()
@@ -1150,6 +1172,14 @@ class SmbMediaDataSource(
      * 48MB 覆盖 moov（通常 <2MB）+ 首簇 + 邻近跳读，仍是有界预算。
      */
     private val budgetBytes: Long = 128L * 1024 * 1024,
+    /**
+     * 是否纳入预览带宽令牌桶（7.5MB/s）。
+     *
+     * 缩略图抽帧 / 时长探测用的实例传 true；播放与字幕读取传 false，避免拖慢首帧。
+     * 此前这个数据源完全绕过 [SmbClient.chargePreviewBandwidth]，大视频走 MMR 抽帧时
+     * 每次 miss 读 1MB、连读几十 MB，实测瞬时带宽冲到 26MB/s，把列目录与抽帧一起挤住。
+     */
+    private val rateLimited: Boolean = false,
 ) : MediaDataSource() {
 
     @Volatile
@@ -1262,6 +1292,21 @@ class SmbMediaDataSource(
             val want = minOf(target, budgetBytes - consumed, chunk.size.toLong())
                 .toInt().coerceAtLeast(1)
             if (want <= 0) return@synchronized -1
+            // 预览读纳入全局 7.5MB/s 令牌桶：readAt 是阻塞接口（MediaDataSource），
+            // 只能 Thread.sleep；有界等待，且不占 readRange 的句柄锁与看门狗预算。
+            if (rateLimited) {
+                val waitMs = SmbClient.chargePreviewBandwidth(want)
+                // 分段短睡：MMR 是多线程读，长时间持锁 sleep 会让另一路读线程
+                // 卡在窗口查找上，解码器容易输出半帧/半黑图；每段 ≤100ms 且随
+                // closed 及时退出，7.5MB/s 下 1MB 窗口最多等 ~85ms，通常无需分段。
+                var left = waitMs
+                while (left > 0 && !closed) {
+                    val slice = minOf(left, 100L)
+                    runCatching { Thread.sleep(slice) }
+                    left -= slice
+                }
+                if (closed) return@synchronized -1
+            }
             // 单次 read 不保证填满，循环读到 want 或真正 EOF 为止
             var read = 0
             while (read < want) {

@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -166,6 +167,8 @@ data class AppSettings(
     val incognito: Boolean = false,
     /** 启动时检查更新（默认开启：只在发现新版本时弹窗，平时静默） */
     val autoCheckUpdate: Boolean = true,
+    /** 更新渠道：默认 Gitee（国内直连），可切换 GitCode / GitHub，失败自动回退 */
+    val updateChannel: String = "gitee",
     /** 上次自动检查更新的时间，用于节流 */
     val lastUpdateCheck: Long = 0L,
     /** 播放中回到桌面 / 切任务时自动开启小窗 */
@@ -285,6 +288,16 @@ data class AppSettings(
      * 系统/用户当前的方向保持不变，手动旋转按钮仍可单独锁横/竖屏。
      */
     val followVideoOrientation: Boolean = true,
+    /** 是否显示含 .nomedia 标记的目录里被 MediaStore 忽略的视频 */
+    val showNomediaVideos: Boolean = false,
+    /** 是否显示以「.」开头的隐藏目录与隐藏视频文件 */
+    val showDotHiddenVideos: Boolean = false,
+    /** 只扫描指定本地文件夹；关闭时按原有全盘逻辑扫描 */
+    val scanSelectedFolders: Boolean = false,
+    /** 指定扫描的文件夹路径集合（递归包含其子目录），可为空 */
+    val scanFolderPaths: Set<String> = emptySet(),
+    /** 指定扫描的单条视频路径集合，可为空 */
+    val scanVideoPaths: Set<String> = emptySet(),
     /**
      * 排列与排序是否对页面的所有层级生效。
      *
@@ -355,6 +368,7 @@ class SettingsRepo(private val context: Context) {
         val resume = booleanPreferencesKey("resume")
         val incognito = booleanPreferencesKey("incognito")
         val autoCheckUpdate = booleanPreferencesKey("auto_check_update")
+        val updateChannel = stringPreferencesKey("update_channel")
         val lastUpdateCheck = longPreferencesKey("last_update_check")
         val pipOnHome = booleanPreferencesKey("pip_on_home")
         val networkGrid = booleanPreferencesKey("network_grid")
@@ -400,6 +414,14 @@ class SettingsRepo(private val context: Context) {
         val lastRemotePlayedPath = stringPreferencesKey("last_remote_played_path")
         val landscapeFlip = booleanPreferencesKey("landscape_flip")
         val followVideoOrientation = booleanPreferencesKey("follow_video_orientation")
+        val scanHiddenVideos = booleanPreferencesKey("scan_hidden_videos")
+        val showHiddenFolders = booleanPreferencesKey("show_hidden_folders")
+        val showHiddenFiles = booleanPreferencesKey("show_hidden_files")
+        val showNomediaVideos = booleanPreferencesKey("show_nomedia_videos")
+        val showDotHiddenVideos = booleanPreferencesKey("show_dot_hidden_videos")
+        val scanSelectedFolders = booleanPreferencesKey("scan_selected_folders")
+        val scanFolderPaths = stringSetPreferencesKey("scan_folder_paths")
+        val scanVideoPaths = stringSetPreferencesKey("scan_video_paths")
         val layoutAllLevels = booleanPreferencesKey("layout_all_levels")
         val playerTopActions = stringPreferencesKey("player_top_actions")
         val playerBottomActions = stringPreferencesKey("player_bottom_actions")
@@ -449,6 +471,7 @@ class SettingsRepo(private val context: Context) {
             resumePlayback = prefs[Keys.resume] ?: true,
             incognito = prefs[Keys.incognito] ?: false,
             autoCheckUpdate = prefs[Keys.autoCheckUpdate] ?: true,
+            updateChannel = UpdateChannel.fromKey(prefs[Keys.updateChannel]).key,
             lastUpdateCheck = prefs[Keys.lastUpdateCheck] ?: 0L,
             pipOnHome = prefs[Keys.pipOnHome] ?: true,
             networkGrid = prefs[Keys.networkGrid] ?: true,
@@ -494,6 +517,16 @@ class SettingsRepo(private val context: Context) {
             lastRemotePlayedPath = prefs[Keys.lastRemotePlayedPath] ?: "",
             landscapeFlip = prefs[Keys.landscapeFlip] ?: true,
             followVideoOrientation = prefs[Keys.followVideoOrientation] ?: true,
+            // 旧版单开关 / 上一版两开关平滑迁移到 .nomedia 与 . 开头两路
+            showNomediaVideos = prefs[Keys.showNomediaVideos]
+                ?: prefs[Keys.showHiddenFolders]
+                ?: (prefs[Keys.scanHiddenVideos] ?: false),
+            showDotHiddenVideos = prefs[Keys.showDotHiddenVideos]
+                ?: prefs[Keys.showHiddenFiles]
+                ?: (prefs[Keys.scanHiddenVideos] ?: false),
+            scanSelectedFolders = prefs[Keys.scanSelectedFolders] ?: false,
+            scanFolderPaths = prefs[Keys.scanFolderPaths] ?: emptySet(),
+            scanVideoPaths = prefs[Keys.scanVideoPaths] ?: emptySet(),
             layoutAllLevels = prefs[Keys.layoutAllLevels] ?: true,
             playerTopActions = prefs[Keys.playerTopActions] ?: "",
             playerBottomActions = prefs[Keys.playerBottomActions] ?: "",
@@ -515,6 +548,15 @@ class SettingsRepo(private val context: Context) {
     suspend fun warmUp() {
         runCatching { settings.first() }
     }
+
+    /**
+     * 读当前已落盘的设置快照。
+     *
+     * 写开关后立刻扫描时不能用 [currentOrNull]：它是 flow 收集器异步刷新的缓存，
+     * DataStore 写入刚返回时可能还没追上，扫描就会按旧开关值判断「显示 .nomedia / . 开头」
+     * 与「指定扫描范围」，表现为开关切换后列表没按新范围刷新。
+     */
+    suspend fun freshSnapshot(): AppSettings = settings.first()
 
     /** 配置恢复：与导出一一对应，一次 edit 写完，避免每写一项目录就触发一次重组 */
     suspend fun restore(s: ConfigBackup.BackupSettings) {
@@ -539,6 +581,7 @@ class SettingsRepo(private val context: Context) {
             it[Keys.exitPlayerWhenDone] = s.exitPlayerWhenDone
             it[Keys.resume] = s.resumePlayback
             it[Keys.autoCheckUpdate] = s.autoCheckUpdate
+            it[Keys.updateChannel] = UpdateChannel.fromKey(s.updateChannel).key
             it[Keys.pipOnHome] = s.pipOnHome
             it[Keys.networkGrid] = s.networkGrid
             it[Keys.networkSort] = s.networkSort
@@ -578,6 +621,11 @@ class SettingsRepo(private val context: Context) {
             it[Keys.lastRemotePlayedPath] = s.lastRemotePlayedPath
             it[Keys.landscapeFlip] = s.landscapeFlip
             it[Keys.followVideoOrientation] = s.followVideoOrientation
+            it[Keys.showNomediaVideos] = s.showNomediaVideos
+            it[Keys.showDotHiddenVideos] = s.showDotHiddenVideos
+            it[Keys.scanSelectedFolders] = s.scanSelectedFolders
+            it[Keys.scanFolderPaths] = s.scanFolderPaths.toSet()
+            it[Keys.scanVideoPaths] = s.scanVideoPaths.toSet()
             it[Keys.layoutAllLevels] = s.layoutAllLevels
             it[Keys.playerTopActions] = s.playerTopActions
             it[Keys.playerBottomActions] = s.playerBottomActions
@@ -669,6 +717,11 @@ class SettingsRepo(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.autoCheckUpdate] = value }
     }
 
+    suspend fun setUpdateChannel(raw: String) {
+        val key = UpdateChannel.fromKey(raw).key
+        context.settingsDataStore.edit { it[Keys.updateChannel] = key }
+    }
+
     suspend fun setLastUpdateCheck(value: Long) {
         context.settingsDataStore.edit { it[Keys.lastUpdateCheck] = value }
     }
@@ -742,6 +795,26 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun setFollowVideoOrientation(value: Boolean) {
         context.settingsDataStore.edit { it[Keys.followVideoOrientation] = value }
+    }
+
+    suspend fun setShowNomediaVideos(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.showNomediaVideos] = value }
+    }
+
+    suspend fun setShowDotHiddenVideos(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.showDotHiddenVideos] = value }
+    }
+
+    suspend fun setScanSelectedFolders(value: Boolean) {
+        context.settingsDataStore.edit { it[Keys.scanSelectedFolders] = value }
+    }
+
+    suspend fun setScanFolderPaths(value: Set<String>) {
+        context.settingsDataStore.edit { it[Keys.scanFolderPaths] = value }
+    }
+
+    suspend fun setScanVideoPaths(value: Set<String>) {
+        context.settingsDataStore.edit { it[Keys.scanVideoPaths] = value }
     }
 
     /**

@@ -76,7 +76,50 @@ class LocalVideoRepo(private val context: Context) {
      */
     private suspend fun publishFromMediaStore(): Int = withContext(Dispatchers.IO) {
         try {
-            val found = queryMediaStore()
+            val settingsNow = Graph.settings.freshSnapshot()
+            val onlySelected = settingsNow.scanSelectedFolders
+            // 开启了「指定扫描范围」但一个都没选：本地视频就是空，不再把全盘结果漏出来
+            val selectedRoots = if (onlySelected) {
+                settingsNow.scanFolderPaths.map { it.trimEnd('/') }.filter(String::isNotBlank)
+            } else emptyList()
+            val selectedVideos = if (onlySelected) settingsNow.scanVideoPaths else emptySet()
+            if (onlySelected && selectedRoots.isEmpty() && selectedVideos.isEmpty()) {
+                if (_videos.value.isNotEmpty()) _videos.value = emptyList()
+                return@withContext 0
+            }
+            val all = queryMediaStore()
+            val base = if (onlySelected) {
+                all.filter { item ->
+                    val path = item.localPath ?: return@filter false
+                    path in selectedVideos ||
+                        selectedRoots.any { root -> path == root || path.startsWith("$root/") }
+                }
+            } else all
+            val folderKeys = base.mapNotNull { item ->
+                item.localPath?.substringBeforeLast('/')?.let { dir -> dir to item.folderKey }
+            }.toMap()
+            val found = if (settingsNow.showDotHiddenVideos || settingsNow.showNomediaVideos) {
+                val knownPaths = base.mapNotNull { it.localPath }.toHashSet()
+                val roots = if (onlySelected) selectedRoots.map(::File) else hiddenScanRoots()
+                val extras = if (onlySelected) {
+                    selectedVideos.mapNotNull { path ->
+                        val file = File(path)
+                        if (!file.isFile || !file.canRead() || path in knownPaths ||
+                            !Formats.isVideo(file.name) ||
+                            excludedFromHiddenScan(file)
+                        ) return@mapNotNull null
+                        val dotFile = HiddenScanPolicy.isHiddenFileName(file.name)
+                        val dotDir = HiddenScanPolicy.isHiddenPath(path.substringBeforeLast('/'))
+                        val nomedia = HiddenScanPolicy.hasNomedia(file.parentFile ?: return@mapNotNull null)
+                        val allowed = (dotFile || dotDir) && settingsNow.showDotHiddenVideos ||
+                            nomedia && settingsNow.showNomediaVideos
+                        if (allowed) file.toHiddenVideoItem(file.length(), folderKeys) else null
+                    }
+                } else emptyList()
+                (base + extras + scanHiddenVideos(settingsNow, knownPaths + selectedVideos, folderKeys, roots))
+                    .distinctBy { it.localPath ?: it.id }
+                    .sortedByDescending { it.dateModified }
+            } else base
             // 切 tab / ON_RESUME 会重复扫描。内容没变时不替换列表对象，
             // 避免整页重组造成"切到首页闪一下"。只有真正增删/改动才更新。
             if (found != _videos.value) _videos.value = found
@@ -96,6 +139,38 @@ class LocalVideoRepo(private val context: Context) {
         } catch (t: Throwable) {
             android.util.Log.e("LocalVideoRepo", "扫描失败", t)
             _videos.value.size
+        }
+    }
+
+    /**
+     * 「指定扫描范围」选择页的候选视频：按当前两个隐藏开关全量算出本机所有
+     * 可见视频，**不受 scanSelectedFolders / 已选集合影响**。
+     *
+     * 选择页只展示这些候选视频所在的文件夹，因此不会出现「选进去却没有视频」的
+     * 空文件夹；同时隐藏目录 / 点开头文件的可见性完全跟随那两个显示开关，
+     * 与本地列表的口径一致。
+     */
+    suspend fun scanCandidates(): List<VideoItem> = withContext(Dispatchers.IO) {
+        try {
+            val settingsNow = Graph.settings.freshSnapshot()
+            val base = queryMediaStore()
+            if (settingsNow.showDotHiddenVideos || settingsNow.showNomediaVideos) {
+                val knownPaths = base.mapNotNull { it.localPath }.toHashSet()
+                val folderKeys = base.mapNotNull { item ->
+                    item.localPath?.substringBeforeLast('/')?.let { dir -> dir to item.folderKey }
+                }.toMap()
+                (base + scanHiddenVideos(settingsNow, knownPaths, folderKeys, hiddenScanRoots()))
+                    .distinctBy { it.localPath ?: it.id }
+                    .sortedByDescending { it.dateModified }
+            } else {
+                base
+            }
+        } catch (e: SecurityException) {
+            android.util.Log.w("LocalVideoRepo", "候选扫描被拒绝", e)
+            emptyList()
+        } catch (t: Throwable) {
+            android.util.Log.e("LocalVideoRepo", "候选扫描失败", t)
+            emptyList()
         }
     }
 
@@ -152,6 +227,130 @@ class LocalVideoRepo(private val context: Context) {
                 publishFromMediaStore()
             }
         }
+    }
+
+    /**
+     * 隐藏视频的补充扫描（由「.nomedia 忽略」「. 开头隐藏」两个开关分别控制）。
+     *
+     * `.nomedia` 目录与 `.` 开头的文件/目录都不在 MediaStore 中，只能文件遍历；
+     * 借鉴两阶段并行扫描：先递归收集候选文件（只 readdir），再固定线程池并行 stat。
+     * 同目录的隐藏视频复用 MediaStore 条目的 folderKey，避免被拆成两个文件夹。
+     */
+    private suspend fun scanHiddenVideos(
+        settingsNow: AppSettings,
+        knownPaths: Set<String>,
+        folderKeys: Map<String, String>,
+        roots: List<File>,
+    ): List<VideoItem> = withContext(Dispatchers.IO) {
+        if (!settingsNow.showDotHiddenVideos && !settingsNow.showNomediaVideos) return@withContext emptyList()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager()
+        ) return@withContext emptyList()
+
+        val batches = mutableListOf<List<File>>()
+        for (root in roots) {
+            collectHiddenBatches(
+                root, 0, inNomedia = false, inDotHidden = false,
+                showNomedia = settingsNow.showNomediaVideos,
+                showDotHidden = settingsNow.showDotHiddenVideos,
+                into = batches,
+            )
+        }
+        if (batches.isEmpty()) return@withContext emptyList()
+
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val out = java.util.Collections.synchronizedList(ArrayList<VideoItem>())
+        try {
+            for (batch in batches) {
+                pool.execute {
+                    for (file in batch) {
+                        val path = file.absolutePath
+                        if (path in knownPaths) continue
+                        val size = runCatching { file.length() }.getOrDefault(0L)
+                        if (size <= 0L) continue
+                        out.add(file.toHiddenVideoItem(size, folderKeys))
+                    }
+                }
+            }
+        } finally {
+            pool.shutdown()
+            runCatching { pool.awaitTermination(15, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        val items = out.toList()
+        // 隐藏视频不在 MediaStore 中，后台补齐时长与缩略图，避免列表上长时间空白
+        if (items.isNotEmpty()) {
+            verifyScope.launch {
+                // 只补时长；缩略图交给卡片按可见性请求，避免后台提前失败留下失败记录
+                items.forEach { item ->
+                    com.yaoahos.mypureplayer.media.Thumbnails.ensureDuration(context, item)
+                }
+            }
+        }
+        items
+    }
+
+    private fun hiddenScanRoots(): List<File> {
+        val roots = linkedSetOf<String>()
+        Environment.getExternalStorageDirectory().absolutePath.let { roots += it }
+        context.getExternalFilesDirs(null).filterNotNull().forEach { dir ->
+            val path = dir.absolutePath
+            val cut = path.substringBefore("/Android/", "")
+            if (cut.isNotBlank() && cut != path) roots += cut
+        }
+        return roots.map { File(it) }.filter { it.isDirectory }
+    }
+
+    private fun collectHiddenBatches(
+        dir: File,
+        depth: Int,
+        inNomedia: Boolean,
+        inDotHidden: Boolean,
+        showNomedia: Boolean,
+        showDotHidden: Boolean,
+        into: MutableList<List<File>>,
+    ) {
+        if (depth > 8) return
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+        val nomediaHere = inNomedia || (showNomedia && HiddenScanPolicy.hasNomedia(dir))
+        val dotHere = inDotHidden || (showDotHidden && HiddenScanPolicy.isDotHiddenFolder(dir))
+        val here = mutableListOf<File>()
+        for (child in children) {
+            if (excludedFromHiddenScan(child)) continue
+            if (child.isDirectory) {
+                collectHiddenBatches(
+                    child, depth + 1, nomediaHere, dotHere, showNomedia, showDotHidden, into,
+                )
+            } else if (child.isFile && Formats.isVideo(child.name)) {
+                val byNomedia = showNomedia && nomediaHere
+                val byDot = showDotHidden &&
+                    (dotHere || HiddenScanPolicy.isHiddenFileName(child.name))
+                if (byNomedia || byDot) here += child
+            }
+        }
+        if (here.isNotEmpty()) into += here
+    }
+
+    /** 回收站、保险箱、应用私有目录与系统残留目录一律不进入隐藏扫描 */
+    private fun excludedFromHiddenScan(file: File): Boolean =
+        HiddenScanPolicy.excludedPath(file.absolutePath, context.packageName)
+
+    private fun File.toHiddenVideoItem(size: Long, folderKeys: Map<String, String>): VideoItem {
+        val uri = android.net.Uri.fromFile(this).toString()
+        val folder = parentFile
+        val folderPath = folder?.absolutePath.orEmpty()
+        return VideoItem(
+            id = uri,
+            title = Formats.stripExtension(name),
+            fileName = name,
+            uri = uri,
+            source = MediaSource.LOCAL,
+            sizeBytes = size,
+            dateModified = lastModified(),
+            folderName = folder?.name.orEmpty(),
+            // 与同目录的 MediaStore 条目共用分组键，避免隐藏视频单独成一组
+            folderKey = folderKeys[folderPath] ?: folderPath,
+            localPath = absolutePath,
+        )
     }
 
     private fun queryMediaStore(): List<VideoItem> {

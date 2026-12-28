@@ -51,7 +51,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -124,6 +124,8 @@ import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
+import com.yaoahos.mypureplayer.ui.components.selectionCounts
 import com.yaoahos.mypureplayer.ui.more.VaultSetupDialog
 import com.yaoahos.mypureplayer.ui.more.VaultUnlockDialog
 import kotlinx.coroutines.delay
@@ -161,6 +163,17 @@ fun LocalScreen(
     // null = 全部视频（首页）；非 null = 本页所在的文件夹目的地（固定不变）。
     // 目录层级改由 NavHost 目的地承载：进文件夹 push、返回 pop，不再在页内改这个值。
     val currentFolderKey: String? = initialFolderKey
+    // 进入本层文件夹时记下真实目录路径并跨扫描刷新保持：
+    // 隐藏视频的 folderKey 是目录绝对路径、MediaStore 条目是 bucketId，
+    // 去掉开头「.」重命名后 folderKey 会变，但目录没变。按路径兜底匹配就不会
+    // 出现「当前文件夹没有视频」，也不需要换路由（换路由会闪一下像移动）。
+    val folderPathState = remember(currentFolderKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(currentFolderKey, videos) {
+        if (currentFolderKey != null && folderPathState.value == null) {
+            folderPathState.value = videos.firstOrNull { it.folderKey == currentFolderKey }
+                ?.localPath?.substringBeforeLast('/')
+        }
+    }
     val levelKey = com.yaoahos.mypureplayer.data.LevelLayoutRepo.localKey(currentFolderKey)
     val levelLayouts by Graph.levelLayouts.layouts.collectAsStateWithLifecycle()
     // 全局模式读设置；逐层模式优先读本层保存值，没改过则沿用全局当前值作为起点
@@ -242,11 +255,15 @@ fun LocalScreen(
 
     HideShellBottomBar(selection.active)
 
-    BackHandler(enabled = selection.active && !searchOpen) { selection.exit() }
     var infoFolder by remember { mutableStateOf<FolderGroup?>(null) }
     var pendingFolderDelete by remember { mutableStateOf<FolderGroup?>(null) }
     var renameItem by remember { mutableStateOf<VideoItem?>(null) }
+    var renameError by remember { mutableStateOf(false) }
     var infoItem by remember { mutableStateOf<VideoItem?>(null) }
+    // 详情弹窗打开时返回键只关弹窗，不能顺手把选择态也退掉
+    BackHandler(enabled = selection.active && !searchOpen && infoItem == null && infoFolder == null) {
+        selection.exit()
+    }
     var dirOp by remember { mutableStateOf<Pair<VideoItem, Boolean>?>(null) } // item to copyFlag
     var vaultSetupOpen by remember { mutableStateOf(false) }
     // 待隐藏内容：group 非空表示整目录隐藏，保险箱里才会还原成一个文件夹；
@@ -409,8 +426,12 @@ fun LocalScreen(
     // 旧实现对着整个本地库做一次 filter + sortedWith，再在结果里挑出本目录的视频。
     // 首页（几千条）需要这样；但进了文件夹页只要本目录那几十上百条，却也把全库
     // 重新排一遍 —— 每次进入都是一次纯属白干的主线程开销，视频越多越明显。
-    val baseVideos = remember(videos, currentFolderKey) {
-        if (currentFolderKey == null) videos else videos.filter { it.folderKey == currentFolderKey }
+    val folderPath = folderPathState.value
+    val baseVideos = remember(videos, currentFolderKey, folderPath) {
+        if (currentFolderKey == null) videos else videos.filter { v ->
+            v.folderKey == currentFolderKey ||
+                (folderPath != null && v.localPath?.substringBeforeLast('/') == folderPath)
+        }
     }
     // 播放队列用这份：只按页面排序，不含搜索过滤 —— 搜索只影响显示
     val orderedAll = remember(baseVideos, sortKey, ascending, durationTick, cloudRestoredMarks) {
@@ -495,14 +516,21 @@ fun LocalScreen(
 
     // 「在文件夹中显示」的目标定位：瞬时滚动到目标卡片，不引入新动画。
     // 列表前面可能有文件夹行（首页场景），算上偏移；文件夹目的地里 visibleFolders 为空。
-    val gridState = rememberLazyGridState()
+    val localKeys = remember(visibleFolders, visibleVideos) {
+        visibleFolders.map { "d${it.key}" } + visibleVideos.map { it.id }
+    }
+    val gridState = rememberRestoredGridState(localKeys, localKeys.isNotEmpty())
     val focusIndex = remember(visibleVideos, activeFocus) {
         if (activeFocus.isBlank()) -1
         else visibleVideos.indexOfFirst { FileLocation.matches(it, activeFocus) }
     }
+    // 定位只做一次：返回播放页后数据重载可能再次触发本 effect，若不限一次
+    // 会把用户原本的滚动位置强行拽回 focus 条目（「返回列表位置不对」）。
+    var focusAppliedFor by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(activeFocus, focusIndex, visibleVideos.size, visibleFolders.size, browseMode, gridMode) {
-        if (focusIndex < 0) return@LaunchedEffect
+        if (focusIndex < 0 || activeFocus.isBlank() || focusAppliedFor == activeFocus) return@LaunchedEffect
         gridState.scrollToItem((visibleFolders.size + focusIndex).coerceAtLeast(0))
+        focusAppliedFor = activeFocus
     }
 
     // 切换排序 → **回到页面顶部**（2026-12-14 用户要求）。
@@ -614,8 +642,12 @@ fun LocalScreen(
         runBusyInternal(text, showProgress = true, block, onDone)
     }
 
-    fun runBusy(text: String, block: suspend () -> String) {
-        runBusyInternal(text, showProgress = false, block = { block() })
+    fun runBusy(
+        text: String,
+        onDone: ((Boolean) -> Unit)? = null,
+        block: suspend () -> String,
+    ) {
+        runBusyInternal(text, showProgress = false, block = { block() }, onDone = onDone)
     }
 
     // 目录层级改由 NavHost 目的地承载后，这一层不再是「页内位移」，而是整页转场：
@@ -634,7 +666,7 @@ fun LocalScreen(
                     actions = {
                         val allKeys = visibleFolders.map { "d:${it.key}" } + visibleVideos.map { "v:${it.id}" }
                         val allSelected = allKeys.isNotEmpty() && selectedCount == allKeys.size
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             // 取消全选只清勾选项，不退出选择态
                             if (allSelected) selection.clear()
                             else selection.replaceAll(allKeys)
@@ -658,19 +690,18 @@ fun LocalScreen(
                     title = if (currentFolderKey == null) "本地视频" else currentFolderName,
                     subtitle = when {
                         videos.isEmpty() -> "自动扫描本机视频"
-                        currentFolderKey != null -> "${scopedVideos.size} 个视频"
-                        browseMode == 2 -> "共 ${videos.size} 个视频"
-                        else -> "共 ${videos.size} 个视频 · ${groups.size} 个文件夹"
+                        // 与各类选择页同一口径：只显示本页面实际存在的类别与数量
+                        else -> selectionCounts(visibleFolders.size, visibleVideos.size)
                     },
                     onBack = if (currentFolderKey != null) ({ navController.popBackStack() }) else null,
                     actions = {
                         // 没有视频时搜索/排序都没有对象，右上角只留返回键。
                         // 用全量 videos 而不是 visible*：搜索没命中时按钮必须还在，否则关不掉搜索。
                         if (videos.isNotEmpty()) {
-                            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                            GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                                 Icon(Icons.Rounded.Search, contentDescription = "搜索")
                             }
-                            IconButton(onClick = {
+                            GlassIconButton(onClick = {
                                 sortDraft = MediaSortDraft(gridMode, sortName, ascending, browseMode)
                                 sortScrollSnapshot = gridState.firstVisibleItemIndex to
                                     gridState.firstVisibleItemScrollOffset
@@ -747,12 +778,17 @@ fun LocalScreen(
                         },
                         SelectionAction(Icons.Rounded.DriveFileRenameOutline, "重命名", enabled = canAct && soloVideo != null) {
                             soloVideo?.let { guarded { renameItem = it } }
+                            // 与「重置缩略图」「删除」一致：打开重命名就退出选择态，
+                            // 否则改名刷新后页面仍停留在已选择 N 项，选中项还是旧条目。
+                            selection.exit()
                         },
                         SelectionAction(Icons.Rounded.ContentCopy, "复制到…", enabled = canAct && soloVideo != null) {
                             soloVideo?.let { guarded { dirOp = it to true } }
+                            selection.exit()
                         },
                         SelectionAction(Icons.AutoMirrored.Rounded.DriveFileMove, "移动到…", enabled = canAct && soloVideo != null) {
                             soloVideo?.let { guarded { dirOp = it to false } }
+                            selection.exit()
                         },
                         // 「重置缩略图」本地也有，排在「删除」上方：破坏性操作放最后。
                         //
@@ -766,7 +802,8 @@ fun LocalScreen(
                             // 与网络页同一个图标：同一个动作在不同页面不该长得不一样
                             Icons.Rounded.Refresh,
                             "重置缩略图",
-                            enabled = canAct && soloVideo != null,
+                            // 关闭缩略图时不生成新封面，重置也没有意义，置灰
+                            enabled = canAct && soloVideo != null && settings.thumbnails,
                         ) {
                             val target = soloVideo
                             selection.exit()
@@ -813,13 +850,14 @@ fun LocalScreen(
                             ) {
                                 val targets = selectedVideos
                                 if (targets.isNotEmpty()) pendingHistoryDelete = targets
+                                selection.exit()
                             }
                         },
                     ),
                     moreSheetTitle = if (selectedCount == 1) {
                         soloVideo?.title ?: soloGroup?.name ?: "更多操作"
                     } else "已选择 $selectedCount 项",
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                 )
             }
         },
@@ -876,7 +914,7 @@ fun LocalScreen(
                         columns = adaptiveMediaGridCells(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -921,7 +959,7 @@ fun LocalScreen(
                         columns = listRowColumns(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 4.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -1041,14 +1079,46 @@ fun LocalScreen(
     renameItem?.let { item ->
         RenameDialog(
             item = item,
-            onDismiss = { renameItem = null },
-            onConfirm = { newName ->
+            isError = renameError,
+            onTextChange = { renameError = false },
+            onDismiss = {
                 renameItem = null
-                runBusy("正在重命名…") {
-                    val fresh = Graph.local.freshById(item.id) ?: item
-                    FileOps.rename(context, fresh, newName).fold(
-                        onSuccess = { "已重命名为 $newName" },
-                        onFailure = { IssueText.reason(it, "重命名失败") },
+                renameError = false
+            },
+            onConfirm = { newName ->
+                // 与播放列表重命名完全同一套处理：点确定先同步校验同名冲突，
+                // 不关弹窗、不置灰、不进忙碌遮罩、不触发列表重扫，顶部错误卡 + 标红；
+                // 否则弹窗底下会闪一下黑影（runBusy 的遮罩/扫描引起的窗口重排）。
+                val ext = item.fileName.substringAfterLast('.', "")
+                val target = if (ext.isBlank()) newName else "$newName.$ext"
+                val clash = item.localPath?.let { path ->
+                    File(path).parentFile?.let { dir -> File(dir, target).exists() }
+                } == true
+                if (clash) {
+                    renameError = true
+                    Notice.error("同名文件已存在")
+                    return@RenameDialog
+                }
+                // 与播放列表重命名完全同一套处理：不弹忙碌遮罩、不关弹窗、不触发重扫，
+                // 成功才关弹窗并后台静默刷新列表；失败保留输入、输入框标红 + 顶部错误卡。
+                scope.launch {
+                    // 不回查 freshById：那会先触发一次全量扫描，弹窗还开着时就刷新底层列表，
+                    // 表现为重命名瞬间弹窗底部页面闪一下。当前条目来自刚加载的列表，直接用即可。
+                    val result = runCatching { FileOps.rename(context, item, newName) }
+                        .getOrElse { Result.failure(it) }
+                    result.fold(
+                        onSuccess = {
+                            renameItem = null
+                            renameError = false
+                            Notice.success("已重命名为 $newName")
+                            Graph.local.scan(silent = true)
+                            // 不再换路由：本层文件夹已按真实目录路径兜底匹配，
+                            // 隐藏属性变化后仍留在同一页，普通重命名一样无闪动。
+                        },
+                        onFailure = {
+                            renameError = true
+                            Notice.error(IssueText.reason(it, "重命名失败"))
+                        },
                     )
                 }
             },
@@ -1077,10 +1147,8 @@ fun LocalScreen(
                         val onProgress: (Float) -> Unit = { report(it, null) }
                         val result = if (isCopy) FileOps.copyTo(context, fresh, dir, onProgress)
                         else FileOps.moveTo(context, fresh, dir, onProgress)
-                        result.fold(
-                            onSuccess = { if (isCopy) "复制完成" else "移动完成" },
-                            onFailure = { IssueText.reason(it, "操作失败") },
-                        )
+                        result.unwrapUserError("操作失败")
+                        if (isCopy) "复制完成" else "移动完成"
                     },
                     onDone = { ok ->
                         if (ok) {
@@ -1214,8 +1282,8 @@ fun LocalScreen(
     pendingDelete?.let { item ->
         ConfirmDialog(
             title = "删除视频",
-            message = "「${item.fileName}」将移入回收站，可从回收站恢复。",
-            confirmText = "移入回收站",
+            message = "是否将「${item.fileName}」移入回收站？可从回收站恢复。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingDelete = null
@@ -1229,8 +1297,7 @@ fun LocalScreen(
                             Graph.forgetGone(listOf(fresh))
                             "文件已不在原位置，列表已刷新"
                         } else {
-                            Graph.trash.moveToTrash(fresh).fold(
-                                onSuccess = {
+                            Graph.trash.moveToTrash(fresh).unwrapUserError("删除失败").let {
                                     // 文件已经不在原处：历史和播放列表里的这一条同时摘掉
                                     Graph.forgetGone(listOf(fresh))
                                     // **观察一段时间看它会不会被云同步送回来**：
@@ -1253,9 +1320,7 @@ fun LocalScreen(
                                         )
                                     }
                                     "已移入回收站"
-                                },
-                                onFailure = { IssueText.reason(it, "删除失败") },
-                            )
+                            }
                         }
                     }
                 }
@@ -1267,8 +1332,8 @@ fun LocalScreen(
     pendingMultiDelete?.let { targets ->
         ConfirmDialog(
             title = "删除视频",
-            message = "${targets.size} 个视频将移入回收站，可从回收站恢复。",
-            confirmText = "移入回收站",
+            message = "是否将这 ${targets.size} 个视频移入回收站？可从回收站恢复。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingMultiDelete = null
@@ -1313,8 +1378,8 @@ fun LocalScreen(
     pendingHistoryDelete?.let { targets ->
         ConfirmDialog(
             title = "删除观看记录",
-            message = "已选中的 ${targets.size} 个视频的观看记录将被删除，不会删除视频文件。",
-            confirmText = "删除",
+            message = "是否删除已选中的 ${targets.size} 个视频的观看记录？不会删除视频文件。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingHistoryDelete = null
@@ -1335,8 +1400,8 @@ fun LocalScreen(
     pendingFolderDelete?.let { group ->
         ConfirmDialog(
             title = "删除文件夹里的视频",
-            message = "「${group.name}」里的 ${group.videos.size} 个视频将移入回收站，可从回收站恢复。",
-            confirmText = "移入回收站",
+            message = "是否将「${group.name}」里的 ${group.videos.size} 个视频移入回收站？可从回收站恢复。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingFolderDelete = null
@@ -1447,10 +1512,7 @@ private fun hideToVault(
                 val overall = ((index + p) / count).coerceIn(0f, 1f)
                 val name = request.items.getOrNull(index)?.fileName
                 report(overall, if (total > 1 && name != null) "第 ${index + 1}/$total 个 · $name" else name)
-            }.fold(
-
-
-                onSuccess = { count ->
+            }.unwrapUserError("移入失败").let { count ->
                     // 加密成功后明文已删除，历史和播放列表里的对应条目一并摘掉
                     Graph.forgetGone(request.items)
                     // **只有「隐藏保存」才需要观察回填**（2026-12-15 修正）。
@@ -1483,9 +1545,7 @@ private fun hideToVault(
                         }
                     }
                     "已将 $count 个视频移入保险箱"
-                },
-                onFailure = { IssueText.reason(it, "移入失败") },
-            )
+            }
         } finally {
             // 在本地页解锁只服务于这一次加密动作，做完就把数据密钥从内存里收掉。
             // 否则「刚隐藏过视频」会变成之后进入保险箱免认证的通行证。
@@ -1524,6 +1584,19 @@ fun startPlayback(
         navController.openPlayer(item)
     }
 }
+
+/**
+ * 把业务失败从「成功字符串」里摘出来，转成异常交给 runBusy 的失败通道。
+ *
+ * 以前多处写 `result.fold(onSuccess = { "完成" }, onFailure = { IssueText.reason(...) })`，
+ * 返回的是一个普通 String；runBusy 只把它当成功文案，于是「同名文件已存在」
+ * 这类失败会以绿色成功提示弹出、弹窗还会被关掉。抛出的中文文案被 IssueText.reason
+ * 判为已润色原样透出，最终走 Notice.error（红色）并保留用户输入。
+ */
+private fun <T> Result<T>.unwrapUserError(fallback: String): T = fold(
+    onSuccess = { it },
+    onFailure = { throw IllegalStateException(IssueText.reason(it, fallback)) },
+)
 
 /** 自动扫描的最小间隔：来回切页时不必每次都查一遍 MediaStore */
 private const val AUTO_SCAN_MIN_GAP_MS = 1_500L

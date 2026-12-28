@@ -114,6 +114,24 @@ class ServerRepo(context: Context) {
         _credentialKeyLost.value = cipher.keyLost
     }
 
+    /** 名称是否已被其它服务器占用（trim + 大小写不敏感） */
+    suspend fun nameTaken(name: String, excludeId: Long = 0L): Boolean = rw.withLock {
+        val q = name.trim()
+        _servers.value.any { it.id != excludeId && it.name.trim().equals(q, ignoreCase = true) }
+    }
+
+    /** 外部 smb:// 链接自动导入时，若同名已存在则补一个区分后缀，避免撞名 */
+    fun uniqueName(base: String): String {
+        val clean = base.trim().ifBlank { "SMB 共享" }
+        if (_servers.value.none { it.name.trim().equals(clean, ignoreCase = true) }) return clean
+        var suffix = 2
+        while (true) {
+            val candidate = "$clean ($suffix)"
+            if (_servers.value.none { it.name.trim().equals(candidate, ignoreCase = true) }) return candidate
+            suffix++
+        }
+    }
+
     suspend fun upsert(server: SmbServer): SmbServer = rw.withLock {
         // 新增时如果配置与已有条目完全一致，就地改那一条而不是再存一份：
         // 否则「再添加一次同样的地址」就会在列表里叠出重复卡片。
@@ -268,6 +286,12 @@ class StreamRepo(context: Context) {
     suspend fun load() {
         _streams.value = store.read()
         loaded = true
+    }
+
+    /** 名称是否已被其它串流占用（trim + 大小写不敏感） */
+    suspend fun nameTaken(name: String, excludeId: Long = 0L): Boolean = rw.withLock {
+        val q = name.trim()
+        _streams.value.any { it.id != excludeId && it.name.trim().equals(q, ignoreCase = true) }
     }
 
     suspend fun add(name: String, url: String): StreamItem = rw.withLock {
@@ -762,7 +786,13 @@ class PlaylistRepo(context: Context) {
             .thenByDescending { it.pinnedAt }
             .thenBy { it.createdAt }
 
-    /** 新建（重名允许，靠 id 区分）；返回新列表供界面直接进入 */
+    /** 名称是否已被其它播放列表占用（trim + 大小写不敏感） */
+    suspend fun nameTaken(name: String, excludeId: String? = null): Boolean = rw.withLock {
+        val q = name.trim()
+        _playlists.value.any { it.id != excludeId && it.name.trim().equals(q, ignoreCase = true) }
+    }
+
+    /** 新建（由界面先做重名校验）；返回新列表供界面直接进入 */
     suspend fun create(name: String): Playlist = rw.withLock {
         val item = Playlist(
             id = "pl-${System.currentTimeMillis()}-${(1000..9999).random()}",

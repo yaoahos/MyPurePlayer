@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -39,8 +40,12 @@ import com.yaoahos.mypureplayer.data.AppStorage
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.StorageParts
 import com.yaoahos.mypureplayer.data.VaultRepo
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.togetherWith
 import com.yaoahos.mypureplayer.ui.Routes
+import com.yaoahos.mypureplayer.ui.dialogStepTransform
 import com.yaoahos.mypureplayer.ui.navigateOnce
+import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import com.yaoahos.mypureplayer.ui.components.GlassDialogButton
@@ -158,25 +163,25 @@ fun StorageScreen(navController: NavHostController) {
             StorageGroup("可以直接清理") {
                 StorageRow(
                     title = "播放历史",
-                    subtitle = "历史记录、续播进度等观看数据；清除后不删除视频文件",
+                    subtitle = "观看记录与续播进度",
                     size = p?.history,
                     onClick = { confirm = ClearTarget.HISTORY },
                 )
                 StorageRow(
                     title = "缩略图缓存",
-                    subtitle = "封面、时长、宽高与取帧片段",
+                    subtitle = "封面、时长与取帧片段",
                     size = p?.thumbnails,
                     onClick = { confirm = ClearTarget.THUMBNAILS },
                 )
                 StorageRow(
                     title = "其它缓存",
-                    subtitle = "字幕缓存、安装包与保险箱临时文件",
+                    subtitle = "字幕、安装包与临时文件",
                     size = p?.cache,
                     onClick = { confirm = ClearTarget.CACHE },
                 )
                 StorageRow(
                     title = "崩溃日志",
-                    subtitle = "应用异常退出时的堆栈记录",
+                    subtitle = "异常退出记录",
                     size = p?.logs,
                     onClick = { logDialog = true },
                 )
@@ -215,7 +220,7 @@ fun StorageScreen(navController: NavHostController) {
         ConfirmDialog(
             title = target.title,
             message = target.message(parts),
-            confirmText = "清除",
+            confirmText = "确定",
             destructive = true,
             confirmEnabled = targetSize > 0L,
             onConfirm = {
@@ -245,14 +250,16 @@ fun StorageScreen(navController: NavHostController) {
         LogDialog(
             size = parts?.logs,
             onExport = {
-                logDialog = false
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
                 saveLogs.launch("MyPurePlayer-日志-$stamp.txt")
             },
             onClear = {
-                logDialog = false
-                confirm = ClearTarget.LOGS
+                scope.launch {
+                    AppStorage.clearLogs(context)
+                    reload++
+                    Notice.success(ClearTarget.LOGS.done)
+                }
             },
             onDismiss = { logDialog = false },
         )
@@ -276,43 +283,69 @@ private fun LogDialog(
     onDismiss: () -> Unit,
 ) {
     val hasLogs = size != null && size > 0L
-    AlertDialog(
-        shape = RoundedCornerShape(26.dp),
-        containerColor = androidx.compose.ui.graphics.Color.Transparent,
-        tonalElevation = 0.dp,
-        modifier = Modifier.alertDialogGlassSurface(),
-        onDismissRequest = onDismiss,
-        title = { Text("崩溃日志", style = MaterialTheme.typography.headlineSmall) },
-        text = {
-            Text(
-                if (hasLogs) {
-                    "共 ${Formats.formatSize(size)}。导出为一个文本文件；清除不影响播放与设置。"
-                } else {
-                    "暂无日志。应用异常退出时才会记录。"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        },
-        confirmButton = {
-            // 破坏性动作放最右：与全站确认框「取消在左、确定在右」的扫读顺序一致
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassDialogButton(
-                    onClick = { onDismiss(); onExport() },
-                    enabled = hasLogs,
-                    tone = GlassButtonTone.Accent,
-                ) { Text("导出") }
-                GlassDialogButton(
-                    onClick = { onDismiss(); onClear() },
-                    enabled = hasLogs,
-                    tone = GlassButtonTone.Danger,
-                ) { Text("清除") }
+    var confirming by remember { mutableStateOf(false) }
+    // 与「加入播放列表 → 新建列表」共用应用内浮层与同一套二层转场，
+    // 不再关闭一个 Dialog 窗口再开另一个（窗口 dim 会让状态栏颜色跳一下）
+    GlassChoiceDialog(title = "崩溃日志", onDismiss = onDismiss) {
+        AnimatedContent(
+            targetState = confirming,
+            transitionSpec = { dialogStepTransform(forward = targetState) },
+            label = "dialog-step",
+        ) { step ->
+            if (step) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        "是否清除全部崩溃日志${if (size != null && size > 0L) "（${Formats.formatSize(size)}）" else ""}？",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(com.yaoahos.mypureplayer.ui.components.DialogActionGap))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlassDialogButton(onClick = { confirming = false }) { Text("返回") }
+                        Spacer(Modifier.width(8.dp))
+                        GlassDialogButton(
+                            tone = GlassButtonTone.Danger,
+                            onClick = { onClear(); onDismiss() },
+                        ) { Text("确定") }
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        if (hasLogs) {
+                            "共 ${Formats.formatSize(size)}。导出为一个文本文件；清除不影响播放与设置。"
+                        } else {
+                            "暂无日志。应用异常退出时才会记录。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(com.yaoahos.mypureplayer.ui.components.DialogActionGap))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlassDialogButton(
+                            onClick = { onDismiss(); onExport() },
+                            enabled = hasLogs,
+                            tone = GlassButtonTone.Accent,
+                        ) { Text("导出") }
+                        Spacer(Modifier.width(8.dp))
+                        GlassDialogButton(
+                            onClick = { confirming = true },
+                            enabled = hasLogs,
+                            tone = GlassButtonTone.Danger,
+                        ) { Text("清除") }
+                    }
+                }
             }
-        },
-        dismissButton = {
-            GlassDialogButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
+        }
+    }
 }
 
 /** 三个可清理项。用枚举而不是三份布尔，免得同时弹出两个确认框 */private enum class ClearTarget(val title: String, val done: String) {
@@ -343,10 +376,10 @@ private fun LogDialog(
         }
         val amount = if (size != null) "（${Formats.formatSize(size)}）" else ""
         return when (this) {
-            THUMBNAILS -> "将删除全部已缓存的封面与时长信息$amount，下次浏览列表时会重新生成。"
-            CACHE -> "将删除字幕缓存、安装包与保险箱临时文件$amount。正在下载的更新会被取消。"
-            LOGS -> "将删除全部崩溃日志$amount，不影响播放与设置。"
-            HISTORY -> "删除播放历史$amount，视频文件不受影响"
+            THUMBNAILS -> "是否清除全部缩略图缓存$amount？下次浏览列表时会重新生成。"
+            CACHE -> "是否清除其它缓存$amount？包含字幕缓存、安装包与保险箱临时文件，正在下载的更新将被取消。"
+            LOGS -> "是否清除全部崩溃日志$amount？"
+            HISTORY -> "是否清除播放历史$amount？视频文件不受影响。"
         }
     }
 }

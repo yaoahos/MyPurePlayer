@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -103,8 +104,6 @@ import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -184,6 +183,7 @@ import com.yaoahos.mypureplayer.ui.components.DurationBadge
 import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.glassPressable
+import com.yaoahos.mypureplayer.ui.components.glassPressLevel
 import com.yaoahos.mypureplayer.ui.components.WrapLineBreak
 import com.yaoahos.mypureplayer.ui.components.wrapText
 import com.yaoahos.mypureplayer.ui.components.roundedBitmap
@@ -629,14 +629,21 @@ private data class EditorMove(
 
 @Composable
 private fun EditorMoveButton(label: String, onClick: () -> Unit) {
-    Text(
-        label,
-        style = MaterialTheme.typography.labelSmall,
-        color = playerGlass().accent,
+    // 触控目标最小 48×40dp：文字只有 labelSmall 一小块，原先只有文字+8/6dp 内边距，
+    // 点在文字周围空白处没反应。padding 放进 clickable 之内，整块都可点。
+    Box(
         modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
             .glassPressable(radius = 10.dp, fillOverride = PlayerPressFill) { onClick() }
             .padding(horizontal = 8.dp, vertical = 6.dp),
-    )
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = playerGlass().accent,
+        )
+    }
 }
 
 /** 编辑面板的行高：拖动排序按它换算跨行数，改这里就不会出现「拖了一行跳两行」 */
@@ -905,16 +912,23 @@ fun PlayerScreen(navController: NavHostController) {
      * 刚播过的私密视频会留一张定格画面在最近任务里，截图也能直接存进相册。
      */
     val isVaultPlayback = state.item?.id?.startsWith("vault:") == true
-    DisposableEffect(isVaultPlayback) {
+    val vaultConfig by com.yaoahos.mypureplayer.data.Graph.vault.config.collectAsStateWithLifecycle()
+    // 保险箱视频只有在「保险箱内禁止截屏」开启时才上 FLAG_SECURE（默认开启）。
+    // 锁屏页/保险箱列表页的保护由 VaultScreen 负责；用户在保险箱「更多」里关掉开关后，
+    // 播放界面也同步放开，不再出现「页面上允许、视频里还挡着」的不一致。
+    val protectVaultScreen = isVaultPlayback && vaultConfig.blockCapture
+    DisposableEffect(protectVaultScreen, isVaultPlayback) {
         val window = activity?.window
-        if (isVaultPlayback) {
+        if (protectVaultScreen) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
+        } else if (isVaultPlayback) {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else if (!isVaultPlayback) {
+            // 仅在进入非保险箱视频时撤掉，避免误清 VaultScreen 仍在的保护标记
             window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         onDispose {
-            // 离开播放页/切到普通视频时撤掉：否则整个应用的截图都会被自己的保护挡住
-            if (isVaultPlayback) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            if (protectVaultScreen) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 
@@ -1364,6 +1378,16 @@ fun PlayerScreen(navController: NavHostController) {
         // 不经过 openPlayer 的入口（通知栏点回、画中画展开）在这里兜一次：
         // 播放器停在 IDLE 就按上次位置重新起播，别让页面停在黑屏上。
         Playback.ensurePlayableOnEnter()
+    }
+
+    // 播完自动退出走与手动返回同一条「抓最后一帧 → 滑出」路径。
+    // 原来由 AppNav 直接 popBackStack：退出转场里 SurfaceView 不跟随淡出，
+    // 画面先变成一块黑底再淡掉，用户看到的就是退出瞬间整屏闪黑。
+    val autoExitSignal by Playback.exitPlayerSignal.collectAsStateWithLifecycle()
+    LaunchedEffect(autoExitSignal) {
+        if (autoExitSignal <= 0) return@LaunchedEffect
+        Playback.consumeExitPlayer()
+        exitPlayer()
     }
 
     // 小窗里播放状态/队列位置变化后刷新系统控制条：图标（播放/暂停）与
@@ -2220,7 +2244,15 @@ fun PlayerScreen(navController: NavHostController) {
                 // 「重试」对投屏失败是重试投屏（同一设备、当前进度），不是切回本机播放；
                 // 切换设备由顶栏投屏按钮负责，提示卡里不另放按钮。
                 // 文案统一「重试」，字号与上方提示一致（titleMedium）。
-                TextButton(onClick = { Playback.retryCastOrPlay() }) {
+                Box(
+                    Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .glassPressable(radius = 10.dp, fillOverride = PlayerPressFill) {
+                            Playback.retryCastOrPlay()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
                         "重试",
                         color = errorColor,
@@ -2644,8 +2676,8 @@ fun PlayerScreen(navController: NavHostController) {
     PlayerPopupCard(visible = showDecode, onDismiss = { showDecode = false }) {
         // 短菜单与长面板共用同一个标题组件（compact 只收窄留白，字号不变），
         // 这样「解码方式」和「播放列表」的标题读起来是同一个东西
-        GlassPanelHeader("解码方式", compact = true)
-        Spacer(Modifier.height(4.dp))
+        GlassPanelHeader("解码方式", compact = true, inset = 12.dp)
+        Spacer(Modifier.height(8.dp))
         listOf(true to "硬件解码", false to "软件解码").forEach { (hardware, label) ->
             GlassRow(
                 title = label,
@@ -2675,8 +2707,10 @@ fun PlayerScreen(navController: NavHostController) {
             // 面板里就是控制条放不下的按钮，操作方式一看便知，不再写副标题说明。
             subtitle = null,
             compact = true,
+            // 与下方 MoreActionRow 的 10dp 左内边距对齐：标题与图标落在同一条竖线上
+            inset = 10.dp,
         )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(8.dp))
         ReorderableActionRows(
             items = moreOrder,
             rowHeight = MoreRowHeight,
@@ -2742,8 +2776,9 @@ fun PlayerScreen(navController: NavHostController) {
             // 拖动/切换的操作说明一律不写：按钮长什么样就能看出怎么用。
             subtitle = null,
             compact = true,
+            inset = 10.dp,
         )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(8.dp))
         var topDraft by remember(showBarEditor) {
             mutableStateOf(PlayerAction.parse(appSettings.playerTopActions, BarSlot.TOP, portraitDefault))
         }
@@ -2814,22 +2849,30 @@ fun PlayerScreen(navController: NavHostController) {
                 onMove = ::moveTo,
             )
             Spacer(Modifier.height(6.dp))
-            TextButton(onClick = {
-                // 恢复默认：三段草稿都要跟着回到默认，否则界面上还是旧排列，
-                // 只有磁盘被改了 —— 这正是上一版「点了没反应」的原因。
-                // 落盘写空串（自动布局），这样横竖屏各自按默认规则收起。
-                val top = PlayerAction.defaults(BarSlot.TOP, portrait = false)
-                val bottom = PlayerAction.defaults(BarSlot.BOTTOM, portrait = false)
-                val hidden = PlayerAction.entries.filter { it !in top && it !in bottom }
-                topDraft = top
-                bottomDraft = bottom
-                hiddenDraft = hidden
-                uiScope.launch {
-                    Graph.settings.setPlayerTopActions("")
-                    Graph.settings.setPlayerBottomActions("")
-                    Graph.settings.setPlayerHiddenActions("")
-                }
-            }) {
+            // 与播放页其它按钮同一套 glassPressable 亮片（M3 TextButton 自带波纹，
+            // 与全局圆角淡片不是一种反馈）；48dp 整块触控区。
+            Box(
+                Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .glassPressable(radius = 10.dp, fillOverride = PlayerPressFill) {
+                        // 恢复默认：三段草稿都要跟着回到默认，否则界面上还是旧排列，
+                        // 只有磁盘被改了 —— 这正是上一版「点了没反应」的原因。
+                        // 落盘写空串（自动布局），这样横竖屏各自按默认规则收起。
+                        val top = PlayerAction.defaults(BarSlot.TOP, portrait = false)
+                        val bottom = PlayerAction.defaults(BarSlot.BOTTOM, portrait = false)
+                        val hidden = PlayerAction.entries.filter { it !in top && it !in bottom }
+                        topDraft = top
+                        bottomDraft = bottom
+                        hiddenDraft = hidden
+                        uiScope.launch {
+                            Graph.settings.setPlayerTopActions("")
+                            Graph.settings.setPlayerBottomActions("")
+                            Graph.settings.setPlayerHiddenActions("")
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 Text("恢复默认布局", color = playerGlass().accent)
             }
             Spacer(Modifier.height(4.dp))
@@ -2837,8 +2880,8 @@ fun PlayerScreen(navController: NavHostController) {
     }
 
     PlayerPopupCard(visible = showSpeed, onDismiss = { showSpeed = false }) {
-        GlassPanelHeader("播放速度", compact = true)
-        Spacer(Modifier.height(4.dp))
+        GlassPanelHeader("播放速度", compact = true, inset = 12.dp)
+        Spacer(Modifier.height(8.dp))
         listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { rate ->
             GlassRow(
                 title = if (rate == 1f) "1.0×（原速）" else "${rate}×",
@@ -2878,8 +2921,9 @@ fun PlayerScreen(navController: NavHostController) {
             title = "播放顺序",
             subtitle = "仅当前列表生效，不影响设置页",
             compact = true,
+            inset = 12.dp,
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(8.dp))
         listOf(
             PlayModes.NO_AUTO to Icons.Rounded.Pause,
             PlayModes.SEQUENCE to Icons.AutoMirrored.Rounded.Sort,
@@ -3063,7 +3107,7 @@ fun PlayerScreen(navController: NavHostController) {
                             Icon(
                                 Icons.Rounded.Refresh,
                                 contentDescription = "刷新设备列表",
-                                tint = glass.onGlassSecondary,
+                                tint = glass.onGlass,
                             )
                         }
                     }
@@ -3138,11 +3182,18 @@ fun PlayerScreen(navController: NavHostController) {
         )
     }
 
-    // 本地字幕目录：同样用浮层，从当前视频所在目录开始翻
+    // 本地字幕目录：同样用浮层，普通视频从当前视频所在目录开始翻；
+    // 保险箱（vault:）与回收站（trash:）视频不默认打开实际位置 —— 前者指向解密缓存、
+    // 后者指向 .trash 存储目录，都会暴露文件的真实位置，统一从「内部存储」起。
     if (showLocalSubs) {
         val startDir = remember(state.item?.id) {
-            state.item?.localPath?.let { File(it).parentFile }
-                ?: android.os.Environment.getExternalStorageDirectory()
+            val item = state.item
+            if (item == null || item.id.startsWith("vault:") || item.id.startsWith("trash:")) {
+                android.os.Environment.getExternalStorageDirectory()
+            } else {
+                item.localPath?.let { File(it).parentFile }
+                    ?: android.os.Environment.getExternalStorageDirectory()
+            }
         }
         LocalSubtitlePickerDialog(
             startDir = startDir,
@@ -3156,7 +3207,7 @@ fun PlayerScreen(navController: NavHostController) {
                         sizeBytes = runCatching { file.length() }.getOrDefault(0L),
                     ),
                 )
-                seekHint = "已加载字幕：${file.name}"
+                // 与切软字幕一致：只靠字幕面板里对应行选中表达，不再在播放界面弹提示
             },
         )
     }
@@ -3246,19 +3297,37 @@ private fun InfoSheetBody(
             .padding(top = 8.dp, bottom = 24.dp),
     ) {
         GlassPanelHeader(title = "视频详情")
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
 
         // 标题本来就由文件名推导而来，两行都写会显得重复，信息面板只保留文件名
         InfoItem("文件名", item.fileName.ifBlank { item.title })
         InfoItem("来源", sourceText)
         if (item.folderName.isNotBlank() && item.source == MediaSource.LOCAL) {
-            InfoItem("所在目录", item.folderName)
+            InfoItem("所在文件夹", item.folderName)
         }
         if (item.sizeBytes > 0L) InfoItem("大小", Formats.formatSize(item.sizeBytes))
         if (duration > 0L) InfoItem("时长", Formats.formatDuration(duration))
-        if (item.width > 0 && item.height > 0) {
-            InfoItem("分辨率", "${item.width} × ${item.height}")
+        // 分辨率与时长一样属于元数据：关闭缩略图时不能跟着一起消失。
+        // 条目自带 → Thumbnails 缓存 → 当场探测（网络读 256KB 容器头，IO 线程）。
+        val context = androidx.compose.ui.platform.LocalContext.current
+        var size by remember(item.id, item.uri) {
+            mutableStateOf(
+                if (item.width > 0 && item.height > 0) item.width to item.height
+                else com.yaoahos.mypureplayer.media.Thumbnails.cachedSize(context, item),
+            )
         }
+        LaunchedEffect(item.id, item.uri) {
+            if (size == null) {
+                size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.yaoahos.mypureplayer.media.Thumbnails.probeSize(
+                        context,
+                        item,
+                        allowMmrFallback = true,
+                    )
+                }
+            }
+        }
+        size?.let { (w, h) -> InfoItem("分辨率", "$w × $h") }
         // 动态范围与声音输出方式来自实时解析出的 Format，不是列表项缓存：
         // 起播后才会有值，解析不出来时整行不显示，不猜 SDR。
         if (dynamicRange.isNotBlank()) InfoItem("画面", dynamicRange)
@@ -3557,18 +3626,21 @@ private fun CastingView(
                         .widthIn(max = 520.dp)
                         .fillMaxWidth(),
                 ) {
-                    Slider(
-                        value = fraction,
-                        onValueChange = { if (!connecting) scrubbing = it },
-                        onValueChangeFinished = {
-                            if (!connecting && durationReady && scrubbing >= 0f) {
-                                onSeek((scrubbing * durationMs).toLong())
-                            }
-                            scrubbing = -1f
-                        },
-                        enabled = durationReady,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    // 投屏页也用播放页同一套白色波纹配置，不用 M3 默认主题色波纹
+                    PlayerGlassPress {
+                        Slider(
+                            value = fraction,
+                            onValueChange = { if (!connecting) scrubbing = it },
+                            onValueChangeFinished = {
+                                if (!connecting && durationReady && scrubbing >= 0f) {
+                                    onSeek((scrubbing * durationMs).toLong())
+                                }
+                                scrubbing = -1f
+                            },
+                            enabled = durationReady,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -3695,13 +3767,19 @@ private fun LevelHud(icon: ImageVector, fraction: Float, caption: String? = null
     val glass = playerGlass()
     val value = fraction.coerceIn(0f, 1f)
     Column(
-        modifier = Modifier.padding(horizontal = 26.dp, vertical = 20.dp),
+        // 宽度固定，不随百分比位数（1/2/3 位）或增强小字出现而变：
+        // 原先 Column 宽度由文字决定，手势每跨过 10% 就左右晃一下。
+        modifier = Modifier
+            .width(144.dp)
+            .padding(horizontal = 26.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
             "${(value * 100).roundToInt()}%",
             color = Color.White,
             style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
         // 音量推满后继续上滑进入增强段：条已经满格，用一行小字说明"多出来的是什么"
         if (caption != null) {
@@ -3710,6 +3788,8 @@ private fun LevelHud(icon: ImageVector, fraction: Float, caption: String? = null
                 caption,
                 color = glass.accent,
                 style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -3744,20 +3824,29 @@ private fun SeekHud(seek: GestureHud.Seek) {
     val sign = if (seek.deltaMs >= 0) "+" else "\u2212"
     Column(
         modifier = Modifier
+            // 与 LevelHud 同理：整块定宽，时间位数变化（0:05 ↔ 1:23:45）时左右不晃。
+            .width(232.dp)
             .padding(horizontal = 26.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 Formats.formatDuration(seek.targetMs),
                 color = Color.White,
                 style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             Text(
                 "$sign${Formats.formatDuration(abs(seek.deltaMs))}",
                 color = Color.White.copy(alpha = 0.82f),
                 style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
         }
         Spacer(Modifier.height(9.dp))
@@ -3870,35 +3959,26 @@ private fun TrackSheet(
             .padding(top = 8.dp, bottom = 22.dp),
     ) {
         GlassPanelHeader(title = "字幕与音轨", subtitle = "选择字幕轨道或配音音轨", inset = 4.dp)
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 全站播放弹窗的「标题栏 → 第一块内容」统一 8dp（标题栏自身已留 10dp），
+        // 之前各面板分别写 2/4/12dp，切着看行距忽紧忽松。
+        Spacer(Modifier.height(8.dp))
+        Row(
+            // 与标题、各行文字统一 16dp 左缘（外层 12 + 这里 4）
+            modifier = Modifier.padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             // 选中态只用一个淡主题色底 + 主题色文字：同一时刻只强调一次。
-            // 之前「底色 + 主题色边框 + 图标」三处同时强调，看起来像被框住的按钮
-            val chipColors = FilterChipDefaults.filterChipColors(
-                containerColor = Color.White.copy(alpha = 0.07f),
-                labelColor = glass.onGlassSecondary,
-                selectedContainerColor = glass.accent.copy(alpha = 0.22f),
-                selectedLabelColor = glass.accent,
-            )
+            // 按压反馈走全站 glassPressable（PlayerPressFill 亮片），不再用 M3 FilterChip 的默认波纹。
             listOf("字幕", "音轨").forEachIndexed { index, label ->
-                FilterChip(
+                GlassOptionChip(
+                    text = label,
                     selected = tab == index,
+                    unselectedColor = glass.onGlassSecondary,
                     onClick = { onTabChange(index) },
-                    label = { Text(label) },
-                    colors = chipColors,
-                    // M3 的 FilterChip 默认给未选中项画一圈描边，在深色玻璃上
-                    // 会变成一个抢眼的白色圆圈，让人误以为它是选中项。全部关掉，
-                    // 选中与否只靠「淡主题色底 + 主题色文字」表达。
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = tab == index,
-                        borderColor = Color.Transparent,
-                        selectedBorderColor = Color.Transparent,
-                    ),
                 )
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         if (tab == 0) {
             // 已加载的字幕在下面列表里就是勾选态，不用再单独提示"已自动加载"
@@ -3917,9 +3997,12 @@ private fun TrackSheet(
                 )
             }
             if (subtitleFiles.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                SubtitleSectionLabel(if (isSmb) "视频所在目录的同名字幕" else "同目录同名字幕")
-                Spacer(Modifier.height(4.dp))
+                // 与「字幕设置」分组同一节奏：分组前 12dp、标题后 6dp，
+                // 不再出现「外挂字幕」与上方关闭字幕行挤在一起、与下方文件行又疏密不一。
+                Spacer(Modifier.height(12.dp))
+                // 不直说「同文件夹同名字幕」：直接标成「外挂字幕」，用户看文件列表即可
+                SubtitleSectionLabel("外挂字幕")
+                Spacer(Modifier.height(6.dp))
                 // 用普通 Column 而不是 LazyColumn：外层已经有 verticalScroll，
                 // 同向嵌套滚动会导致IllegalArgumentException 崩溃；同时让字幕多时
                 // 下方的目录按钮也跟着整体滚动，而不是字幕单独滚、按钮固定。
@@ -4014,32 +4097,28 @@ private fun TrackSheet(
                 )
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
+            // 与「关闭字幕」、外挂字幕文件行完全同一个 SheetRow：字号、行高、内边距、
+            // 左缘 16dp、亮片与圆角全部一致；文件夹图标放行尾且用主前景色，不再置灰。
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                // 「打开目录」是**次级导航动作**，不是主操作：这里原本用强调色，
-                // 在同一屏里和"选中的字幕轨道"抢视线 —— 一个只是翻目录，一个才是在选，
-                // 两者都用高饱和强调色，用户反而分不清哪个是当前状态。
-                // 改成普通前景色（图标再降一档），选中态继续独占强调色。
-                TextButton(
+                SheetRow(
+                    title = "打开本地字幕文件夹",
+                    selected = false,
+                    icon = Icons.Rounded.FolderOpen,
+                    iconAtEnd = true,
+                    iconTint = glass.onGlass,
                     onClick = onBrowseLocalFolder,
-                    // 去掉 M3 默认的 16dp 内边距，让图标与各行文字一样从 16dp 起（外层 12 + 这里 4），
-                    // 文字与上面各行对齐（图标 24 + 6 间距 → 文字约 40dp，作为按钮组单独成列）
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
-                ) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = glass.onGlassSecondary)
-                    Spacer(Modifier.size(6.dp))
-                    Text("打开本地字幕目录", color = glass.onGlass)
-                }
+                )
                 // 本地视频没有网络目录，不显示这一项，避免点了只得到一句「当前不是网络视频」
                 if (isSmb) {
-                    TextButton(
+                    SheetRow(
+                        title = "打开网络字幕文件夹",
+                        selected = false,
+                        icon = Icons.Rounded.FolderOpen,
+                        iconAtEnd = true,
+                        iconTint = glass.onGlass,
                         onClick = onBrowseNetwork,
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = glass.onGlassSecondary)
-                        Spacer(Modifier.size(6.dp))
-                        Text("打开网络字幕目录", color = glass.onGlass)
-                    }
+                    )
                 }
             }
         } else {
@@ -4129,35 +4208,64 @@ private fun SubtitleStyleRow(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
         ) {
             options.forEachIndexed { index, text ->
-                FilterChip(
+                GlassOptionChip(
+                    text = text,
                     selected = index == selected,
-                    onClick = { onSelect(index) },
                     enabled = enabled,
-                    // 参数值由 labelSmall 提到 labelMedium：与行首标签同一字号，
-                    // 一行的「名称 + 取值」读起来是同一套排版。原来参数值比标签小一档，
-                    // 在窄侧栏里几乎看不清，用户反馈「配置参数颜色太淡、字也小」。
-                    label = { Text(text, style = MaterialTheme.typography.labelMedium) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = Color.White.copy(alpha = 0.07f),
-                        // 未选中值从 onGlassSecondary（62% 白）提到接近主色：
-                        // 62% 白在深色玻璃上偏灰，一眼扫过去参数像是不可用的。
-                        labelColor = glass.onGlass.copy(alpha = 0.92f),
-                        selectedContainerColor = glass.accent.copy(alpha = 0.22f),
-                        selectedLabelColor = glass.accent,
-                        // 置灰态：底与字一起压暗，明确读作「不可点」而不是「没选中」
-                        disabledContainerColor = Color.White.copy(alpha = 0.04f),
-                        disabledLabelColor = glass.onGlass.copy(alpha = 0.32f),
-                    ),
-                    // M3 默认给未选中项画一圈描边，深色玻璃上像颗抢眼的白色圆圈
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = index == selected,
-                        borderColor = Color.Transparent,
-                        selectedBorderColor = Color.Transparent,
-                    ),
+                    // 未选中值从 onGlassSecondary（62% 白）提到接近主色：
+                    // 62% 白在深色玻璃上偏灰，一眼扫过去参数像是不可用的。
+                    unselectedColor = glass.onGlass.copy(alpha = 0.92f),
+                    onClick = { onSelect(index) },
                 )
             }
         }
+    }
+}
+
+/**
+ * 播放弹窗里的选项片：视觉与原 FilterChip 完全一致（淡底 + 主题色选中），
+ * 但按压反馈统一走 [glassPressable] / [PlayerPressFill]，不再用 M3 默认波纹。
+ * 波纹在深色玻璃上会铺出一块生硬的圆形水纹，与全站圆角亮片不是同一套反馈。
+ */
+@Composable
+private fun GlassOptionChip(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    unselectedColor: Color = playerGlass().onGlass.copy(alpha = 0.92f),
+    onClick: () -> Unit,
+) {
+    val glass = playerGlass()
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minHeight = 32.dp)
+            .background(
+                when {
+                    !enabled -> Color.White.copy(alpha = 0.04f)
+                    selected -> glass.accent.copy(alpha = 0.22f)
+                    else -> Color.White.copy(alpha = 0.07f)
+                },
+                shape,
+            )
+            .glassPressable(
+                enabled = enabled,
+                radius = 8.dp,
+                fillOverride = PlayerPressFill,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            color = when {
+                !enabled -> glass.onGlass.copy(alpha = 0.32f)
+                selected -> glass.accent
+                else -> unselectedColor
+            },
+        )
     }
 }
 
@@ -4200,25 +4308,28 @@ private fun SubtitleDelayRow(valueMs: Long, enabled: Boolean, onChange: (Long) -
                     onChange(-stepMs)
                 }
             }
-            Text(
-                formatSubtitleShift(current),
+            // 归零点击区补到 44dp 高：原先只有 56×字高，点在读数上下空白处没反应
+            Box(
                 modifier = Modifier
                     .widthIn(min = 56.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
+                    .heightIn(min = 44.dp)
+                    .glassPressable(radius = 8.dp, fillOverride = PlayerPressFill) {
                         if (current != 0L) {
                             local = 0L
                             onChange(-current)
                         }
                     },
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                style = MaterialTheme.typography.labelLarge,
-                // 归零读数也用接近主色的亮度：原来 62% 白的「0s」在深色玻璃上
-                // 像灰色占位，用户以为这一行没配好。非零时用主题色已足够区分。
-                color = if (current == 0L) glass.onGlass.copy(alpha = 0.92f) else glass.onGlass,
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    formatSubtitleShift(current),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    style = MaterialTheme.typography.labelLarge,
+                    // 归零读数也用接近主色的亮度：原来 62% 白的「0s」在深色玻璃上
+                    // 像灰色占位，用户以为这一行没配好。非零时用主题色已足够区分。
+                    color = if (current == 0L) glass.onGlass.copy(alpha = 0.92f) else glass.onGlass,
+                )
+            }
             SubtitleStepButton(
                 "＋",
                 enabled = enabled && current < limitMs,
@@ -4298,28 +4409,34 @@ private fun SubtitleOffsetRow(value: Float, onChange: (Float) -> Unit, enabled: 
                     }
                 },
             )
-            Text(
-                when {
-                    currentPct > 0 -> "+$currentPct%"
-                    currentPct < 0 -> "$currentPct%"
-                    else -> "0%"
-                },
+            // 归零点击区补到 44dp 高：原先只有 56×字高
+            Box(
                 modifier = Modifier
                     .widthIn(min = 56.dp)
+                    .heightIn(min = 44.dp)
                     // 点读数回到默认位置：调歪了不用一路按减号
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
+                    .glassPressable(
                         enabled = enabled,
+                        radius = 8.dp,
+                        fillOverride = PlayerPressFill,
                     ) { if (currentPct != 0) { local = 0f; onChange(0f) } },
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                style = MaterialTheme.typography.labelLarge,
-                color = when {
-                    !enabled -> glass.onGlass.copy(alpha = 0.38f)
-                    currentPct == 0 -> glass.onGlass.copy(alpha = 0.92f)
-                    else -> glass.onGlass
-                },
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    when {
+                        currentPct > 0 -> "+$currentPct%"
+                        currentPct < 0 -> "$currentPct%"
+                        else -> "0%"
+                    },
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = when {
+                        !enabled -> glass.onGlass.copy(alpha = 0.38f)
+                        currentPct == 0 -> glass.onGlass.copy(alpha = 0.92f)
+                        else -> glass.onGlass
+                    },
+                )
+            }
             SubtitleStepButton(
                 "＋",
                 enabled = enabled && currentPct < maxUpPct,
@@ -4365,18 +4482,23 @@ private fun SubtitleBrightnessRow(value: Int, onChange: (Int) -> Unit) {
                     }
                 },
             )
-            Text(
-                "$current%",
+            // 恢复默认点击区补到 44dp 高：原先只有 56×字高
+            Box(
                 modifier = Modifier
                     .widthIn(min = 56.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { if (current != resetValue) { local = resetValue; onChange(resetValue) } },
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                style = MaterialTheme.typography.labelLarge,
-                color = glass.onGlass,
-            )
+                    .heightIn(min = 44.dp)
+                    .glassPressable(radius = 8.dp, fillOverride = PlayerPressFill) {
+                        if (current != resetValue) { local = resetValue; onChange(resetValue) }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "$current%",
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = glass.onGlass,
+                )
+            }
             SubtitleStepButton(
                 "＋",
                 enabled = current < 100,
@@ -4437,11 +4559,16 @@ private fun SubtitleStepButton(
         // 已经调到头：把状态收回来，别留一个永不退出的循环
         pressed = false
     }
-    Text(
-        text,
-        style = MaterialTheme.typography.labelLarge,
-        color = if (enabled) glass.accent else glass.onGlassSecondary,
+    // 触控目标补到 44dp：原先只有字形+12/8dp 内边距（约 38×36dp），
+    // 点在加减号四周的空白处没反应。用 Box 让字形在固定触控区内居中。
+    Box(
         modifier = Modifier
+            .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+            // 与全站玻璃亮片同一节奏：单击、长按连发期间都亮着同一层按压色
+            .background(
+                PlayerPressFill.copy(alpha = PlayerPressFill.alpha * glassPressLevel(pressed, enabled)),
+                RoundedCornerShape(8.dp),
+            )
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
@@ -4457,8 +4584,15 @@ private fun SubtitleStepButton(
                     },
                 )
             }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-    )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (enabled) glass.accent else glass.onGlassSecondary,
+        )
+    }
 }
 
 @Composable
@@ -4470,6 +4604,8 @@ private fun SheetRow(
     enabled: Boolean = true,
     /** 图标放行尾而不是行首：避免带图标的行把文字推右、和其它行对不齐 */
     iconAtEnd: Boolean = false,
+    /** 覆盖图标颜色：次级导航动作（打开字幕文件夹）需要主前景色，不置灰 */
+    iconTint: Color? = null,
 ) {
     // 面板统一是深色玻璃底。选中态同样不再"底色 + 文字 + 勾"三处同色：
     // 底色给一层很淡的强调色，文字保持高对比的白，只有图标与勾用强调色。
@@ -4500,7 +4636,7 @@ private fun SheetRow(
             Icon(
                 icon,
                 contentDescription = null,
-                tint = if (selected) glass.accent else glass.onGlassSecondary,
+                tint = iconTint ?: if (selected) glass.accent else glass.onGlassSecondary,
             )
             Spacer(Modifier.size(10.dp))
         }
@@ -4514,7 +4650,7 @@ private fun SheetRow(
             Icon(
                 icon,
                 contentDescription = null,
-                tint = if (selected) glass.accent else glass.onGlassSecondary,
+                tint = iconTint ?: if (selected) glass.accent else glass.onGlassSecondary,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.size(8.dp))
@@ -4903,54 +5039,63 @@ private fun PlayerTimeRow(
                                     .background(Color.White, CircleShape),
                             )
                         }
-                        Slider(
-                            value = fraction.coerceIn(0f, 1f),
-                            onValueChange = { scrubbingState.value = it },
-                            onValueChangeFinished = {
-                                // 必须读实时 State 而不是参数快照：点击轨道时 onValueChange 与
-                                // onValueChangeFinished 在同一帧内连续触发，参数尚未重组，
-                                // 读参数会得到 null，表现为「进度条点不动」
-                                scrubbingState.value?.let {
-                                    if (durationReady) Playback.seekTo((it * duration).toLong())
-                                }
-                                scrubbingState.value = null
-                            },
-                            // 长度未知时不让拖：拖了也只能定位到 0
-                            enabled = durationReady,
-                            // 拇指只负责手势，视觉由上面那枚自绘圆点承担
-                            thumb = {},
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.Transparent,
-                                activeTrackColor = Color.Transparent,
-                                inactiveTrackColor = Color.Transparent,
-                            ),
-                            modifier = Modifier.matchParentSize(),
-                        )
+                        PlayerGlassPress {
+                            Slider(
+                                value = fraction.coerceIn(0f, 1f),
+                                onValueChange = { scrubbingState.value = it },
+                                onValueChangeFinished = {
+                                    // 必须读实时 State 而不是参数快照：点击轨道时 onValueChange 与
+                                    // onValueChangeFinished 在同一帧内连续触发，参数尚未重组，
+                                    // 读参数会得到 null，表现为「进度条点不动」
+                                    scrubbingState.value?.let {
+                                        if (durationReady) Playback.seekTo((it * duration).toLong())
+                                    }
+                                    scrubbingState.value = null
+                                },
+                                // 长度未知时不让拖：拖了也只能定位到 0
+                                enabled = durationReady,
+                                // 拇指只负责手势，视觉由上面那枚自绘圆点承担
+                                thumb = {},
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.Transparent,
+                                    activeTrackColor = Color.Transparent,
+                                    inactiveTrackColor = Color.Transparent,
+                                ),
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        }
                     }
-                    Text(
-                        // 右侧在「总时长」与「剩余」之间切换：点一下变 -12:34，
-                        // 长片拖进度时更好判断还剩多少；再点回到总时长
-                        when {
-                            !durationReady -> "--:--"
-                            showRemaining ->
-                                "-" + Formats.formatDuration((duration - shownPosition).coerceAtLeast(0L))
-                            else -> Formats.formatDuration(duration)
-                        },
-                        color = if (durationReady) Color.White else Color.White.copy(alpha = 0.6f),
+                    // 右侧总时长点击区补成一整格（50dp 宽 × 32dp 高，与进度条同高）：
+                    // 原先 clickable 挂在 Text 上，可点区只有文字本身那一条（约 18dp 高），
+                    // 点在字上方/下方没反应。高度取 32dp 与同行进度条一致，不撑高底栏。
+                    Box(
                         modifier = Modifier
                             // 与左列同一套规则：固定列宽 + 文字居中，两段空隙恒等。
                             .width(TimeColumnWidth)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { if (durationReady) onToggleRemaining() },
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        style = if (barLandscape) {
-                            MaterialTheme.typography.labelSmall
-                        } else {
-                            MaterialTheme.typography.labelMedium
-                        },
-                    )
+                            .height(32.dp)
+                            .glassPressable(radius = 8.dp, fillOverride = PlayerPressFill) {
+                                if (durationReady) onToggleRemaining()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            // 右侧在「总时长」与「剩余」之间切换：点一下变 -12:34，
+                            // 长片拖进度时更好判断还剩多少；再点回到总时长
+                            when {
+                                !durationReady -> "--:--"
+                                showRemaining ->
+                                    "-" + Formats.formatDuration((duration - shownPosition).coerceAtLeast(0L))
+                                else -> Formats.formatDuration(duration)
+                            },
+                            color = if (durationReady) Color.White else Color.White.copy(alpha = 0.6f),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            style = if (barLandscape) {
+                                MaterialTheme.typography.labelSmall
+                            } else {
+                                MaterialTheme.typography.labelMedium
+                            },
+                        )
+                    }
                 }
 
 }

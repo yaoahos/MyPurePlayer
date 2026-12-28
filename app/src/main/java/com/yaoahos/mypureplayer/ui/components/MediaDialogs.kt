@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Environment
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.fadeIn
@@ -21,8 +22,12 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -86,6 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
 import com.yaoahos.mypureplayer.core.Formats
+import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.data.SortKey
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.media.Thumbnails
@@ -430,15 +436,34 @@ fun SelectionActionBar(
         }
     }
 
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+    // 悬浮在 Scaffold 内容之上而不占 bottomBar 高度：
+    // 测量子项时放开高度上限（不能用 requiredHeight(0.dp)，会把子项压成 0 高度而消失），
+    // 布局时向 Scaffold 报 0 高度并把整条玻璃栏向上放进内容区底部。
+    // 这样进入/退出选择态内容区高度不变（内层页不再伸展/上弹），
+    // 同时恢复上下 8dp 悬浮留白，不再贴底像一整条白色底栏。
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(
+                    constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity),
+                )
+                layout(placeable.width, 0) {
+                    placeable.place(0, -placeable.height)
+                }
+            },
+    ) {
     Box(
         modifier
+            .padding(vertical = 8.dp)
             // 平板/横屏下只把这条玻璃底限宽居中，四个按钮仍在条内均分铺开；
             // 不再去挤按钮间距——用户要收的是玻璃条本身，不是把按钮挪近。
             .widthIn(max = PageMetrics.DialogMaxWidth)
             .fillMaxWidth()
+            // 与壳层 MainBottomBar 同为 56dp：进入/退出选择态底栏高度不变，列表不上弹
+            .height(56.dp)
             .appGlassSurface(shape = RoundedCornerShape(28.dp), strong = true)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),
@@ -548,6 +573,8 @@ fun SelectionMoreSheet(
 @Composable
 fun RenameDialog(
     item: VideoItem,
+    isError: Boolean = false,
+    onTextChange: () -> Unit = {},
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
@@ -568,18 +595,31 @@ fun RenameDialog(
     AlertDialog(
         shape = RoundedCornerShape(PageMetrics.PanelRadius),
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
-        modifier = Modifier.alertDialogGlassSurface(),
+        modifier = Modifier
+            .widthIn(max = PageMetrics.DialogMaxWidth)
+            .alertDialogGlassSurface(),
         tonalElevation = 0.dp,
         // 玻璃底：与全站卡片同一套材质，弹窗压住内容时仍透出一点页面
         onDismissRequest = onDismiss,
         title = { Text("重命名") },
         text = {
             Column {
+                // AlertDialog 独立窗口会盖住根部 Notice，冲突提示挂在本窗口顶部
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                    contentAlignment = Alignment.TopCenter,
+                ) { NoticeHost(priority = 1) }
                 GlassTextField(
                     value = text,
-                    onValueChange = { text = it },
+                    onValueChange = {
+                        text = it
+                        onTextChange()
+                    },
                     label = "文件名",
                     suffix = suffixSlot,
+                    isError = isError,
                     // 保持单行隐藏式外观，但打开时把光标直接落末尾、末尾滚进可视区：
                     // 长名称靠拖动光标手柄横跨整段文字才够得到末尾，手指到屏幕边缘就拖不动。
                     initialCursorAtEnd = true,
@@ -669,7 +709,7 @@ fun MediaInfoDialog(item: VideoItem, onDismiss: () -> Unit) {
                     // 都只能让这一行显示「未知」，绝不能把异常抛回主线程导致闪退。
                     size = runCatching {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            Thumbnails.probeSize(context, item)
+                            Thumbnails.probeSize(context, item, allowMmrFallback = true)
                         }
                     }.getOrNull()
                 }
@@ -713,29 +753,41 @@ internal fun InfoRow(label: String, value: String, copyable: Boolean = false) {
             copied = false
         }
     }
+    // 行高完全由文字内容决定，与原版一致：不加 minHeight、不垂直居中，
+    // 这样「名称 / 位置 / 大小 / 时长 / 修改时间 / 来源」单行时高度统一。
+    // 复制区挂在值列 Column 上（整列宽、不撑高），标签与参数首行顶部对齐；
+    // 标签 52dp + 8dp 间距，四字标签「修改时间」也不会贴着参数。
     Row(verticalAlignment = Alignment.Top) {
         Text(
             label,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            // 标签占位收窄到 52dp：最长标签「总大小」三字在 labelMedium 下约 45dp，
-            // 52dp 足够且不再挤占值列（2026-12-15）。
             modifier = Modifier.width(52.dp),
         )
-        Column(Modifier.weight(1f)) {
+        Spacer(Modifier.width(8.dp))
+        Column(
+            Modifier
+                .weight(1f)
+                .then(
+                    if (copyable && value.isNotBlank() && value != "—") {
+                        Modifier
+                            // 亮片不能靠内边距撑开（2026-12-28 用户反馈：加了内边距后「位置」这一行
+                            // 的文字相对其它行缩进，上下几行对不齐）。改为文字位置完全不动，
+                            // 只让亮片自身向外扩一圈（expand），四角圆弧落在字形之外的空白区。
+                            .glassPressable(role = Role.Button, radius = 10.dp, expand = 5.dp) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+                                copied = true
+                            }
+                    } else Modifier,
+                ),
+        ) {
             Text(
                 // 换行规则见 TextWrap.kt：断行由排版器按可用宽度决定。
                 text = wrapText(value),
                 style = MaterialTheme.typography.bodySmall.copy(lineBreak = WrapLineBreak),
                 color = if (copied) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.onSurface,
-                modifier = if (copyable && value.isNotBlank() && value != "—") {
-                    Modifier.glassPressable(role = Role.Button, radius = 8.dp) {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText(label, value))
-                        copied = true
-                    }
-                } else Modifier,
             )
             // 长按面板本身会盖住页面，提示只能就地显示
             if (copied) {
@@ -842,19 +894,25 @@ fun DirPickerDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Text(
-                            text = if (index == 0) "内部存储" else file.name,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (file.absolutePath == current.absolutePath) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
+                        // 面包屑同样只有文字大小：补到 36dp 高、横向点按区放宽，文字垂直居中
+                        Box(
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .glassPressable(radius = 8.dp, role = Role.Button) { current = file }
-                                .padding(horizontal = 2.dp, vertical = 4.dp),
-                        )
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (index == 0) "内部存储" else file.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (file.absolutePath == current.absolutePath) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -882,7 +940,7 @@ fun DirPickerDialog(
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Spacer(Modifier.size(10.dp))
-                                Text("上级目录", style = MaterialTheme.typography.bodyMedium)
+                                Text("上级文件夹", style = MaterialTheme.typography.bodyMedium)
                             }
                         }
                     }
@@ -920,7 +978,7 @@ fun DirPickerDialog(
                 tone = GlassButtonTone.Accent,
             ) {
                 Text(
-                    "选择此目录",
+                    "选择此文件夹",
                     color = if (blocked) {
                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                     } else {
@@ -949,17 +1007,24 @@ fun PlaylistTargetSheet(
     var creating by remember { mutableStateOf(false) }
     var newName by rememberSaveable { mutableStateOf("") }
     var nameMissing by remember { mutableStateOf(false) }
-    GlassChoiceDialog(title = if (creating) "新建列表" else "加入播放列表", onDismiss = onDismiss) {
-        // 目标列表 ↔ 新建列表两个步骤之间做淡入淡出 + 轻微横滑，避免点「新建列表」后
-        // 内容瞬间跳变
+    GlassChoiceDialog(title = "加入播放列表", onDismiss = onDismiss) {
+        // 目标列表 ↔ 新建列表两个步骤之间做淡入淡出 + 轻微横滑 + 尺寸过渡，
+        // 标题保持不变，避免点「新建列表」后文字与高度一起瞬间跳变
         AnimatedContent(
             targetState = creating,
-            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(120)) },
-            label = "playlist-target-step",
+            transitionSpec = {
+                com.yaoahos.mypureplayer.ui.dialogStepTransform(forward = targetState)
+            },
+            label = "dialog-step",
         ) { isCreating ->
             if (isCreating) {
                 Column(Modifier.fillMaxWidth()) {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                        contentAlignment = Alignment.TopCenter,
+                    ) { NoticeHost(priority = 1) }
                     Text(
                         "创建后直接把所选视频加入新列表",
                         style = MaterialTheme.typography.bodySmall,
@@ -970,14 +1035,14 @@ fun PlaylistTargetSheet(
                         value = newName,
                         onValueChange = {
                             newName = it
-                            if (it.isNotBlank()) nameMissing = false
+                            nameMissing = false
                         },
                         label = "名称",
                         placeholder = "例如：周末观影",
-                        isError = nameMissing && newName.isBlank(),
+                        isError = nameMissing,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(DialogActionGap))
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -996,6 +1061,11 @@ fun PlaylistTargetSheet(
                                 }
                                 // 只负责创建，加入与完成提示交给调用方既有的 onPick 流程
                                 scope.launch {
+                                    if (Graph.playlists.nameTaken(name)) {
+                                        nameMissing = true
+                                        Notice.error("已存在同名播放列表")
+                                        return@launch
+                                    }
                                     val pl = Graph.playlists.create(name)
                                     onPick(pl.id, pl.name)
                                 }
@@ -1032,7 +1102,95 @@ fun PlaylistTargetSheet(
                             ) { onPick(pl.id, pl.name) }
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(DialogActionGap))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        GlassDialogButton(onClick = onDismiss) { Text("取消") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 「添加视频」两步骤弹窗：来源列表 → 选择共享位置，共用同一个玻璃面板。
+ *
+ * 以前从「从网络共享添加」进来的第二层是另起一个弹窗：关掉前一个、开一个新面板，
+ * 视觉上像两个无关弹窗切换「又呆又突兀」。现在在同一个面板内做与
+ * 「加入播放列表 → 新建列表」完全同款的两步转场：返回时镜像方向、高度平滑伸缩、
+ * 标题随步骤更新。
+ */
+@Composable
+fun AddVideoSourceSheet(
+    videos: List<VideoItem>,
+    servers: List<SmbServer>,
+    onDismiss: () -> Unit,
+    onPickLocal: () -> Unit,
+    onPickServer: (SmbServer) -> Unit,
+) {
+    // 0 = 来源列表；1 = 选择共享位置
+    var step by remember { mutableStateOf(0) }
+    // 标题保持恒定，内容里的步骤小标题说明当前在选什么；避免切换时标题文字瞬跳
+    GlassChoiceDialog(
+        title = "添加视频",
+        onDismiss = onDismiss,
+    ) {
+        AnimatedContent(
+            targetState = step,
+            transitionSpec = {
+                com.yaoahos.mypureplayer.ui.dialogStepTransform(forward = targetState > initialState)
+            },
+            label = "dialog-step",
+        ) { current ->
+            if (current == 1) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        "选择共享位置",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(bottom = ChoiceNoteGap),
+                    )
+                    LazyColumn(
+                        Modifier.heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(ChoiceItemGap),
+                    ) {
+                        items(servers, key = { it.id }) { server ->
+                            GlassChoiceRow(
+                                icon = Icons.Rounded.Cloud,
+                                title = server.name,
+                                subtitle = server.displayHost,
+                            ) { onPickServer(server) }
+                        }
+                    }
+                    Spacer(Modifier.height(DialogActionGap))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlassDialogButton(onClick = { step = 0 }) { Text("返回") }
+                        Spacer(Modifier.width(8.dp))
+                        GlassDialogButton(onClick = onDismiss) { Text("取消") }
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(ChoiceItemGap)) {
+                        GlassChoiceRow(
+                            icon = Icons.Rounded.Folder,
+                            title = "从本机文件夹添加",
+                            subtitle = if (videos.isEmpty()) "还没有扫描到本地视频" else "已扫描 ${videos.size} 个本地视频",
+                            enabled = videos.isNotEmpty(),
+                            onClick = onPickLocal,
+                        )
+                        GlassChoiceRow(
+                            icon = Icons.Rounded.Cloud,
+                            title = "从网络共享添加",
+                            subtitle = if (servers.isEmpty()) "还没有添加 SMB 共享" else "已添加 ${servers.size} 个共享位置",
+                            enabled = servers.isNotEmpty(),
+                            onClick = { step = 1 },
+                        )
+                    }
+                    Spacer(Modifier.height(DialogActionGap))
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                         GlassDialogButton(onClick = onDismiss) { Text("取消") }
                     }
@@ -1050,6 +1208,14 @@ fun PlaylistTargetSheet(
 internal val ChoiceTitleGap: androidx.compose.ui.unit.Dp = 7.dp
 internal val ChoiceNoteGap: androidx.compose.ui.unit.Dp = 9.dp
 internal val ChoiceItemGap: androidx.compose.ui.unit.Dp = 11.dp
+
+/**
+ * 弹窗里「内容 → 底部按钮」的统一间距。
+ *
+ * 之前各弹窗各写一个值：6dp / 12dp / 16dp / 20dp 都有，同一类面板里按钮
+ * 贴内容有紧有松。统一收在 12dp（与 SortLayoutSheet、SMB 编辑面板一致）。
+ */
+internal val DialogActionGap: androidx.compose.ui.unit.Dp = 12.dp
 
 /**
  * 玻璃选择弹窗内部的圆条选项：用 [AppGlassColors.dialogItem] 这一档亮玻璃，
@@ -1177,6 +1343,7 @@ fun GlassChoiceRow(
 fun GlassChoiceDialog(
     title: String,
     onDismiss: () -> Unit,
+    /** 在同一弹窗面板内切换步骤时用它：父级给「返回/前进」控制方向，其余调用不传 */
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // 与 ConfirmDialog / AppBottomSheet 同一策略：有应用内浮层就不开新窗口。

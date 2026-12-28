@@ -7,6 +7,9 @@ import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import com.yaoahos.mypureplayer.ui.HideShellBottomBar
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -43,7 +46,7 @@ import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,7 +66,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.yaoahos.mypureplayer.data.Graph
 import com.yaoahos.mypureplayer.data.Playlist
-import com.yaoahos.mypureplayer.data.SmbServer
 import com.yaoahos.mypureplayer.data.VideoItem
 import com.yaoahos.mypureplayer.playback.Playback
 import com.yaoahos.mypureplayer.ui.MainScaffold
@@ -71,9 +73,6 @@ import com.yaoahos.mypureplayer.ui.Routes
 import com.yaoahos.mypureplayer.ui.navigateOnce
 import com.yaoahos.mypureplayer.ui.components.ConfirmDialog
 import com.yaoahos.mypureplayer.ui.components.FabInsets
-import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
-import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
-import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
 import com.yaoahos.mypureplayer.ui.components.GlassFab
 import com.yaoahos.mypureplayer.ui.components.ListSelection
 import com.yaoahos.mypureplayer.ui.components.Notice
@@ -137,7 +136,7 @@ fun PlaylistScreen(navController: NavHostController) {
                     backLabel = "退出选择",
                     actions = {
                         val allSelected = playlists.isNotEmpty() && selectedLists.size == playlists.size
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             if (allSelected) selection.clear()
                             else selection.replaceAll(playlists.map { it.id })
                         }) {
@@ -192,7 +191,7 @@ fun PlaylistScreen(navController: NavHostController) {
                             }
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                 )
             }
         },
@@ -204,8 +203,8 @@ fun PlaylistScreen(navController: NavHostController) {
                 contentPadding = PaddingValues(
                     start = PageMetrics.HPad,
                     end = PageMetrics.HPad,
-                    top = 8.dp,
-                    bottom = 96.dp,
+                    top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                    bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -316,11 +315,11 @@ fun PlaylistScreen(navController: NavHostController) {
         ConfirmDialog(
             title = "删除播放列表",
             message = if (targets.size == 1) {
-                "确定删除「${targets.first().name}」吗？只删除列表本身，不会删除任何视频文件。"
+                "是否删除「${targets.first().name}」？只删除列表本身，不会删除任何视频文件。"
             } else {
-                "确定删除选中的 ${targets.size} 个播放列表吗？只删除列表本身，不会删除任何视频文件。"
+                "是否删除选中的 ${targets.size} 个播放列表？只删除列表本身，不会删除任何视频文件。"
             },
-            confirmText = "删除",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 scope.launchUi {
@@ -346,15 +345,20 @@ fun PlaylistScreen(navController: NavHostController) {
             text = {
                 Column {
                     // AlertDialog 独立窗口会盖住根部 Notice；面板内共用同一条消息的宿主
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                        contentAlignment = Alignment.TopCenter,
+                    ) { NoticeHost(priority = 1) }
                     GlassTextField(
                         value = renameText,
                         onValueChange = {
                             renameText = it
-                            if (it.isNotBlank()) renameMissing = false
+                            renameMissing = false
                         },
                         label = "名称",
-                        isError = renameMissing && renameText.isBlank(),
+                        isError = renameMissing,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -368,12 +372,19 @@ fun PlaylistScreen(navController: NavHostController) {
                             Notice.error("请填写：名称")
                             return@GlassDialogButton
                         }
-                        renameTarget = null
                         scope.launchUi {
+                            if (Graph.playlists.nameTaken(name, target.id)) {
+                                renameMissing = true
+                                Notice.error("已存在同名播放列表")
+                                return@launchUi
+                            }
+                            renameTarget = null
                             Graph.playlists.rename(target.id, name)
                             Notice.success("已重命名")
                         }
                     },
+                    // 未作任何改动时按钮置灰，与 SMB / 串流编辑统一
+                    enabled = renameText.trim() != target.name,
                 tone = GlassButtonTone.Accent,
                 ) { Text("保存") }
             },
@@ -392,16 +403,21 @@ fun PlaylistScreen(navController: NavHostController) {
             title = { Text("创建播放列表") },
             text = {
                 Column {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                        contentAlignment = Alignment.TopCenter,
+                    ) { NoticeHost(priority = 1) }
                     GlassTextField(
                         value = newName,
                         onValueChange = {
                             newName = it
-                            if (it.isNotBlank()) createMissing = false
+                            createMissing = false
                         },
                         label = "名称",
                         placeholder = "例如：周末观影",
-                        isError = createMissing && newName.isBlank(),
+                        isError = createMissing,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -415,8 +431,13 @@ fun PlaylistScreen(navController: NavHostController) {
                             Notice.error("请填写：名称")
                             return@GlassDialogButton
                         }
-                        createOpen = false
                         scope.launchUi {
+                            if (Graph.playlists.nameTaken(name)) {
+                                createMissing = true
+                                Notice.error("已存在同名播放列表")
+                                return@launchUi
+                            }
+                            createOpen = false
                             val pl = Graph.playlists.create(name)
                             Notice.success("已创建「${pl.name}」")
                             navController.navigateOnce(Routes.playlistDetail(pl.id))
@@ -481,45 +502,7 @@ private fun NowPlayingEntry(
     }
 }
 
-/**
- * 添加视频来源面板：与「选择文件夹 / 选择共享位置」同一套居中的玻璃圆条弹窗，
- * 不再用底部 ModalBottomSheet（那套容器色发灰、和全站玻璃卡是两种材质）。
- * 被播放主页与自建列表详情共用。
- */
-@Composable
-fun AddVideoSheet(
-    videos: List<VideoItem>,
-    servers: List<SmbServer>,
-    onDismiss: () -> Unit,
-    onLocal: () -> Unit,
-    onNetwork: () -> Unit,
-) {
-    GlassChoiceDialog(title = "添加视频", onDismiss = onDismiss) {
-        // 标题由弹窗统一画，这里不再重复一遍同名的 headlineSmall
-        Column(verticalArrangement = Arrangement.spacedBy(ChoiceItemGap)) {
-            GlassChoiceRow(
-                icon = Icons.Rounded.Folder,
-                title = "从本机文件夹添加",
-                subtitle = if (videos.isEmpty()) "还没有扫描到本地视频" else "已扫描 ${videos.size} 个本地视频",
-                enabled = videos.isNotEmpty(),
-                onClick = onLocal,
-            )
-            GlassChoiceRow(
-                icon = Icons.Rounded.Cloud,
-                title = "从网络共享添加",
-                subtitle = if (servers.isEmpty()) "还没有添加 SMB 共享" else "已添加 ${servers.size} 个共享位置",
-                enabled = servers.isNotEmpty(),
-                onClick = onNetwork,
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            GlassDialogButton(onClick = onDismiss) { Text("取消") }
-        }
-    }
-}
-
-/** 排序：预览与「确定」共用一份逻辑（详情页使用） */
+/** 排序：预览与「确定」共用一份逻辑 */
 fun sortedVideos(items: List<VideoItem>, key: com.yaoahos.mypureplayer.data.SortKey, ascending: Boolean): List<VideoItem> {
     val comparator: Comparator<VideoItem> = when (key) {
         com.yaoahos.mypureplayer.data.SortKey.NAME -> compareBy(com.yaoahos.mypureplayer.data.NaturalOrder) { it.title }

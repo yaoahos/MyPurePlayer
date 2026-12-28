@@ -42,10 +42,10 @@ extern "C" {
 
 namespace {
 
-/** 是否 10bit（每样本 16 位，读的时候要按 uint16_t 并右移 2 位） */
+/** 是否高位深（10/12/16bit，每样本 16 位，读的时候要按 uint16_t 并右移 2 位） */
 inline bool isDeep(int fmt) {
-    return fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV420P10BE ||
-           fmt == AV_PIX_FMT_P010LE || fmt == AV_PIX_FMT_P010BE;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat) fmt);
+    return desc != nullptr && desc->comp[0].depth > 8;
 }
 
 // 前向声明：swscale 版本在失败时会退回手工版本
@@ -136,11 +136,30 @@ double scoreFrame(const AVFrame *f) {
     //  ② 战场/雾/夜景这类**低对比但有内容**的镜头，local 本来就在 2~3。
     //     3.0 把它们和「纯色渐变」混为一谈。2.0 能分开：
     //     实测那张纯色渐变的 local 是 1~2，正常暗调镜头在 2.5 以上。
-    const double localFloor = (w >= 2560) ? 2.0 : 3.0;
-    if (localN > 0) {
-        const double local = localSum / localN;
-        if (local < localFloor) return -1.0;
-    }
+    // **低局部对比不再一刀切**（2026-12-28 真机：信号 S01 1080p x265 暗调剧集）。
+    //
+    // 原来 local < 3.0 直接判 -1，导致暗调镜头（mean≈35, var≈25, local=0.5~1.3）
+    // 全被 native 粗筛丢掉、连 Kotlin 终审（acceptArgb → frameScore）的机会都没有 ——
+    // ffmpeg 连解 49 个候选全部「不合格」，整集永远出不了图，只会一轮轮重试。
+    //
+    // 现在只拦**真正的纯色渐变**：方差高（>800）但局部对比度极低（<2.0），这正是
+    // 2026-12-12 那张 DoVi 渐变图的特征（mean=62 var=2060 local≈1.2）。低方差画面
+    // （雾景、暗调夜景）交给 Kotlin 的 frameScore 终审 —— 那边有 variance<120 的
+    // 暗场放行（中间调占比≥3%）与撕裂/半黑/字幕黑图判据，比这里的局部对比度更准。
+    // **门限 3.0/2.0 → 1.2**（2026-12-28 真机实测：海岸村 E05/E11、生命树 E33 等）。
+    //
+    // 之前改成"只拦方差高但局部对比极低"，但门槛仍是 3.0（1080p）/ 2.0（4K）。
+    // 真机日志显示**正常暗调画面**的 local 只有 1.65~2.77：
+    //   海岸村 E05：var=1121~3459、local=1.65~2.77 → 全被 native 判 -1，
+    //   连 Kotlin 终审（acceptArgb→frameScore，那边有暗场放行）都进不去，
+    //   整集「所有候选帧都不合格（共 18 帧）」，随后硬解空耗 15 秒被预算砍断，
+    //   再进二三轮 —— 这就是"前三四个快、后面卡住"与"卡在 40~50 秒"的直接原因。
+    // 1.2 能挡住真正的纯色渐变（DoVi 那张 local≈1.2 以下），又放行暗调正片。
+    const double localFloor = 1.2;
+    const double local = localN > 0 ? (localSum / localN) : 0.0;
+    LOGI("scoreFrame fmt=%d deep=%d %dx%d mean=%.1f var=%.1f local=%.2f floor=%.1f",
+         f->format, deep ? 1 : 0, w, h, mean, var, local, localFloor);
+    if (localN > 0 && local < localFloor && var > 800.0) return -1.0;
     return var;
 }
 
@@ -288,11 +307,20 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeProbe(
     env->ReleaseStringUTFChars(path, p);
     if (ret < 0 || fmt == nullptr) return -1;
     int idx = -1;
+    int w = 0, h = 0;
     if (avformat_find_stream_info(fmt, nullptr) >= 0) {
-        idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        // 取分辨率最大的视频流：DV Profile 7 双流里基座层(BL)通常比增强层(EL)大，
+        // 保证 Kotlin 侧分配的像素缓冲区足够 nativeGrabBest 写入任一流的画面。
+        for (unsigned int si = 0; si < fmt->nb_streams; si++) {
+            const AVCodecParameters *cp = fmt->streams[si]->codecpar;
+            if (cp->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+            if ((long long) cp->width * cp->height > (long long) w * h) {
+                idx = (int) si;
+                w = (int) cp->width;
+                h = (int) cp->height;
+            }
+        }
     }
-    int w = (idx >= 0) ? (int) fmt->streams[idx]->codecpar->width : 0;
-    int h = (idx >= 0) ? (int) fmt->streams[idx]->codecpar->height : 0;
     LOGI("probe idx=%d %dx%d", idx, w, h);
     avformat_close_input(&fmt);
     return (idx >= 0 && w > 0 && h > 0) ? (w * 10000 + h) : -2;
@@ -318,9 +346,9 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeProbe(
  */
 JNIEXPORT jint JNICALL
 Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeGrabBest(
-        JNIEnv *env, jobject /*thiz*/, jstring path,
+        JNIEnv *env, jobject thiz, jstring path,
         jintArray outPixels, jint dstW, jint dstH,
-        jint sampleStride, jint maxPackets, jint budgetMs) {
+        jint sampleStride, jint maxPackets, jint budgetMs, jint earlyStopScore) {
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return -1;
 
@@ -331,51 +359,22 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeGrabBest(
     AVPacket *pkt = nullptr;
     jint result = -1;
 
+    // Kotlin 侧判帧回调：与落盘/展示共用同一套 frameScore（撕裂帧/半黑帧/字幕黑图/
+    // 白闪等拦截都在那边）。native 的 scoreFrame 只看方差与局部对比度，两套标准打架
+    // 时会出现「native 提前收工、Kotlin 判无画面」白解一遍还要换档重抽。
+    // 找不到回调时退回旧的纯 native 判据，不影响功能。
+    jclass cbCls = env->GetObjectClass(thiz);
+    jmethodID cbMid = nullptr;
+    if (cbCls != nullptr) {
+        cbMid = env->GetStaticMethodID(cbCls, "acceptArgb", "([III)Z");
+        if (cbMid == nullptr) env->ExceptionClear();
+    }
+    const int cbNeed = (int) dstW * (int) dstH;
+    const bool canCb = (cbMid != nullptr && cbNeed > 0);
+
     do {
         if (avformat_open_input(&fmt, p, nullptr, nullptr) < 0) break;
         if (avformat_find_stream_info(fmt, nullptr) < 0) break;
-
-        int idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-        if (idx < 0) { result = -2; break; }
-
-        const AVCodec *codec = avcodec_find_decoder(fmt->streams[idx]->codecpar->codec_id);
-        if (codec == nullptr) {
-            LOGE("找不到解码器 codec_id=%d", (int) fmt->streams[idx]->codecpar->codec_id);
-            result = -3;
-            break;
-        }
-
-        dec = avcodec_alloc_context3(codec);
-        if (dec == nullptr) { result = -3; break; }
-        if (avcodec_parameters_to_context(dec, fmt->streams[idx]->codecpar) < 0) { result = -3; break; }
-
-        // **切片线程而不是帧线程**（2026-12-12 提速）。
-        //
-        // 帧线程（FF_THREAD_FRAME）靠「多帧同时在飞」提吞吐，代价是**首帧延迟**：
-        // 要等线程池排满才吐第一帧。我们只要一帧，帧线程等于白等。
-        // 切片线程是把同一帧切成多片并行解，首帧就快 —— 正是这里需要的。
-        // 线程数取 CPU 核数上限 8：骁龙 855 是 1+3+4 大小核，开太多反而抢核。
-        dec->thread_count = 8;
-        dec->thread_type = FF_THREAD_SLICE;
-
-        // **跳过非必要的后处理**（2026-12-12 提速）。
-        //
-        // 我们只要一张 640px 缩略图，HEVC 的 deblocking（去块滤波）是解码链里
-        // 最贵的一步（4K 尤甚）；缩到 640 之后块效应几乎看不见，跳掉能省近一倍时间。
-        //
-        // flags2 = AV_CODEC_FLAG2_FAST 是 ffmpeg 官方给的「允许非规范加速」开关
-        // （h264/hevc 解码器会据此走简化路径）。skip_loop_filter = AVDISCARD_ALL
-        // 在此基础上把去块滤波完全跳过。两者叠加是「只要画面轮廓、不要画质」的最快配置。
-        dec->flags2 |= AV_CODEC_FLAG2_FAST;
-        dec->skip_loop_filter = AVDISCARD_ALL;
-        if (avcodec_open2(dec, codec, nullptr) < 0) { result = -3; break; }
-
-        // **不 seek**（2026-12-12 真机实测）。
-        //
-        // 片段是按 Cues 切出来的「片头若干 MB」，本身只有几秒有效数据；
-        // av_seek_frame 到某点后若该点之后没有关键帧，av_read_frame 很快 EOF，
-        // 一帧都解不出来（真机 code=-4）。从头顺序读最可靠。
-        avcodec_flush_buffers(dec);
 
         frame = av_frame_alloc();
         pkt = av_packet_alloc();
@@ -391,12 +390,6 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeGrabBest(
         //
         // 只靠「最多读 800 个包」是不够的：4K 软解一个包可能几百毫秒，
         // 12 个候选就 20 秒。而这张图只是列表封面，让用户等半分钟不值。
-        // 这里给 12 秒：够评 6~10 个候选（够挑出有内容的帧），
-        // 到点立刻用当前最优的那帧收工 —— 哪怕还没读完片段。
-        //
-        // 取 12 秒的理由：外层 Thumbnails 的软解路径本身跑在后台线程、
-        // 卡片等待窗口 90 秒，12 秒不会把任何东西拖黄；
-        // 同时它是「一屏 20 张卡如果都需要软解」时不会堆成雪崩的上限。
         //
         // 时间门限由调用方决定（见 Kotlin 侧 BUDGET_MS_AUTO / BUDGET_MS_THOROUGH）。
         // 自动路径 8 秒（列表流畅优先）；用户手动「重置缩略图」时给 20 秒，
@@ -409,54 +402,144 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeGrabBest(
         gettimeofday(&startTv, nullptr);
         const long timeBudgetMs = (budgetMs > 0) ? (long) budgetMs : 8'000L;
 
-        for (int i = 0; i < packetCap; i++) {
-            // 到点就收工（见 timeBudgetMs 注释）。放在读包之前判断：
-            // 已经拿到的最优帧不会被浪费，只是不再继续评新候选。
-            struct timeval nowTv;
-            gettimeofday(&nowTv, nullptr);
-            const long elapsedMs =
-                    (nowTv.tv_sec - startTv.tv_sec) * 1000L +
-                    (nowTv.tv_usec - startTv.tv_usec) / 1000L;
-            if (best != nullptr && elapsedMs >= timeBudgetMs) {
-                LOGI("时间到 %ldms，用当前最优帧收工（候选 %d）", elapsedMs, candidateCount);
-                break;
+        // **遍历所有视频流**（2026-12-28 真机定位 DoVi Profile 7 回归）。
+        //
+        // 真机日志（末世行者 The.Dog.Stars.2026 2160p x265 10bit DV HDR）：
+        // `probe idx=0 3840x2160` → `所有候选帧都不合格（黑场/纯色），共 1 帧`
+        // → `软解失败 code=-4`。而同一部《居家男人》(DV HDR10P) 却能出图。
+        // 旧代码只取 av_find_best_stream 的第一个视频流；DV Profile 7 双流 MKV
+        // 里第一个流可能是需要基座层配合的增强层（EL），单独解出的帧恒为黑/纯色。
+        // 现在逐个视频流尝试解码，任一流产出合格帧就采用；总时间预算共享。
+        int videoStreams = 0;
+        bool timeUp = false;
+        for (unsigned int si = 0; si < fmt->nb_streams && best == nullptr && !timeUp; si++) {
+            const int idx = (int) si;
+            if (fmt->streams[idx]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+            videoStreams++;
+
+            const AVCodec *codec = avcodec_find_decoder(fmt->streams[idx]->codecpar->codec_id);
+            if (codec == nullptr) {
+                LOGE("找不到解码器 codec_id=%d", (int) fmt->streams[idx]->codecpar->codec_id);
+                continue;
+            }
+            dec = avcodec_alloc_context3(codec);
+            if (dec == nullptr || avcodec_parameters_to_context(dec, fmt->streams[idx]->codecpar) < 0) {
+                if (dec != nullptr) avcodec_free_context(&dec);
+                dec = nullptr;
+                continue;
             }
 
-            if (av_read_frame(fmt, pkt) < 0) break;
-            if (pkt->stream_index != idx) { av_packet_unref(pkt); continue; }
+            // 切片线程而不是帧线程：首帧延迟低；线程数取 CPU 核数上限 8。
+            dec->thread_count = 8;
+            dec->thread_type = FF_THREAD_SLICE;
+            // 跳过非必要后处理：只要 640px 封面轮廓，deblocking 可省近一倍时间。
+            dec->flags2 |= AV_CODEC_FLAG2_FAST;
+            dec->skip_loop_filter = AVDISCARD_ALL;
+            if (avcodec_open2(dec, codec, nullptr) < 0) {
+                avcodec_free_context(&dec);
+                dec = nullptr;
+                continue;
+            }
+            // **不 seek**：片段是按 Cues 切出的短数据，从头顺序读最可靠。
+            avcodec_flush_buffers(dec);
 
-            const int sendRet = avcodec_send_packet(dec, pkt);
-            av_packet_unref(pkt);
-            if (sendRet < 0) continue;
-
-            int r;
-            while ((r = avcodec_receive_frame(dec, frame)) == 0) {
-                if (frame->width <= 0 || frame->height <= 0 || frame->data[0] == nullptr) {
-                    av_frame_unref(frame);
-                    continue;
+            LOGI("尝试视频流 idx=%d %dx%d", idx,
+                 (int) fmt->streams[idx]->codecpar->width,
+                 (int) fmt->streams[idx]->codecpar->height);
+            lastSampleAt = -1;
+            // 早停：本轮片段从 Cues 命中的关键帧（IDR）开始，首帧本身就是正片画面，
+            // 不需要把后面 10 多秒、几百帧整个解完再打分挑“最优”。旧逻辑对 1080p
+            // x265 的 17MB 片段解码 310 帧耗时 3.5 秒，只为得到一张缩略图。
+            // 现在解出候选帧打分，达到“够好”门槛就立刻收工；首帧不合格（黑场/纯色）
+            // 才继续往后找，直到找到合格帧或到达包数/时间上限。
+            bool stopEarly = false;
+            // **残帧渐好**（2026-12-28 真机取证）：片段从 GOP 中段起解时，前几个候选是
+            // 「灰底人物」式的色度残缺帧（Kotlin judgeFrame 判「大块中性灰」），
+            // 随参考帧逐帧补齐，后面候选会**自然变好** —— 海岸村 E05 实测：
+            // 第 1~7 个 var=0.6→75（灰），第 8 个起 var=1121→3459（正常画面）。
+            // 所以不能判为"马上跳过等下一个 IDR"（同片段里往往没有下一个 IDR，
+            // 一跳就只剩 1 个候选直接失败）。正确做法是照旧逐个采样、让 Kotlin 终审。
+            for (int i = 0; i < packetCap && !stopEarly; i++) {
+                struct timeval nowTv;
+                gettimeofday(&nowTv, nullptr);
+                const long elapsedMs =
+                        (nowTv.tv_sec - startTv.tv_sec) * 1000L +
+                        (nowTv.tv_usec - startTv.tv_usec) / 1000L;
+                if (elapsedMs >= timeBudgetMs) {
+                    LOGI("时间到 %ldms，用当前最优帧收工（候选 %d）", elapsedMs, candidateCount);
+                    timeUp = true;
+                    break;
                 }
 
-                // stride==0：只认第一帧（旧行为）；否则每隔 stride 个包评一个候选
-                const bool isCandidate = (stride == 0)
-                                         ? (candidateCount == 0)
-                                         : (lastSampleAt < 0 || i - lastSampleAt >= stride);
-                if (isCandidate) {
-                    const double sc = scoreFrame(frame);
-                    candidateCount++;
-                    if (stride > 0) lastSampleAt = i;
-                    if (sc >= 0.0 && sc > bestScore) {
-                        bestScore = sc;
-                        if (best != nullptr) av_frame_free(&best);
-                        best = av_frame_clone(frame);   // 引用计数，不复制像素
+                if (av_read_frame(fmt, pkt) < 0) break;
+                if (pkt->stream_index != idx) { av_packet_unref(pkt); continue; }
+
+                const int sendRet = avcodec_send_packet(dec, pkt);
+                av_packet_unref(pkt);
+                if (sendRet < 0) continue;
+
+                int r;
+                while ((r = avcodec_receive_frame(dec, frame)) == 0) {
+                    if (frame->width <= 0 || frame->height <= 0 || frame->data[0] == nullptr) {
+                        av_frame_unref(frame);
+                        continue;
                     }
+
+                    const bool isCandidate = (stride == 0)
+                                             ? (candidateCount == 0)
+                                             : (lastSampleAt < 0 || i - lastSampleAt >= stride);
+                    if (isCandidate) {
+                        const double sc = scoreFrame(frame);
+                        candidateCount++;
+                        if (stride > 0) lastSampleAt = i;
+                        // 先用 native 粗筛（全黑/纯色/渐变直接丢，省一次转换）；
+                        // 通过的再交给 Kotlin 同一套 frameScore 终审。
+                        bool usable = (sc >= 0.0);
+                        if (usable && canCb) {
+                            uint32_t *cbuf = (uint32_t *) malloc((size_t) cbNeed * 4);
+                            if (cbuf != nullptr) {
+                                frameToArgbSwscale(frame, (int) dstW, (int) dstH, cbuf);
+                                jintArray arr = env->NewIntArray(cbNeed);
+                                if (arr != nullptr) {
+                                    env->SetIntArrayRegion(arr, 0, cbNeed, (const jint *) cbuf);
+                                    jboolean ok = env->CallStaticBooleanMethod(
+                                            cbCls, cbMid, arr, (jint) dstW, (jint) dstH);
+                                    if (env->ExceptionCheck()) {
+                                        env->ExceptionClear();
+                                        ok = JNI_TRUE;
+                                    }
+                                    env->DeleteLocalRef(arr);
+                                    usable = (ok == JNI_TRUE);
+                                    if (!usable) {
+                                        LOGI("候选帧被 Kotlin 判废（第 %d 个候选，score=%.1f），继续找",
+                                             candidateCount, sc);
+                                    }
+                                }
+                                free(cbuf);
+                            }
+                        }
+                        if (usable) {
+                            const double gscore = (sc >= 0.0) ? sc : 0.0;
+                            if (gscore > bestScore || best == nullptr) {
+                                bestScore = gscore;
+                                if (best != nullptr) av_frame_free(&best);
+                                best = av_frame_clone(frame);
+                            }
+                            if (earlyStopScore > 0 && (gscore >= (double) earlyStopScore || sc < 0.0)) {
+                                LOGI("候选帧达标（score=%.1f >= %d，第 %d 个候选），提前收工",
+                                     gscore, (int) earlyStopScore, candidateCount);
+                                stopEarly = true;
+                            }
+                        }
+                    }
+                    av_frame_unref(frame);
+                    if ((stride == 0 && candidateCount > 0) || stopEarly) break;
                 }
-                av_frame_unref(frame);
-
-                if (stride == 0 && candidateCount > 0) break;   // 旧行为：一帧就收工
             }
+            avcodec_free_context(&dec);
+            dec = nullptr;
         }
-
-        // 一个候选都不合格（整段都是黑场/纯色）时，退回「有画面就用」
+        if (videoStreams == 0) { result = -2; break; }
         if (best == nullptr && candidateCount > 0) {
             // 重新跑一遍太贵，这里直接认为失败：调用方会退回占位图标
             LOGE("所有候选帧都不合格（黑场/纯色），共 %d 帧", candidateCount);
@@ -488,6 +571,7 @@ Java_com_yaoahos_mypureplayer_media_FfmpegFrame_nativeGrabBest(
     if (frame) av_frame_free(&frame);
     if (dec) avcodec_free_context(&dec);
     if (fmt) avformat_close_input(&fmt);
+    if (cbCls) env->DeleteLocalRef(cbCls);
     env->ReleaseStringUTFChars(path, p);
     return result;
 }

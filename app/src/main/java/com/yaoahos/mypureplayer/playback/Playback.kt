@@ -699,7 +699,7 @@ object Playback {
         saveFolderPref { it.copy(playMode = mode) }
         _state.update { it.copy(playMode = mode) }
         if (mode == com.yaoahos.mypureplayer.data.PlayModes.SHUFFLE) resetShuffleRound()
-        Notice.success("已设为${com.yaoahos.mypureplayer.data.PlayModes.label(mode)}（仅当前目录）")
+        Notice.success("已设为${com.yaoahos.mypureplayer.data.PlayModes.label(mode)}（仅当前文件夹）")
     }
 
     /**
@@ -3709,7 +3709,9 @@ object Playback {
      * 错误页「重试」不经过这里（它走 onPlayerError 里带当前 position 的 startAt）。
      */
     fun playAt(index: Int) {
-        val items = _queue.value
+        // 保险箱 / 回收站临时播放时显示的是 ephemeralItems，点播放列表必须按当前
+        // 生效队列定位；读 _queue 会因下标越界直接返回，表现为「点了没反应、面板关掉」。
+        val items = activeItems
         if (index !in items.indices) return
         requestStart(index, resumePositionOf(items[index]))
     }
@@ -4057,7 +4059,13 @@ object Playback {
             playing = if (castNow) prev.playing else if (soft && sameItem) prev.playing else autoPlay,
             positionMs = if (soft && sameItem) prev.positionMs else 0L,
             autoSubtitleName = when {
-                soft && sameItem -> prev.autoSubtitleName
+                // **soft 重开同一集也要认「刚挂上的外挂字幕」**（2026-12-28 用户反馈：
+                // 手动选了外挂字幕后它进入列表却不被选中、还要再点一遍）。
+                // restartWithSubtitle 先写下 forcedSubtitleName = name，紧接着 startAt
+                // 重建整个 state —— 旧写法沿用 prev.autoSubtitleName（上一份），
+                // 新名字被当场覆盖，面板里那条外挂行 selected 判据 autoLoaded == file.name
+                // 永远不成立，表现为「选完没选中，得再点一次」。
+                soft && sameItem -> forcedSubtitleName ?: prev.autoSubtitleName
                 // 起播时就随 MediaItem 挂上的外挂字幕（网络视频、字幕已缓存）：
                 // 它已经在播放器里了，状态里也要写上，否则面板认为「没挂字幕」，
                 // 位置/延迟整块不出现，用户还得手动去选一次。
@@ -4100,6 +4108,7 @@ object Playback {
         if (resetRetry) {
             retriedNetwork = false
             localStrategy = 0
+            subtitleDowngraded = false
         }
         thumbCaptured = false
         // 换集 = 换一个画面层比例，重建配额重置（否则第 4 集之后就没法自愈了）
@@ -4845,7 +4854,7 @@ object Playback {
         mirrorPipelineReady = true
         applyMirror()
         val index = _state.value.queueIndex
-        if (index !in _queue.value.indices) return
+        if (index !in activeItems.indices) return
         // 位置从播放器读、不能读自己那份 positionMs：进度是轮询写的，
         // 自然播到片尾后它可能已经被清零，重开就会跳回片头（真机复现过）。
         val at = player?.currentPosition ?: positionMs.value
@@ -4971,7 +4980,7 @@ object Playback {
         // 所以这里必须把播放器整个重建，而不是 restartCurrentMedia() 重开媒体。
         beginSilentRestart()
         releasePlayer()
-        if (index in _queue.value.indices) {
+        if (index in activeItems.indices) {
             startAt(index, position, keepSubtitle = true, autoPlay = wasPlaying)
         }
         Log.i(TAG, "解码方式切换请求 ${if (next) "硬解" else "软解"}（待首帧确认，仅当前目录）")
@@ -5013,7 +5022,7 @@ object Playback {
         // 切硬件/软件解码同样是"重开同一个视频"：暂停着切，重开后要还暂停
         val wasPlaying = player?.playWhenReady ?: _state.value.playing
         beginSilentRestart()
-        if (index in _queue.value.indices) {
+        if (index in activeItems.indices) {
             startAt(index, position, keepSubtitle = true, autoPlay = wasPlaying)
         }
     }
@@ -5584,17 +5593,20 @@ object Playback {
     }
 
     /** 当前选中的外挂字幕若已落在本地文件（同目录自动加载 / 缓存），转成可投屏的本地文件 */
+    /**
+     * 把 `file://` 地址还原成真实文件路径（2026-12-28，见 [Formats.fileUriToPath]）。
+     * 不用 `Uri.parse(uri).path`：Android 的 Uri 会把 `#` 当 fragment 起点、
+     * `?` 当 query 起点，而两个字符合法出现在字幕/视频文件名里。
+     */
+    private fun fileUriToPath(uri: String): String? = Formats.fileUriToPath(uri)
+
     private fun castSubtitleFile(): File? {
         val state = _state.value
         if (state.activeSubtitleId < 0 && state.autoSubtitleName == null && !state.subtitlesEnabled) {
             return null
         }
         val target = forcedSubtitle ?: subtitleBasePath ?: return null
-        val path = when {
-            target.startsWith("file://") -> runCatching { Uri.parse(target).path }.getOrNull()
-            target.startsWith("/") -> target
-            else -> null
-        } ?: return null
+        val path = fileUriToPath(target) ?: return null
         val baseFile = File(path).takeIf { it.isFile && it.length() > 0L } ?: return null
         // 字幕延迟当前由渲染器/偏移副本实现：投屏文件必须带上同样的时间偏移，
         // 否则手机上对过口型、电视上却按原时间轴出字（两者差着用户调过的秒数）。
@@ -5863,6 +5875,9 @@ object Playback {
     private var forcedSubtitle: String? = null
     private var forcedSubtitleName: String? = null
 
+    /** 本轮已做过「外挂字幕导致播放错误 → 卸字幕重开」的降级（只做一次，防抖） */
+    private var subtitleDowngraded = false
+
     /** 只列举候选字幕，不在这里挂载 */
     private fun loadSubtitleCandidates(item: VideoItem, server: SmbServer?) {
         scope.launch {
@@ -6011,7 +6026,7 @@ object Playback {
             return
         }
         val index = s.queueIndex
-        if (index !in _queue.value.indices) return
+        if (index !in activeItems.indices) return
         // 换了一条新字幕，偏移从 0 重新开始：用户换片源字幕时，上一份字幕的
         // 偏移量套到新字幕上只会更难对，不如回到原始时间轴。
         if (resetShift && !isShiftedCopy(target)) {
@@ -6021,6 +6036,13 @@ object Playback {
         }
         forcedSubtitle = target
         forcedSubtitleName = name
+        // **用户手动选了字幕 = 明确要开字幕**（2026-12-28 深度自检）：此前若用户先点了
+        // 「关闭字幕」，subtitleUserDisabled 还是 true，buildMediaItemWithSubtitles 的
+        // `autoSubsAllowed = !subtitleUserDisabled` 会把刚选的 forcedSubtitle 跳过 ——
+        // 表现是「选完字幕没反应、画面上不出字」。这里清掉关闭标记，并给这一次重新
+        // 挂载一次出错降级保护（用户新选的字幕若仍导致播放错误，可以再卸一次）。
+        subtitleUserDisabled = false
+        subtitleDowngraded = false
         _state.update { it.copy(autoSubtitleName = name, error = null) }
         Log.i(TAG, "挂载外挂字幕：$name")
         // 换字幕在用户眼里只是"调了个参数"：保持播放状态、不出加载圈。
@@ -6043,10 +6065,8 @@ object Playback {
         scope.launch {
             // 下载前先看一眼代次：连点时没必要把已经作废的那份还去下
             if (seq != subtitlePickSeq) return@launch
-            val cached = remoteSubtitleFile(url, name)
-            if (!cached.exists() || cached.length() <= 0L) {
-                withContext(Dispatchers.Main.immediate) { Notice.info("正在准备字幕…") }
-            }
+            // 不在播放界面弹「正在准备字幕…」：用户明确要求加载外挂字幕与切软字幕一样
+            // 安静生效，只靠字幕面板里对应行选中表达
             val target = cacheRemoteSubtitle(server, url, name) ?: smbSubtitleUrl(server, url)
             withContext(Dispatchers.Main.immediate) {
                 restartWithSubtitle(target, name, expectedItemId = current.id, expectedSeq = seq)
@@ -6076,8 +6096,12 @@ object Playback {
         when {
             // selectSubtitleUrl 会自己再进一次代次，这里跟着它走
             sub.uri.startsWith("smb://") && server != null -> selectSubtitleUrl(sub.uri, sub.name)
+            // **file:// 也要手工还原路径，不能用 Uri.parse().path**（2026-12-28）：
+            // 字幕文件名带 `#`（例如 `[字幕组] 剧名 #01.srt`）时，Uri.parse 把 `#`
+            // 之后当 fragment 截掉，得到的是截断路径 → File 找不到 → 判「加载失败」
+            // 或播放时抛 Source error。这里只解 %xx、不解释 `#`/`?`。
             sub.uri.startsWith("file://") -> restartWithSubtitle(
-                Uri.parse(sub.uri).path ?: sub.uri, sub.name,
+                fileUriToPath(sub.uri) ?: sub.uri, sub.name,
                 expectedItemId = current.id, expectedSeq = seq,
             )
             else -> restartWithSubtitle(
@@ -6096,6 +6120,49 @@ object Playback {
      * 用户看到的就是"有的片子字幕默认关着"。这里只在本轮还没被人手动关过、且
      * 确实没有任何文字轨被选中时，挑一条支持的轨（优先中文）。
      */
+    /**
+     * 把选中项钉到「本次会话强制挂载的外挂字幕」上（2026-12-28）。
+     *
+     * 只在外挂轨确实在轨道表里时生效（[forcedSubtitle] 非空且能按 label 找到）。
+     * 找到并选上后返回 true；否则返回 false，让调用方继续走默认的自动字幕选择。
+     */
+    private fun forceSelectForcedSubtitle(tracks: Tracks): Boolean {
+        val p = player ?: return false
+        val target = forcedSubtitleName ?: return false
+        if (forcedSubtitle == null) return false
+        if (liveSubtitleActive) return true
+        val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        for (g in groups) {
+            for (i in 0 until g.length) {
+                val f = g.getTrackFormat(i)
+                val label = f.label.orEmpty()
+                val id = f.id.orEmpty()
+                // 外挂轨的 Format.label 就是 subtitleConfiguration 里 setLabel 的名字；
+                // id 是 EXTERNAL_SUBTITLE_ID_BASE("128")，两个条件任意命中即可。
+                if (label == target || id == EXTERNAL_SUBTITLE_ID_BASE.toString()) {
+                    if (!g.isTrackSupported(i)) return false
+                    if (g.isTrackSelected(i)) {
+                        // 已经选中就只把状态对齐，不必再设 override（避免无谓刷新）
+                        if (_state.value.autoSubtitleName != target) {
+                            _state.update { it.copy(autoSubtitleName = target) }
+                        }
+                        return true
+                    }
+                    val params = p.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
+                        .build()
+                    p.trackSelectionParameters = params
+                    subtitleUserDisabled = false
+                    _state.update { it.copy(autoSubtitleName = target) }
+                    Log.w(TAG, "强制选中外挂字幕：$target（label=$label id=$id）")
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun autoSelectSubtitleIfNeeded() {
         val p = player ?: return
         if (liveSubtitleActive || subtitleUserDisabled) return
@@ -6539,7 +6606,7 @@ object Playback {
         val pos = player?.currentPosition ?: 0L
         beginSilentRestart()
         releasePlayer()
-        if (idx in _queue.value.indices) {
+        if (idx in activeItems.indices) {
             startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
         }
     }
@@ -6584,7 +6651,7 @@ object Playback {
         val pos = player?.currentPosition ?: 0L
         beginSilentRestart()
         releasePlayer()
-        if (idx in _queue.value.indices) {
+        if (idx in activeItems.indices) {
             startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
         }
     }
@@ -6629,7 +6696,7 @@ object Playback {
         val pos = player?.currentPosition ?: positionMs.value
         beginSilentRestart()
         releasePlayer()
-        if (idx in _queue.value.indices) {
+        if (idx in activeItems.indices) {
             startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
         }
     }
@@ -7075,6 +7142,47 @@ object Playback {
             Log.w(TAG, "onPlayerError: code=${error.errorCode} ${error.message}$chain")
             val item = _state.value.item
 
+            // **挂外挂字幕时出错 → 先把外挂字幕卸掉再重开一次**（2026-12-28 用户反馈
+            // 「加载字幕后发现一次无法播放，只出现过一次无法复现、无崩溃日志」）。
+            //
+            // 外挂字幕是作为 MediaItem.SubtitleConfiguration 塞进同一个媒体的：字幕文件
+            // 读坏（编码异常、路径含特殊字符、缓存文件半截）或解析器抛异常时，Media3 会把它
+            // 当作整条媒体的致命错误抛上来 —— 视频本身完全没问题却显示「无法播放」。
+            // 这种失败是偶发的（跟字幕文件/缓存状态有关，重开一次往往就好），且用户视角
+            // 「显字幕把自己弄挂了」最不该是终态：把外挂字幕收掉、保留视频原地重开，
+            // 至少保证片子能继续看。只用一次（forcedSubtitleDowngraded），避免来回抖。
+            // 只在 **非解码类** 错误上走这条降级：4001~4005 是解码器/渲染层的错，
+            // 换字幕根本治不了，先卸字幕重开一次等于把解码失败的白试一遍——
+            // 交给下面的「解码类错误 → 自动切换软/硬解」路径处理（那才是正解）。
+            if (item != null && forcedSubtitle != null && !subtitleDowngraded &&
+                error.errorCode !in DECODE_ERROR_CODES
+            ) {
+                subtitleDowngraded = true
+                Log.w(TAG, "外挂字幕导致播放错误（${error.errorCode}），卸载字幕重开一次")
+                forcedSubtitle = null
+                forcedSubtitleName = null
+                // **连「同目录自动挂载」也一并屏住**（2026-12-28 深度自检）：
+                // 只清 forcedSubtitle 时，buildMediaItemWithSubtitles 还会自动挂上
+                // 同目录同名外挂字幕（settings.autoLoadSubtitle 默认开）。若出错的
+                // 正是这条自动字幕，重开后会再次报同一个错、卡在无法播放。
+                // 卸到底（本轮不再挂任何字幕）确保片子能播；用户之后手动选字幕会把
+                // subtitleUserDisabled 清回 false（restartWithSubtitle / selectSubtitleTrack）。
+                subtitleUserDisabled = true
+                _state.update { it.copy(error = null, autoSubtitleName = null) }
+                val idx = _state.value.queueIndex
+                val pos = positionMs.value
+                beginSilentRestart()
+                startAt(
+                    idx, pos,
+                    keepSubtitle = false, soft = true,
+                    autoPlay = _state.value.playing,
+                    // 传 false：这次重开只为卸字幕，别把 subtitleDowngraded 清掉，
+                    // 否则卸了字幕再错又会再卸一次，来回抖动。
+                    resetRetry = false,
+                )
+                return
+            }
+
             // **解码类错误 → 自动改用软件解码重试**（2026-12-13 用户要求：
             // 「m2ts 硬解播放异常，应该自动切换解码方式……不仅仅是这个格式，
             // 这应该是一个通用处理」）。
@@ -7142,7 +7250,7 @@ object Playback {
                     val pos = positionMs.value
                     beginSilentRestart()
                     releasePlayer()
-                    if (idx in _queue.value.indices) {
+                    if (idx in activeItems.indices) {
                         startAt(idx, pos, keepSubtitle = true, autoPlay = true, resetRetry = false)
                     }
                     return
@@ -7236,9 +7344,20 @@ object Playback {
 
         override fun onTracksChanged(tracks: Tracks) {
             refreshSubtitleTracks()
-            // Media3 只会自动选带 SELECTION_FLAG_DEFAULT 的轨，内嵌字幕多数没有这个
-            // 标志，于是"片子里明明有字幕却默认不显示"。在轨道就绪后主动选一条。
-            autoSelectSubtitleIfNeeded()
+            // **有强制外挂字幕时，把选中项钉在那条轨上**（2026-12-28 用户反馈：
+            // 手动选外挂字幕后它进了字幕列表，但选中的还是内嵌 ASS 轨、还得再点一遍）。
+            //
+            // 原因：`subtitleConfiguration` 给外挂轨也写了 SELECTION_FLAG_DEFAULT，
+            // 内嵌 ASS 轨在容器里通常也是 default —— Media3 按轨道顺序选第一条
+            // DEFAULT，结果内嵌轨拿走选中态；外挂轨虽然挂着却一条 cue 都不出。
+            // 修法：用户本次会话已强制外挂字幕（forcedSubtitle != null）时，
+            // 在轨道就绪后直接 override 到那条外挂轨（label = forcedSubtitleName）。
+            // 找不到也不报错：说明这次挂载失败，保持原样交给用户手动选。
+            if (!forceSelectForcedSubtitle(tracks)) {
+                // Media3 只会自动选带 SELECTION_FLAG_DEFAULT 的轨，内嵌字幕多数没有这个
+                // 标志，于是"片子里明明有字幕却默认不显示"。在轨道就绪后主动选一条。
+                autoSelectSubtitleIfNeeded()
+            }
             refreshAudioTracks()
             refreshVideoSize()
             refreshMediaProfile(tracks)
@@ -7286,7 +7405,8 @@ object Playback {
     private fun onPlaybackEnded() {
         recordHistory(force = true)
         val index = _state.value.queueIndex
-        val size = _queue.value.size
+        // 保险箱 / 回收站等临时播放走 ephemeralItems，不能用 _queue 的长度判断播完
+        val size = activeItems.size
         val hasNext = index >= 0 && index < size - 1
         // 播放顺序：0 不连播 / 1 顺序 / 2 列表循环 / 3 单集循环 / 4 随机。
         // 旧版本只有「自动播放下一个」开关，已在 Prefs 里迁移到 0/1，老用户行为不变。

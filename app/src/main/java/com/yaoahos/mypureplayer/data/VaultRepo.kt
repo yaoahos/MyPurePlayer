@@ -374,7 +374,7 @@ class VaultRepo(
                 }
             if (residue) {
                 return@withLock Result.failure(
-                    IllegalStateException("保险箱目录里还有残留文件，请先清理后再切换"),
+                    IllegalStateException("保险箱文件夹里还有残留文件，请先清理后再切换"),
                 )
             }
             val next = stored.copy(mode = mode)
@@ -693,6 +693,16 @@ class VaultRepo(
         }
         // 没有认证过的 Cipher 时无法开启：调用方应先用 beginBioEnrollCipher 弹指纹
         false
+    }
+
+    /** 修改「保险箱内禁止截屏」开关。无需验证：这是宽松方向的开关，打开/关闭都立即生效。 */
+    suspend fun setBlockCapture(enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val cfg = _config.value
+        if (cfg.blockCapture == enabled) return@withContext true
+        val next = cfg.copy(blockCapture = enabled)
+        if (!writeConfig(next)) return@withContext false
+        _config.value = next
+        true
     }
 
     /** 开启指纹解锁用的加密 Cipher（交给 BiometricPrompt 作为 CryptoObject） */
@@ -1126,7 +1136,7 @@ class VaultRepo(
                     }
                     cover.cancel()
                     runCatching { target.delete() }
-                    lastError = if (hiddenMode) "隐藏失败：${item.fileName}（原目录不可写或空间不足）"
+                    lastError = if (hiddenMode) "隐藏失败：${item.fileName}（原文件夹不可写或空间不足）"
                     else "加密失败：${item.fileName}（可能空间不足）"
                     return@forEachIndexed
                 }
@@ -1354,7 +1364,7 @@ class VaultRepo(
         if (!dir.canWrite()) {
             // 安卓 11 起写其它应用的媒体目录需要「所有文件访问权限」，
             // 没有这个权限时解密会在写入阶段失败 —— 之前只说"移出失败"，用户无从下手
-            lastRestoreError = "原目录不可写（缺少「所有文件访问权限」）"
+            lastRestoreError = "原文件夹不可写（缺少「所有文件访问权限」）"
             return null
         }
         val target = if (original.exists()) FileOps.uniqueTarget(dir, entry.fileName)
@@ -1372,7 +1382,7 @@ class VaultRepo(
             else -> Crypto.decrypt(source, target, onProgress)
         }
         if (!moved) {
-            lastRestoreError = if (plain) "移出失败：写入原目录失败，请检查空间与权限"
+            lastRestoreError = if (plain) "移出失败：写入原文件夹失败，请检查空间与权限"
             else "解密失败：密钥与这个文件不匹配，或文件已损坏"
             runCatching { if (target.length() == 0L) target.delete() }
             return null

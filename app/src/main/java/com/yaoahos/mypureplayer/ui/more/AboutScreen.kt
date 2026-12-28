@@ -37,11 +37,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -84,12 +84,17 @@ import com.yaoahos.mypureplayer.BuildConfig
 import com.yaoahos.mypureplayer.R
 import com.yaoahos.mypureplayer.data.AppSettings
 import com.yaoahos.mypureplayer.data.Graph
+import com.yaoahos.mypureplayer.data.UpdateChannel
 import com.yaoahos.mypureplayer.data.UpdateChecker
 import com.yaoahos.mypureplayer.data.UpdateLog
 import com.yaoahos.mypureplayer.data.UpdateResult
 import com.yaoahos.mypureplayer.ui.components.isDarkScheme
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.glassPressable
+import com.yaoahos.mypureplayer.ui.components.ChoiceItemGap
+import com.yaoahos.mypureplayer.ui.components.GlassChoiceDialog
+import com.yaoahos.mypureplayer.ui.components.GlassChoiceRow
+import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.glassToggleable
 import com.yaoahos.mypureplayer.ui.components.GlassButton
 import com.yaoahos.mypureplayer.ui.components.GlassPanelDialog
@@ -124,10 +129,14 @@ fun AboutScreen(navController: NavHostController) {
     var showLog by remember { mutableStateOf(false) }
     var showLicenses by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
+    var channelDialog by remember { mutableStateOf(false) }
     var update by remember { mutableStateOf<UpdateResult?>(null) }
     // 下载状态与通知栏统一走 UpdatePrompt：与启动检查那条路径共用同一套下载、
     // 进度通知和"已下载"确认，不再各写一遍（之前两个入口的行为并不一致）
     val download by UpdatePrompt.download.collectAsStateWithLifecycle()
+    // 全局更新弹窗（冷启动 / 回前台自动检查）与关于页手动检查的弹窗互斥：
+    // 两条检查路径可能同时回来，否则会和本页 UpdateResultDialog 叠成两层。
+    val globalPrompt by UpdatePrompt.state.collectAsStateWithLifecycle()
     val downloading = download?.running == true
     val progress = download?.progress ?: 0
 
@@ -241,13 +250,13 @@ fun AboutScreen(navController: NavHostController) {
             )
             Section(
                 "字幕",
-                "自动加载同目录的同名字幕，也可手动选择。外挂 SRT / VTT 与内嵌 SRT 等文本字幕可调字号、颜色、描边与位置；" +
+                "播放时自动匹配字幕，也可手动选择。外挂 SRT / VTT 与内嵌 SRT 等文本字幕可调字号、颜色、描边与位置；" +
                     "外挂 ASS / SSA 去掉样式后按文本重排；内嵌 ASS / SSA 按片源样式渲染，外观不可调；" +
                     "图形字幕（PGS / VobSub / DVB）按位图渲染，可调整上下位置与亮度。",
             )
             Section(
                 "播放列表",
-                "打开视频时自动把同目录的视频加入「正在播放」，也可在「播放」页手动添加。",
+                "打开视频时自动把同文件夹的视频加入「正在播放」，也可在「播放」页手动添加。",
             )
             Section(
                 "开源协议",
@@ -291,6 +300,8 @@ fun AboutScreen(navController: NavHostController) {
             // 版式与上方「功能范围 / 权限说明」等区块完全一致：同一个标题层级、
             // 同一张 22dp 圆角卡、同样的 16dp 内边距，只是行内多了一个开关或箭头。
             UpdateSection(
+                channelLabel = UpdateChannel.fromKey(settings.updateChannel).label,
+                onPickChannel = { channelDialog = true },
                 autoCheck = settings.autoCheckUpdate,
                 onAutoCheck = { scope.launch { Graph.settings.setAutoCheckUpdate(it) } },
                 checking = checking,
@@ -298,12 +309,22 @@ fun AboutScreen(navController: NavHostController) {
                     if (!checking) {
                         checking = true
                         scope.launch {
-                            val result = UpdateChecker.check(UpdateChecker.DEFAULT_REPO, BuildConfig.VERSION_NAME)
+                            val selected = UpdateChannel.fromKey(settings.updateChannel)
+                            val result = UpdateChecker.check(selected, BuildConfig.VERSION_NAME)
                             checking = false
                             result.fold(
                                 onSuccess = { info ->
-                                    if (info.hasUpdate) update = info
-                                    else Notice.success("已是最新版本 ${info.current}")
+                                    val actual = info.latest.channel
+                                    val note = if (actual == selected) {
+                                        "（${selected.label}）"
+                                    } else {
+                                        "（${selected.label} 暂不可用，已自动回退 ${actual.label}）"
+                                    }
+                                    if (info.hasUpdate) {
+                                        // 手动检查就地弹窗时先撤掉全局弹窗，避免两个「发现新版本」同时出现
+                                        UpdatePrompt.dismiss()
+                                        update = info
+                                    } else Notice.success("已是最新版本 ${info.current} $note")
                                 },
                                 onFailure = { Notice.error(IssueText.reason(it, "检查更新失败")) },
                             )
@@ -314,6 +335,33 @@ fun AboutScreen(navController: NavHostController) {
                 onOpenLog = { showLog = true },
             )
             Spacer(Modifier.height(32.dp))
+        }
+    }
+
+    if (channelDialog) {
+        GlassChoiceDialog(title = "更新渠道", onDismiss = { channelDialog = false }) {
+            val current = UpdateChannel.fromKey(settings.updateChannel)
+            UpdateChannel.entries.forEach { channel ->
+                GlassChoiceRow(
+                    icon = Icons.Rounded.CloudDownload,
+                    title = channel.label,
+                    subtitle = when (channel) {
+                        UpdateChannel.GITEE -> "国内直连，默认"
+                        UpdateChannel.GITHUB -> "GitHub Releases"
+                    },
+                    selected = current == channel,
+                    onClick = {
+                        channelDialog = false
+                        if (current != channel) {
+                            scope.launchUi {
+                                Graph.settings.setUpdateChannel(channel.key)
+                                Notice.success("已切换更新渠道：${channel.label}")
+                            }
+                        }
+                    },
+                )
+                Spacer(Modifier.height(ChoiceItemGap))
+            }
         }
     }
 
@@ -390,7 +438,7 @@ fun AboutScreen(navController: NavHostController) {
                     )
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(com.yaoahos.mypureplayer.ui.components.DialogActionGap))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 GlassButton(text = "关闭", onClick = { showLog = false })
             }
@@ -401,7 +449,8 @@ fun AboutScreen(navController: NavHostController) {
     // 的互斥逻辑一致，否则两个 AlertDialog 会一起出现、点哪个都被另一个盖住。
     val readyApk = download?.takeIf { !it.running && it.apkPath != null }
     update?.let { info ->
-        if (readyApk != null) return@let
+        // 自动检查稍后回来时，把本页弹窗让给全局弹窗，保证同一时刻只有一个更新提示
+        if (globalPrompt != null || readyApk != null) return@let
         UpdateResultDialog(
             result = info,
             downloading = downloading,
@@ -420,8 +469,9 @@ fun AboutScreen(navController: NavHostController) {
         )
     }
 
-    // 下载完成：与全局提示一致，先问一句再装
+    // 下载完成：与全局提示一致，先问一句再装；全局已有弹窗时让位，避免叠加
     readyApk?.let {
+        if (globalPrompt != null) return@let
         UpdateReadyDialog(
             version = update?.latest?.version.orEmpty(),
             onInstall = { UpdatePrompt.installDownloaded(context) },
@@ -436,6 +486,8 @@ fun AboutScreen(navController: NavHostController) {
 /** 「更新」区块：标题加粗在上、状态小字在下，右侧只保留必要开关，不再塞说明文字 */
 @Composable
 private fun UpdateSection(
+    channelLabel: String,
+    onPickChannel: () -> Unit,
     autoCheck: Boolean,
     onAutoCheck: (Boolean) -> Unit,
     checking: Boolean,
@@ -446,7 +498,7 @@ private fun UpdateSection(
     // 内边距交给每一行自己给（contentPadding = Zero）：行才能贴到卡片左右边界，
     // 与设置页的开关行按下时是同一个范围。
     SectionFrame("更新", contentPadding = PaddingValues(vertical = 0.dp)) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.fillMaxWidth()) {
             Row(
                 // 整行可切换：与设置页开关行保持同一套交互，玻璃条任意位置都能开关；
                 // Switch 只作视觉指示，onCheckedChange 置空，避免子控件与整行各切换一次。
@@ -457,17 +509,30 @@ private fun UpdateSection(
                 Modifier
                     .fillMaxWidth()
                     .glassToggleable(value = autoCheck, onValueChange = onAutoCheck)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "启动时检查更新",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "启动时检查更新",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "每次冷启动自动检查一次",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
                 Switch(checked = autoCheck, onCheckedChange = null)
             }
+            UpdateActionRow(
+                title = "更新渠道",
+                value = channelLabel,
+                onClick = onPickChannel,
+            )
             UpdateActionRow(
                 title = "检查更新",
                 // 下方只留版本号：原来那句「点击检查是否有新版本」既是废话，
@@ -500,7 +565,7 @@ private fun UpdateActionRow(
                     Modifier.glassPressable(onClick = onClick)
                 } else Modifier,
             )
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(
             title,

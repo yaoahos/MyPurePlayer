@@ -31,7 +31,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -41,10 +43,13 @@ import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.TriStateCheckbox
+import androidx.compose.ui.state.ToggleableState
+import com.yaoahos.mypureplayer.ui.LocalAddPlaylistSelection
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -102,6 +107,7 @@ import com.yaoahos.mypureplayer.ui.components.Notice
 import com.yaoahos.mypureplayer.ui.components.launchUi
 import com.yaoahos.mypureplayer.ui.components.PlaylistTargetSheet
 import com.yaoahos.mypureplayer.ui.components.PageTopBar
+import com.yaoahos.mypureplayer.ui.components.selectionCounts
 import com.yaoahos.mypureplayer.ui.components.PageMetrics
 import com.yaoahos.mypureplayer.ui.components.PullRefreshBox
 import com.yaoahos.mypureplayer.ui.components.ScrollableFill
@@ -114,6 +120,7 @@ import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.VideoGridCard
 import com.yaoahos.mypureplayer.ui.components.VideoListRow
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -264,12 +271,11 @@ fun SmbBrowserScreen(
     // 待确认的「删除历史」目标：只清观看记录，不动 服务端 文件
     var pendingHistoryDelete by remember { mutableStateOf<List<VideoItem>?>(null) }
     var infoFolder by remember { mutableStateOf<Pair<SmbEntry, List<VideoItem>>?>(null) }
-    // 长按只进入选择态，动作集中在顶栏 + 底部操作栏
-    val selection = remember { ListSelection() }
-
-    // 添加模式一进来就是「空选择」状态：复选框常驻、可以全选，
-    // 与本地文件夹选择页保持一致，不再要求用户先点一下才出现选择界面。
-    LaunchedEffect(addMode) { if (addMode) selection.begin() }
+    // 长按只进入选择态，动作集中在顶栏 + 底部操作栏。
+    val localSelection = remember { ListSelection() }
+    // 添加模式用挂在根部的共享选择态（与指定扫描范围同策略）：下钻进子文件夹、
+    // 返回上一级都不丢勾选，内层选了视频/子夹时外层文件夹显示「部分已选」。
+    val selection = if (addMode) LocalAddPlaylistSelection.current else localSelection
 
     LaunchedEffect(serverId) {
         if (server == null) {
@@ -343,7 +349,7 @@ fun SmbBrowserScreen(
                 }
                 listed.getOrNull() == null -> {
                     if (cached == null) {
-                        val msg = SmbErrors.describe(srv, java.io.IOException("列目录超时"))
+                        val msg = SmbErrors.describe(srv, java.io.IOException("文件夹列表超时"))
                         error = msg
                         navController.popBackStack()
                         Alerts.error(msg, Alerts.Title.LOCATION)
@@ -473,8 +479,19 @@ fun SmbBrowserScreen(
     // 每次列表变化（换目录、改排序、搜索）都会重新登记，因此滚动新增的条目
     // 只拿到「当前最大 + 1」，天然排在已在排队的条目之后 —— 这正是用户要的
     // 「后续下滑出现的视频依次按顺序排列」。
-    remember(visibleVideos) {
-        Thumbnails.registerQueueOrder(visibleVideos)
+    // 进入这一层目录时重置三轮计数（同目录内排序/搜索不会重置，防止无限重试）；
+    // 必须放在 registerQueueOrder 之前：reset 会清目录积压表，若在后面会把
+    // 刚登记的条目清掉（2026-12-28 「出到一半停住」补排修复配套）。
+    remember(initialPath) {
+        Thumbnails.resetExtractRounds()
+    }
+    // **加入播放列表模式不登记队列**（2026-12-28 深度自检）：该模式卡片传
+    // allowGenerate=false（不生成缩略图）。不登记就不分配序号，避免无谓写
+    // requestSeqs 与后续补排逻辑把「只是来勾选视频」的条目当待生成对象。
+    // 保持 remember 无条件调用（只在 lambda 内判 addMode），避免条件组合
+    // 改变 remember 槽位导致后续状态错位。
+    remember(visibleVideos, addMode) {
+        if (!addMode) Thumbnails.registerQueueOrder(visibleVideos)
     }
 
     // 「在文件夹中显示」的定位描边只在刚跳进来时有意义：它标的是"你要找的就是这一条"。
@@ -484,15 +501,29 @@ fun SmbBrowserScreen(
 
     // 「在文件夹中显示」的目标定位：列表 state 必须在下面 activeServer 提前返回之前创建，
     // 否则服务器缺失时重组会跳过 remember、回来后 state 归属错位。
-    val gridState = rememberLazyGridState()
+    val smbKeys = remember(filteredFolders, visibleVideos) {
+        buildList {
+            if (filteredFolders.isNotEmpty()) {
+                add("h:folders")
+                addAll(filteredFolders.map { "d${it.url}" })
+            }
+            if (visibleVideos.isNotEmpty()) {
+                add("h:videos")
+                addAll(visibleVideos.map { it.id })
+            }
+        }
+    }
+    val gridState = rememberRestoredGridState(smbKeys, smbKeys.isNotEmpty())
     // addMode 也走 LazyVerticalGrid(columns = listRowColumns())：宽屏分 2~3 列
-    val listState = rememberLazyGridState()
+    val listState = rememberRestoredGridState(smbKeys, smbKeys.isNotEmpty())
     val focusIndex = remember(visibleVideos, activeFocus) {
         if (activeFocus.isBlank()) -1
         else visibleVideos.indexOfFirst { FileLocation.matches(it, activeFocus) }
     }
+    // 定位只做一次，避免从播放页返回后列表重载把用户滚动位置拽回 focus 条目
+    var focusAppliedFor by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(activeFocus, focusIndex, visibleVideos.size, filteredFolders.size, gridMode, addMode) {
-        if (focusIndex < 0) return@LaunchedEffect
+        if (focusIndex < 0 || activeFocus.isBlank() || focusAppliedFor == activeFocus) return@LaunchedEffect
         // 等目标出现在列表里（首帧可能还没加载完）再定位；瞬时滚动，不引入新动画。
         // 列表前面还有「文件夹」分区与若干文件夹行，得算上偏移；addMode 用的是另一种布局。
         //
@@ -507,6 +538,7 @@ fun SmbBrowserScreen(
         } else {
             gridState.scrollToItem((headerItems + focusIndex).coerceAtLeast(0))
         }
+        focusAppliedFor = activeFocus
     }
 
     // 切换排序 → **回到页面顶部**（2026-12-15 用户指出网络页漏了这一步）。
@@ -577,6 +609,48 @@ fun SmbBrowserScreen(
         filteredFolders.filter { selection.contains("d:${it.url}") }
     }
     val selectedCount = selectedVideos.size + selectedFolders.size
+
+    // 外层文件夹的三态：整夹勾选为 On；只勾了内层视频/子文件夹时为 Indeterminate，
+    // 从子目录返回上一级就能一眼看出「这里面选过东西」，与指定扫描范围同口径。
+    fun folderToggleState(url: String): ToggleableState {
+        val norm = url.trimEnd('/')
+        if (selection.contains("d:$norm")) return ToggleableState.On
+        val prefix = "$norm/"
+        val hasChild = selection.ids.any { key ->
+            val p = key.removePrefix("d:").removePrefix("v:")
+            p.startsWith(prefix)
+        }
+        return if (hasChild) ToggleableState.Indeterminate else ToggleableState.Off
+    }
+
+    fun toggleAddModeFolder(url: String) {
+        val norm = url.trimEnd('/')
+        if (selection.contains("d:$norm")) {
+            // 取消整夹：连同内层已选的子文件夹 / 视频一起清掉
+            val prefix = "$norm/"
+            val drop = selection.ids.filter { key ->
+                val p = key.removePrefix("d:").removePrefix("v:")
+                p == norm || p.startsWith(prefix)
+            }.toSet()
+            selection.replaceAll(selection.ids - drop)
+        } else {
+            selection.select("d:$norm")
+        }
+    }
+
+    /** 跨层级已选项数：已选文件夹之下的零散项不重复计数 */
+    fun addSelectedCount(): Int {
+        val folders = selection.ids.filter { it.startsWith("d:") }
+            .map { it.removePrefix("d:").trimEnd('/') }
+        val videos = selection.ids.filter { it.startsWith("v:") }
+            .map { it.removePrefix("v:") }
+        val topFolders = folders.filterNot { f ->
+            folders.any { other -> other != f && f.startsWith("$other/") }
+        }
+        return topFolders.size + videos.count { v ->
+            topFolders.none { f -> v.startsWith("$f/") }
+        }
+    }
     val soloVideo = selectedVideos.singleOrNull()
     val soloFolder = selectedFolders.singleOrNull()
     val historyKeys = remember(history) {
@@ -592,7 +666,9 @@ fun SmbBrowserScreen(
     // 用户明确要求去掉「先清空选择」那一步 —— 不管勾了几个（哪怕 0 个），
     // 返回就是退出选择态，语义更直接。退出时勾选会一起清掉（selection.exit 内部处理）。
     // 添加模式的选择态常驻（它的返回是退页），不走这条。
-    BackHandler(enabled = selection.active && !addMode) { selection.exit() }
+    BackHandler(enabled = selection.active && !addMode && infoItem == null && infoFolder == null) {
+        selection.exit()
+    }
 
     // 搜索框优先：写在最后才能压过上面那条。
     BackHandler(enabled = searchOpen) {
@@ -679,7 +755,7 @@ fun SmbBrowserScreen(
                     Alerts.Title.LOCATION,
                 )
                 probed.getOrNull() == null -> Alerts.error(
-                    "目录「$label」未响应连接请求",
+                    "文件夹「$label」未响应连接请求",
                     Alerts.Title.LOCATION,
                 )
                 else -> {
@@ -689,13 +765,31 @@ fun SmbBrowserScreen(
             }
         }
     }
+    // 右上角首页按钮：普通浏览一步回到底栏「网络」首页；添加模式逐级退回当前服务器的
+    // 共享根目录（保留底下的播放列表详情页，选完仍可直接加入）。
+    fun goHome() {
+        if (addMode) {
+            repeat(24) {
+                val prev = navController.previousBackStackEntry ?: return@repeat
+                if (!prev.destination.route.orEmpty().startsWith("smb/")) return@repeat
+                if (!navController.popBackStack()) return@repeat
+            }
+        } else {
+            // 直接 pop 到返回栈里的网络底栏首页，比 navigateToTab 的
+            // popUpTo + launchSingleTop + restoreState 更稳（后者从内层页回底栏时
+            // 会被单顶复用吞掉，按钮看着没反应）。栈里没有首页时才走常规切页。
+            if (!navController.popBackStack(Routes.NETWORK, inclusive = false)) {
+                com.yaoahos.mypureplayer.ui.navigateToTab(
+                    navController,
+                    com.yaoahos.mypureplayer.ui.MainTab.NETWORK,
+                )
+            }
+        }
+    }
     PageTopBarHost(
         title = title,
-        subtitle = if (addMode) {
-            // 根目录常常只有文件夹没有视频，写"0 个视频"会像出错了。
-            // 带"可选"二字，避免用户以为全部数量都要加入播放列表。
-            "${visibleVideos.size} 个视频可选"
-        } else path,
+        // 普通浏览与添加模式统一显示当前页文件夹/视频数量（不再显示原始路径）
+        subtitle = selectionCounts(filteredFolders.size, visibleVideos.size),
         onBack = { stepBack() },
         searchOpen = searchOpen,
         query = query,
@@ -716,15 +810,20 @@ fun SmbBrowserScreen(
         selectionCount = selectedCount,
         onExitSelection = { selection.exit() },
         onToggleSelectAll = {
-            // 添加模式也把文件夹纳入全选：用户要能整文件夹加入播放列表
+            // 全选/取消全选只作用于当前页的可见项，不动其它层级已勾选项
             val allKeys = filteredFolders.map { "d:${it.url}" } + visibleVideos.map { "v:${it.id}" }
-            val allSelected = allKeys.isNotEmpty() && selectedCount == allKeys.size
-            if (allSelected) selection.clear() else selection.replaceAll(allKeys)
+            val allSelected = allKeys.isNotEmpty() && allKeys.all { selection.contains(it) }
+            if (allSelected) {
+                selection.replaceAll(selection.ids - allKeys.toSet())
+            } else {
+                selection.replaceAll(selection.ids + allKeys)
+            }
         },
         allSelected = {
             val allKeys = filteredFolders.map { "d:${it.url}" } + visibleVideos.map { "v:${it.id}" }
-            allKeys.isNotEmpty() && selectedCount == allKeys.size
+            allKeys.isNotEmpty() && allKeys.all { selection.contains(it) }
         },
+        onHome = { goHome() },
         bottomBar = {
             if (addMode) {
                 // 与本地文件夹选择页完全同构：玻璃底栏 + 「已选 N 个」+ 加入列表
@@ -735,30 +834,27 @@ fun SmbBrowserScreen(
                         .navigationBarsPadding(),
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(16.dp),
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "已选 ${selectedCount} 项",
+                            text = "已选 ${addSelectedCount()} 项",
                             style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.weight(1f),
                         )
                         com.yaoahos.mypureplayer.ui.components.GlassButton(
                             text = "加入列表",
                             onClick = {
-                                // 选中的视频 + 选中文件夹的直属视频（不递归），按 id 去重。
+                                // 汇总所有层级勾选的视频 + 勾选文件夹的直属视频（不递归），按 id 去重。
                                 scope.launch {
-                                    val fromFolders = selectedFolders.flatMap { folder ->
-                                        folderVideosOrNull(activeServer, folder.url).orEmpty()
-                                    }
-                                    val seen = HashSet<String>()
-                                    val items = (selectedVideos + fromFolders).filter { seen.add(it.id) }
+                                    val srv = activeServer ?: return@launch
+                                    val items = collectAddModeItems(srv, selection.ids, entries, path)
                                     if (items.isEmpty()) Notice.error("所选文件夹里没有视频")
                                     else commitOrAsk(items)
                                 }
                             },
-                            enabled = selectedCount > 0,
+                            enabled = addSelectedCount() > 0,
                         )
                     }
                 }
@@ -787,7 +883,7 @@ fun SmbBrowserScreen(
                                     infoFolder = soloFolder to list
                                 }
                             }
-                            selection.exit()
+                            // 详情是只读查看：关掉弹窗后应保留当前勾选，不退出选择态
                         },
                         SelectionAction(Icons.AutoMirrored.Rounded.FormatListBulleted, "加入列表", enabled = canAct) {
                             scope.launch {
@@ -808,7 +904,8 @@ fun SmbBrowserScreen(
                             SelectionAction(
                                 Icons.Rounded.Refresh,
                                 "重置缩略图",
-                                enabled = canAct,
+                                // 关闭缩略图时不生成新封面，重置也没有意义，置灰
+                                enabled = canAct && settings.thumbnails,
                             ) {
                                 selection.exit()
                                 scope.launch {
@@ -845,7 +942,7 @@ fun SmbBrowserScreen(
                             null
                         } else {
                             SelectionAction(
-                                Icons.Rounded.DeleteSweep,
+                                Icons.Rounded.CleaningServices,
                                 "删除历史",
                                 enabled = canAct && hasHistory,
                             ) {
@@ -856,7 +953,7 @@ fun SmbBrowserScreen(
                         },
                     ),
                     forceMore = true,
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                 )
             }
         },
@@ -915,8 +1012,8 @@ fun SmbBrowserScreen(
                         contentPadding = PaddingValues(
                             start = PageMetrics.HPad,
                             end = PageMetrics.HPad,
-                            top = 4.dp,
-                            bottom = 16.dp,
+                            top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                            bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -927,13 +1024,13 @@ fun SmbBrowserScreen(
                         items(filteredFolders, key = { "d${it.url}" }) { folder ->
                             AddModeFolderRow(
                                 name = folder.name,
-                                checked = selection.contains("d:${folder.url}"),
+                                checked = folderToggleState(folder.url),
                                 onEnterFolder = {
                                     flashClick {
                                         openFolder(folder.url)
                                     }
                                 },
-                                onToggle = { selection.toggle("d:${folder.url}") },
+                                onToggle = { toggleAddModeFolder(folder.url) },
                             )
                         }
                         if (visibleVideos.isNotEmpty()) {
@@ -952,7 +1049,7 @@ fun SmbBrowserScreen(
                         columns = adaptiveMediaGridCells(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 8.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -1022,7 +1119,7 @@ fun SmbBrowserScreen(
                         columns = listRowColumns(),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = 4.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = PageMetrics.HPad, end = PageMetrics.HPad, top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap, bottom = PageMetrics.ContentBottomGap),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -1177,8 +1274,8 @@ fun SmbBrowserScreen(
     pendingHistoryDelete?.let { targets ->
         ConfirmDialog(
             title = "删除观看记录",
-            message = "将删除所选 ${targets.size} 个视频的观看记录，不会删除服务器上的文件。",
-            confirmText = "删除",
+            message = "是否删除所选 ${targets.size} 个视频的观看记录？不会删除服务器上的文件。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 pendingHistoryDelete = null
@@ -1235,6 +1332,7 @@ private fun PageTopBarHost(
     onExitSelection: () -> Unit,
     onToggleSelectAll: () -> Unit,
     allSelected: () -> Boolean,
+    onHome: () -> Unit,
     bottomBar: @Composable () -> Unit,
     content: @Composable (androidx.compose.foundation.layout.PaddingValues) -> Unit,
 ) {
@@ -1243,6 +1341,9 @@ private fun PageTopBarHost(
         // 于是网络浏览/添加页在整站里显得发灰、没有玻璃质感。
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        // 与 MainScaffold 统一 inset 基准：顶部由 PageTopBar 自己处理状态栏，
+        // 底部不再由 Scaffold 额外扣手势条，最后一行底距与本地文件夹内部一致。
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             when {
                 // 添加模式：不显示"已选择 N 项"和退出选择按钮 —— 选择态是常驻的，
@@ -1253,7 +1354,7 @@ private fun PageTopBarHost(
                     onBack = onBack,
                     // 加入页右上角与本地选择页一致：搜索当前页文件夹与视频 + 全选
                     actions = {
-                        IconButton(onClick = onToggleSearch) {
+                        GlassIconButton(onClick = onToggleSearch) {
                             Icon(
                                 Icons.Rounded.Search,
                                 contentDescription = if (searchOpen) "关闭搜索" else "搜索",
@@ -1261,7 +1362,7 @@ private fun PageTopBarHost(
                                 else MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        IconButton(onClick = onToggleSelectAll) {
+                        GlassIconButton(onClick = onToggleSelectAll) {
                             Icon(
                                 // 全选/取消全选用不同图形（2026-12-12 用户要求）
                                 if (allSelected()) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
@@ -1269,6 +1370,10 @@ private fun PageTopBarHost(
                                 tint = if (allSelected()) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurface,
                             )
+                        }
+                        // 右上角最右侧常驻首页：一步回到底栏首页 / 服务器根目录
+                        GlassIconButton(onClick = onHome) {
+                            Icon(Icons.Outlined.Home, contentDescription = "回到首页")
                         }
                     },
                 )
@@ -1279,7 +1384,7 @@ private fun PageTopBarHost(
                     backIcon = Icons.Rounded.Close,
                     backLabel = "退出选择",
                     actions = {
-                        IconButton(onClick = onToggleSelectAll) {
+                        GlassIconButton(onClick = onToggleSelectAll) {
                             Icon(
                                 // 全选/取消全选用不同图形（2026-12-12 用户要求）
                                 if (allSelected()) Icons.Filled.CheckBox else Icons.Outlined.SelectAll,
@@ -1288,6 +1393,7 @@ private fun PageTopBarHost(
                                 else MaterialTheme.colorScheme.onSurface,
                             )
                         }
+                        // 选择态不显示首页按钮：避免误触把已勾选项带离当前页
                     },
                 )
                 else -> PageTopBar(
@@ -1295,11 +1401,14 @@ private fun PageTopBarHost(
                     subtitle = subtitle,
                     onBack = onBack,
                     actions = {
-                        IconButton(onClick = onToggleSearch) {
+                        GlassIconButton(onClick = onToggleSearch) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
-                        IconButton(onClick = onOpenSort) {
+                        GlassIconButton(onClick = onOpenSort) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
+                        }
+                        GlassIconButton(onClick = onHome) {
+                            Icon(Icons.Outlined.Home, contentDescription = "回到首页")
                         }
                     },
                 )
@@ -1322,6 +1431,43 @@ private suspend fun folderVideosOrNull(server: SmbServer, folder: String): List<
         .getOrNull()
         ?.let { SmbClient.videoOnly(it) }
         ?.let { SmbClient.toVideoItems(server, it, folder) }
+
+/**
+ * 汇总「加入播放列表」跨层级勾选的视频：所有已选文件夹的直属视频 + 所有单独勾选的视频。
+ *
+ * 勾选态按 URL 稳定保存在根部共享状态里，下钻/返回不丢；提交时才按目录读回条目，
+ * 优先命中 [SmbClient.cachedList]（进入过的目录都有缓存），没缓存再请求一次服务端。
+ */
+private suspend fun collectAddModeItems(
+    server: SmbServer,
+    ids: Set<String>,
+    currentEntries: List<SmbEntry>,
+    currentPath: String,
+): List<VideoItem> {
+    val folderKeys = ids.filter { it.startsWith("d:") }.map { it.removePrefix("d:").trimEnd('/') }
+    val videoKeys = ids.filter { it.startsWith("v:") }.map { it.removePrefix("v:") }.toSet()
+    if (folderKeys.isEmpty() && videoKeys.isEmpty()) return emptyList()
+    val seen = HashSet<String>()
+    val out = ArrayList<VideoItem>()
+    fun accept(list: List<SmbEntry>, dir: String) {
+        SmbClient.toVideoItems(server, SmbClient.videoOnly(list), dir).forEach { v ->
+            val wanted = folderKeys.any { v.id.startsWith("$it/") } || v.id in videoKeys
+            if (wanted && seen.add(v.id)) out += v
+        }
+    }
+    accept(currentEntries, currentPath)
+    val dirs = (folderKeys + videoKeys.map { it.substringBeforeLast('/') })
+        .distinct()
+        .filter { it.isNotBlank() && it != currentPath.trimEnd('/') }
+    for (dir in dirs) {
+        val list = runCatching {
+            SmbClient.cachedList(server, dir) ?: SmbClient.list(server, dir)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            .getOrNull() ?: continue
+        accept(list, dir)
+    }
+    return out
+}
 
 /**
  * 播放网络视频：把同目录所有视频排进播放列表，并从当前这一个开始。
@@ -1355,7 +1501,7 @@ private fun playFromFolder(
 @Composable
 private fun AddModeFolderRow(
     name: String,
-    checked: Boolean,
+    checked: ToggleableState,
     onEnterFolder: () -> Unit,
     onToggle: () -> Unit,
 ) {
@@ -1363,19 +1509,18 @@ private fun AddModeFolderRow(
         modifier = Modifier
             .fillMaxWidth()
             .mediaCardOutline(pressed = false)
+            // 与本机选择文件夹页一致：亮片覆盖整行（含复选框一侧），不只落在名称上
+            .glassPressable(
+                role = Role.Button,
+                onClickLabel = "打开文件夹",
+                onClick = onEnterFolder,
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
             modifier = Modifier
                 .weight(1f)
-                .glassPressable(
-                    role = Role.Button,
-                    radius = 12.dp,
-                    onClickLabel = "打开文件夹",
-                    onClick = onEnterFolder,
-                )
-                // 与本机选择文件夹页一致：亮片与图标之间留出空隙
                 .padding(start = 6.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1394,7 +1539,7 @@ private fun AddModeFolderRow(
             )
         }
         Spacer(Modifier.size(8.dp))
-        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        TriStateCheckbox(state = checked, onClick = { onToggle() })
     }
 }
 

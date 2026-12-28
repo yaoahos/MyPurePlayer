@@ -75,8 +75,8 @@ object FileLocation {
             else {
                 val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
                 when {
-                    folder.isBlank() -> "${item.fileName} 没有可用的目录信息"
-                    !SmbPath.within(folder, server.rootPath) -> "${item.fileName} 已不在当前共享目录内"
+                    folder.isBlank() -> "${item.fileName} 没有可用的文件夹信息"
+                    !SmbPath.within(folder, server.rootPath) -> "${item.fileName} 已不在当前共享文件夹内"
                     // 账号密码失效曾只在进入目录后才暴露，用户白跑一趟；已记录的认证
                     // 失败在这里直接拦下。重新保存服务器配置会清掉这条记录。
                     SmbClient.knownAuthFailure(server.id) != null ->
@@ -164,7 +164,7 @@ object FileLocation {
                 val server = Graph.servers.forSmbItem(item.serverId, item.uri)
                     ?: return "${item.fileName} 所属网络位置已移除"
                 val folder = item.folderKey.ifBlank { item.uri.substringBeforeLast('/', "") }
-                if (folder.isBlank()) return "${item.fileName} 没有可用的目录信息"
+                if (folder.isBlank()) return "${item.fileName} 没有可用的文件夹信息"
                 val entries = runCatching { SmbClient.list(server, folder) }.getOrElse { e ->
                     // 打不开目录时也要说清是谁的问题：只写「无法访问该目录」，
                     // 用户不知道是哪一条记录，还得回头再找一遍。
@@ -315,8 +315,8 @@ object FileLocation {
         reason.contains(IssueText.GONE_SHORT) ||
             reason.contains("已删除") ||
             reason.contains("缺少") ||
-            reason.contains("没有可用的目录") ||
-            reason.contains("已不在当前共享目录内") -> Alerts.Title.FILE
+            reason.contains("没有可用的文件夹") ||
+            reason.contains("已不在当前共享文件夹内") -> Alerts.Title.FILE
 
         reason.contains("Wi-Fi") ||
             reason.contains("局域网") ||

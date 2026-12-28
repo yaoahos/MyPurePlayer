@@ -42,7 +42,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -114,6 +114,7 @@ import com.yaoahos.mypureplayer.ui.components.adaptiveMediaGridCells
 import com.yaoahos.mypureplayer.ui.components.listRowColumns
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbWidth
 import com.yaoahos.mypureplayer.ui.components.ListRowThumbHeight
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -158,11 +159,6 @@ fun HistoryScreen(navController: NavHostController) {
     // 打开面板时的快照（排列 + 排序键 + 方向）；取消 / 遮罩 / 返回键按它回滚。
     // 缺了这一步就会出现「没点确定也生效了」——预览改的是真状态，不回滚就等于保存。
     var sortDraft by remember { mutableStateOf<Triple<Boolean, SortKey, Boolean>?>(null) }
-    // 列表滚动状态提升到页面作用域 + 排序后回顶（2026-12-15，与本地/网络/回收站/保险箱同语义）。
-    // 宫格与列表是两种容器，各自一个状态，按当前模式复位。
-    val historyGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
-    // 列表模式在宽屏用 LazyVerticalGrid(columns = listRowColumns()) 分 2~3 列
-    val historyListState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     // 回顶只在确定时做（2026-12-17）：面板预览会实时改排序值，
     // 隐式回顶会让取消丢掉打开面板前的位置。
     var sortScrollSnapshotHistory by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -185,6 +181,10 @@ fun HistoryScreen(navController: NavHostController) {
         }
         filtered.sortedWith(if (historyAscending) by else by.reversed())
     }
+    // 列表滚动状态提升到页面作用域，按当前可见条目的 key 作锚点恢复
+    val shownKeys = remember(shown) { shown.map { it.id.toString() } }
+    val historyGridState = rememberRestoredGridState(shownKeys, shownKeys.isNotEmpty())
+    val historyListState = rememberRestoredGridState(shownKeys, shownKeys.isNotEmpty())
 
     // **按列表顺序注册缩略图排队序号**（2026-12-14）。
     //
@@ -198,7 +198,7 @@ fun HistoryScreen(navController: NavHostController) {
         Thumbnails.registerQueueOrder(shown.map { it.toStub() })
     }
 
-    BackHandler(enabled = selection.active) { selection.exit() }
+    BackHandler(enabled = selection.active && infoTarget == null) { selection.exit() }
     BackHandler(enabled = searchOpen) {
         searchOpen = false
         query = ""
@@ -248,6 +248,8 @@ fun HistoryScreen(navController: NavHostController) {
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         // 页面级不透明背景：转场时遮住下面那一页，避免残影
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        // 与 MainScaffold 统一 inset 基准，避免 Scaffold 额外扣手势条造成底距不一致
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = if (selection.active) "已选择 ${selection.count} 条" else "历史记录",
@@ -267,7 +269,7 @@ fun HistoryScreen(navController: NavHostController) {
                     if (selection.active) {
                         // 搜索时「全选」只作用于当前可见的结果，不会把被过滤掉的记录也勾上
                         val allSelected = shown.isNotEmpty() && shown.all { selection.contains(it.id.toString()) }
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             // 取消全选只清勾选项，不退出选择态（顶栏 X 才是退出）
                             if (allSelected) selection.clear()
                             else selection.replaceAll(shown.map { it.id.toString() })
@@ -284,10 +286,10 @@ fun HistoryScreen(navController: NavHostController) {
                         }
                     } else if (history.isNotEmpty()) {
                         // 没有记录时搜索/排序/清空都没有对象，右上角只留返回键。
-                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                        GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             // 打开面板时记快照：点取消 / 点遮罩 / 返回键都要按它回滚
                             sortDraft = Triple(historyGrid, historySort, historyAscending)
                             sortScrollSnapshotHistory = if (historyGrid)
@@ -300,7 +302,7 @@ fun HistoryScreen(navController: NavHostController) {
                         }) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                         }
-                        IconButton(onClick = { clearConfirm = true }) {
+                        GlassIconButton(onClick = { clearConfirm = true }) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空历史")
                         }
                     }
@@ -403,7 +405,7 @@ fun HistoryScreen(navController: NavHostController) {
                             }
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                     forceMore = true,
                 )
             }
@@ -454,8 +456,8 @@ fun HistoryScreen(navController: NavHostController) {
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 4.dp,
-                        bottom = 24.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -492,8 +494,8 @@ fun HistoryScreen(navController: NavHostController) {
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 4.dp,
-                        bottom = 24.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -602,11 +604,11 @@ fun HistoryScreen(navController: NavHostController) {
         ConfirmDialog(
             title = "删除观看记录",
             message = if (entries.size == 1) {
-                "确定删除「${entries.first().title}」的这条观看记录吗？不会删除视频文件。"
+                "是否删除「${entries.first().title}」的这条观看记录？不会删除视频文件。"
             } else {
-                "已选中的 ${entries.size} 条观看记录将被删除，不会删除视频文件。"
+                "是否删除已选中的 ${entries.size} 条观看记录？不会删除视频文件。"
             },
-            confirmText = "删除",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 com.yaoahos.mypureplayer.playback.Playback.suppressProgressRewrite(entries.map { it.videoId })
@@ -621,8 +623,8 @@ fun HistoryScreen(navController: NavHostController) {
     if (clearConfirm) {
         ConfirmDialog(
             title = "清空历史记录",
-            message = "清空后无法恢复，确定继续吗？",
-            confirmText = "清空",
+            message = "是否清空全部历史记录？清空后无法恢复。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 scope.launchUi { Graph.history.clear() }

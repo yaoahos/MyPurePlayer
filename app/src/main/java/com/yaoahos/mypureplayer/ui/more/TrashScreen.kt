@@ -39,7 +39,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -93,6 +93,7 @@ import com.yaoahos.mypureplayer.ui.components.flashClick
 import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.listRowMinSize
 import com.yaoahos.mypureplayer.ui.components.listRowColumns
+import com.yaoahos.mypureplayer.ui.components.rememberRestoredGridState
 import com.yaoahos.mypureplayer.ui.local.startPlayback
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -125,7 +126,8 @@ fun TrashScreen(navController: NavHostController) {
     // 选中后由底部那套四格操作栏（播放/详情/恢复/彻底删除）接管，不再另起一套菜单。
     val selection = remember { ListSelection() }
     var infoTarget by remember { mutableStateOf<TrashEntry?>(null) }
-    var message by remember { mutableStateOf<String?>(null) }
+    // 操作结果一律走顶部通用提示卡（Notice），不再在列表上方挂一行局部小字。
+    // 搜索：与本地页/历史记录同一套交互，返回键先收搜索框再退出选择态
     // 搜索：与本地页/历史记录同一套交互，返回键先收搜索框再退出选择态
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -140,7 +142,7 @@ fun TrashScreen(navController: NavHostController) {
         }
     }
 
-    BackHandler(enabled = selection.active) { selection.exit() }
+    BackHandler(enabled = selection.active && infoTarget == null) { selection.exit() }
     BackHandler(enabled = searchOpen) {
         searchOpen = false
         query = ""
@@ -168,7 +170,6 @@ fun TrashScreen(navController: NavHostController) {
     // 用户看到「中间某条被挪到顶上」，第一屏不是排序结果的开头（2026-12-15 用户报）。
     // 与本地页、网络页同一套语义：只在值真的变了才滚，首次组合不动。
     // 两种模式都是 LazyVerticalGrid（列表只是把格子缩到一行高），共用一个状态即可。
-    val trashGridState = remember { androidx.compose.foundation.lazy.grid.LazyGridState() }
     // 回顶只在确定时做（2026-12-17），取消按打开面板前的快照恢复。
     var sortScrollSnapshotTrash by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
@@ -190,9 +191,10 @@ fun TrashScreen(navController: NavHostController) {
         if (settings.trashAutoClean) {
             val result = Graph.trash.autoClean(settings.trashRetentionDays)
             if (result.removed > 0) {
-                val cleaned = "已自动清理 ${result.removed} 个超过 ${settings.trashRetentionDays} 天" +
-                    "的视频，释放 ${Formats.formatSize(result.freedBytes)}"
-                message = if (message.isNullOrBlank()) cleaned else "$message；$cleaned"
+                Notice.info(
+                    "已自动清理 ${result.removed} 个超过 ${settings.trashRetentionDays} 天的视频，" +
+                        "释放 ${Formats.formatSize(result.freedBytes)}",
+                )
             }
         }
     }
@@ -257,7 +259,7 @@ fun TrashScreen(navController: NavHostController) {
         if (selection.active) {
             selection.toggle(entry.id.toString())
         } else if (unavailable(entry)) {
-            message = "存储卡未插入，插回后可播放或恢复"
+            Notice.warn("存储卡未插入，插回后可播放或恢复")
         } else {
             // 单击即播放（与本地/历史/保险箱一致）。先闪一下再跳播放器。
             // 回收站里的文件是完整搬到暂存区的，可直接播放，不必先恢复。
@@ -285,12 +287,7 @@ fun TrashScreen(navController: NavHostController) {
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (t: Throwable) {
-                // 失败走弹窗，不写在列表上方那行小字里。
-                //
-                // 那行字原本同时承担「正在恢复…」进度与结果，失败时和成功同色同位置，
-                // 用户很容易当成又一条普通说明而滑过去；而且它会被下一次操作直接覆盖。
-                // 失败是需要用户确认过的结果，按项目约定归 [Alerts]。
-                message = null
+                // 失败走弹窗（阻断性结果），按项目约定归 [Alerts]。
                 Alerts.error(
                     t.message?.takeIf { it.isNotBlank() } ?: "操作失败，请重试",
                     Alerts.Title.OPERATION,
@@ -302,9 +299,15 @@ fun TrashScreen(navController: NavHostController) {
     fun restoreEntries(targets: List<TrashEntry>) {
         if (targets.isEmpty()) return
         launchUi {
-            // 全选几十项时恢复要挪文件、重扫媒体库，前后得几秒；先写一行「正在…」，
+            // 全选几十项时恢复要挪文件、重扫媒体库，前后得几秒；超过 250ms 才出顶部进度卡，
             // 否则点完确认框页面毫无变化，看起来像没响应（与删除卡死是同一类观感问题）
-            message = if (targets.size == 1) "正在恢复：${targets.first().fileName}" else "正在恢复 ${targets.size} 项…"
+            val progress = scope.launch {
+                kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+                Notice.progress(
+                    if (targets.size == 1) "正在恢复：${targets.first().fileName}"
+                    else "正在恢复 ${targets.size} 项…",
+                )
+            }
             try {
                 // 交给仓储层批量做：逐条调用的话，每条都要等媒体库回调、重扫本地库、
                 // 重写历史 —— 全选几十项恢复会串行等十几秒
@@ -436,15 +439,18 @@ fun TrashScreen(navController: NavHostController) {
                 CloudRestoreWatch.completeWatch(context, donePaths)
                 // 提示总量：② 情形（原位置已有）也算「处置完成」
                 val handled = result.restored + alreadyRestored.size
-                message = when {
+                when {
                     result.failures.isEmpty() && handled == 1 ->
-                        "已恢复：${targets.first().fileName}"
-                    result.failures.isEmpty() -> "已恢复 $handled 项"
-                    handled == 0 -> "恢复失败：${result.failures.first().second}"
-                    else -> "已恢复 $handled 项，" +
-                        "${result.failures.size} 项失败：${result.failures.first().second}"
+                        Notice.success("已恢复：${targets.first().fileName}")
+                    result.failures.isEmpty() -> Notice.success("已恢复 $handled 项")
+                    handled == 0 -> Notice.error("恢复失败：${result.failures.first().second}")
+                    else -> Notice.warn("已恢复 $handled 项，" +
+                        "${result.failures.size} 项失败：${result.failures.first().second}")
                 }
             } finally {
+                // 进度条还没出或还在转都要收干净，否则会一直挂在顶部不消失
+                progress.cancel()
+                Notice.clearProgress()
                 // 出错也要退出选择态：列表已经变了，底部栏再挂着旧勾选只会让人误操作
                 selection.exit()
             }
@@ -465,12 +471,15 @@ fun TrashScreen(navController: NavHostController) {
         }
         matched.sortedWith(if (ascending) comparator else comparator.reversed())
     }
+    val shownKeys = remember(shown) { shown.map { it.id.toString() } }
+    val trashGridState = rememberRestoredGridState(shownKeys, shownKeys.isNotEmpty())
 
     Scaffold(
         // 透明容器：背景由根部的常驻玻璃层统一绘制，内部页面与底栏页共用同一张底
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         // 页面级不透明背景：转场时遮住下面那一页，避免残影
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             PageTopBar(
                 title = if (selection.active) "已选择 ${selection.count} 项" else "回收站",
@@ -499,7 +508,7 @@ fun TrashScreen(navController: NavHostController) {
                     if (selection.active) {
                         // 搜索时「全选」只作用于当前可见的结果
                         val allSelected = shown.isNotEmpty() && shown.all { selection.contains(it.id.toString()) }
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             // 取消全选只清勾选项，不退出选择态
                             if (allSelected) selection.clear()
                             else selection.replaceAll(shown.map { it.id.toString() })
@@ -516,11 +525,11 @@ fun TrashScreen(navController: NavHostController) {
                         }
                     } else if (entries.isNotEmpty()) {
                         // 回收站空时搜索/排序/清空都没有对象，右上角只留返回键。
-                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
+                        GlassIconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) {
                             Icon(Icons.Rounded.Search, contentDescription = "搜索")
                         }
                         // 排序：删掉的是一个文件夹时也要能按名字找回来
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             sortDraft = MediaSortDraft(gridMode, sortKey.name, ascending)
                             sortScrollSnapshotTrash = trashGridState.firstVisibleItemIndex to
                                 trashGridState.firstVisibleItemScrollOffset
@@ -529,7 +538,7 @@ fun TrashScreen(navController: NavHostController) {
                             Icon(Icons.Rounded.Tune, contentDescription = "排列与排序")
                         }
                         // 清空是破坏性操作：图标也用错误色，不再和普通动作长一样
-                        IconButton(onClick = { confirmClear = true }) {
+                        GlassIconButton(onClick = { confirmClear = true }) {
                             Icon(
                                 Icons.Rounded.DeleteSweep,
                                 contentDescription = "清空回收站",
@@ -583,22 +592,13 @@ fun TrashScreen(navController: NavHostController) {
                             selection.exit()
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                     forceMore = true,
                 )
             }
         },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            message?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = PageMetrics.HPad, vertical = 6.dp),
-                )
-            }
-
             if (searchOpen) {
                 SearchField(
                     query = query,
@@ -627,8 +627,8 @@ fun TrashScreen(navController: NavHostController) {
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 8.dp,
-                        bottom = 28.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -655,8 +655,8 @@ fun TrashScreen(navController: NavHostController) {
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 4.dp,
-                        bottom = 28.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -742,19 +742,29 @@ fun TrashScreen(navController: NavHostController) {
         ConfirmDialog(
             title = "彻底删除",
             message = if (targets.size == 1) {
-                "「${targets.first().fileName}」将被永久删除，无法恢复。"
+                "是否永久删除「${targets.first().fileName}」？无法恢复。"
             } else {
-                "已选中的 ${targets.size} 项将被永久删除，无法恢复。"
+                "是否永久删除已选中的 ${targets.size} 项？无法恢复。"
             },
-            confirmText = "删除",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 deleteTarget = null
                 launchUi {
-                    // 真删文件（清空时还要扫多个卷的残留），先给一行反馈再动手
-                    message = "正在彻底删除…"
-                    Graph.trash.deletePermanently(targets)
-                    message = if (targets.size == 1) "已彻底删除" else "已彻底删除 ${targets.size} 项"
+                    // 真删文件（清空时还要扫多个卷的残留），超过 250ms 才出顶部进度卡
+                    val progress = scope.launch {
+                        kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+                        Notice.progress("正在彻底删除…")
+                    }
+                    try {
+                        Graph.trash.deletePermanently(targets)
+                    } finally {
+                        progress.cancel()
+                        Notice.clearProgress()
+                    }
+                    Notice.success(
+                        if (targets.size == 1) "已彻底删除" else "已彻底删除 ${targets.size} 项",
+                    )
                     selection.exit()
                 }
             },
@@ -765,17 +775,26 @@ fun TrashScreen(navController: NavHostController) {
     if (confirmClear) {
         ConfirmDialog(
             title = "清空回收站",
-            message = "回收站中的 ${entries.size} 项内容将被永久删除，无法恢复。",
-            confirmText = "清空",
+            message = "是否永久删除回收站中的 ${entries.size} 项内容？无法恢复。",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 confirmClear = false
                 launchUi {
-                    message = "正在清空回收站…"
-                    val left = Graph.trash.clear()
+                    val progress = scope.launch {
+                        kotlinx.coroutines.delay(com.yaoahos.mypureplayer.ui.components.BUSY_SHOW_DELAY_MS)
+                        Notice.progress("正在清空回收站…")
+                    }
+                    val left = try {
+                        Graph.trash.clear()
+                    } finally {
+                        progress.cancel()
+                        Notice.clearProgress()
+                    }
                     // 有删不掉的要如实说：说「已清空」而这些条目下次启动又冒出来，
                     // 会让用户以为清空功能坏了
-                    message = if (left == 0) "回收站已清空" else "已清空，$left 项因文件被占用没能删除"
+                    if (left == 0) Notice.success("回收站已清空")
+                    else Notice.warn("已清空，$left 项因文件被占用没能删除")
                 }
             },
             onDismiss = { confirmClear = false },

@@ -19,12 +19,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -100,7 +100,7 @@ fun LocalSubtitlePickerDialog(
         }
         chain.map { f ->
             PickerCrumb(
-                label = if (f.absolutePath == root.absolutePath) "根目录" else f.name.ifEmpty { f.absolutePath },
+                label = if (f.absolutePath == root.absolutePath) "内部存储" else f.name.ifEmpty { f.absolutePath },
                 path = f.absolutePath,
             )
         }
@@ -124,14 +124,10 @@ fun LocalSubtitlePickerDialog(
         loading = false
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        // 宽度自己控：横屏要能一次看到更多文件名，竖屏也不该被默认宽度挤成一条
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
+    // 有应用内浮层就画在同一窗口：独立 Dialog 窗口会把播放页隐藏的系统栏重新露出来，
+    // 面板里 statusBarsPadding() 取到状态栏高度，标题上方就空出「状态栏 + 18dp」。
+    val host = com.yaoahos.mypureplayer.ui.components.LocalAppOverlayHost.current
+    val panel: @Composable () -> Unit = {
         PlayerPickerPanel(
             onDismiss = onDismiss,
             title = "选择本地字幕",
@@ -146,11 +142,17 @@ fun LocalSubtitlePickerDialog(
             },
             actions = {
                 val glass = playerGlass()
-                IconButton(onClick = { refresh(File(storageRoot)) }) {
-                    Icon(Icons.Rounded.Home, contentDescription = "回到根目录", tint = glass.onGlass)
-                }
-                IconButton(onClick = { reloadKey++ }) {
+                GlassIconButton(
+                    onClick = { reloadKey++ },
+                    fillOverride = PlayerPressFill,
+                ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = glass.onGlass)
+                }
+                GlassIconButton(
+                    onClick = { refresh(File(storageRoot)) },
+                    fillOverride = PlayerPressFill,
+                ) {
+                    Icon(Icons.Outlined.Home, contentDescription = "回到内部存储", tint = glass.onGlass)
                 }
             },
             breadcrumb = {
@@ -265,6 +267,20 @@ fun LocalSubtitlePickerDialog(
                     }
                 }
             }
+        }
+    }
+    if (host != null) {
+        com.yaoahos.mypureplayer.ui.components.AppOverlaySlot { panel() }
+    } else {
+        Dialog(
+            onDismissRequest = onDismiss,
+            // 宽度自己控：横屏要能一次看到更多文件名，竖屏也不该被默认宽度挤成一条
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            panel()
         }
     }
 }

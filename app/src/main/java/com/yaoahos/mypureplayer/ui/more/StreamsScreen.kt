@@ -6,6 +6,9 @@ import com.yaoahos.mypureplayer.ui.components.GlassTextField
 import com.yaoahos.mypureplayer.ui.components.GlassButtonTone
 import androidx.activity.compose.BackHandler
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -45,7 +48,7 @@ import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.yaoahos.mypureplayer.ui.components.GlassIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -93,6 +96,7 @@ import com.yaoahos.mypureplayer.ui.components.glassPageBackground
 import com.yaoahos.mypureplayer.ui.components.mediaCardOutline
 import com.yaoahos.mypureplayer.ui.components.selectionCardOutline
 import kotlinx.coroutines.launch
+import com.yaoahos.mypureplayer.ui.components.launchUi
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -124,7 +128,7 @@ fun StreamsScreen(navController: NavHostController) {
 
     LaunchedEffect(Unit) { Graph.streams.load() }
 
-    BackHandler(enabled = selection.active) { selection.exit() }
+    BackHandler(enabled = selection.active && infoTarget == null) { selection.exit() }
 
     fun play(stream: StreamItem) {
         val item = stream.toVideoItem()
@@ -137,6 +141,7 @@ fun StreamsScreen(navController: NavHostController) {
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         // 页面级不透明背景：转场时遮住下面那一页，避免残影
         modifier = Modifier.fillMaxSize().glassPageBackground(),
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             if (selection.active) {
                 PageTopBar(
@@ -147,7 +152,7 @@ fun StreamsScreen(navController: NavHostController) {
                     backLabel = "退出选择",
                     actions = {
                         val allSelected = streams.isNotEmpty() && selectedStreams.size == streams.size
-                        IconButton(onClick = {
+                        GlassIconButton(onClick = {
                             if (allSelected) selection.clear()
                             else selection.replaceAll(streams.map { it.id.toString() })
                         }) {
@@ -196,7 +201,7 @@ fun StreamsScreen(navController: NavHostController) {
                             pendingDelete = selectedStreams.toList()
                         },
                     ),
-                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp),
                 )
             }
         },
@@ -219,8 +224,8 @@ fun StreamsScreen(navController: NavHostController) {
                     contentPadding = PaddingValues(
                         start = PageMetrics.HPad,
                         end = PageMetrics.HPad,
-                        top = 8.dp,
-                        bottom = 100.dp,
+                        top = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentTopGap,
+                        bottom = com.yaoahos.mypureplayer.ui.components.PageMetrics.ContentBottomGap,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -244,8 +249,8 @@ fun StreamsScreen(navController: NavHostController) {
                 contentDescription = "新建串流",
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    // 串流是内层页面（整屏覆盖层），底部不再有底栏，不用再让出那一截
-                    .padding(end = FabInsets.margin, bottom = FabInsets.margin),
+                    // 内层页没有常驻底栏，补足 56dp 后与网络/播放列表等底栏页的加号同一水平线
+                    .padding(end = FabInsets.margin, bottom = FabInsets.margin + FabInsets.bottomBarHeight),
             )
         }
     }
@@ -288,9 +293,9 @@ fun StreamsScreen(navController: NavHostController) {
         ConfirmDialog(
             title = "删除串流",
             message = if (targets.size == 1) {
-                "确定删除「${targets.first().name}」吗？删除后需要重新添加这条地址。"
-            } else "选中的 ${targets.size} 条串流地址将被删除。",
-            confirmText = "删除",
+                "是否删除「${targets.first().name}」？删除后需要重新添加这条地址。"
+            } else "是否删除选中的 ${targets.size} 条串流地址？",
+            confirmText = "确定",
             destructive = true,
             onConfirm = {
                 scope.launch {
@@ -423,6 +428,7 @@ private fun StreamEditorDialog(
     onSave: (String, String) -> Unit,
 ) {
     var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
+    var nameMissing by remember(initial) { mutableStateOf(false) }
     var url by remember(initial) { mutableStateOf(initial?.url.orEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
     val editing = initial != null
@@ -430,6 +436,7 @@ private fun StreamEditorDialog(
     // 必填校验与 SMB 面板同一套：打开时不标红、按钮可点；点保存才出顶部提示 + 标红地址框
     var submitAttempted by remember { mutableStateOf(false) }
     val urlMissing = submitAttempted && url.isBlank()
+    val scope = rememberCoroutineScope()
     // 校验与保存抽成一个动作：确认按钮与地址栏键盘 Done 共用，避免两处规则漂移
     val submit = {
         val clean = url.trim()
@@ -440,7 +447,18 @@ private fun StreamEditorDialog(
                 Notice.error("请填写：地址")
             }
             scheme !in SUPPORTED_SCHEMES -> error = "地址格式错误"
-            else -> onSave(name.trim().ifBlank { clean.substringAfterLast('/') }, clean)
+            else -> scope.launchUi {
+                val finalName = name.trim().ifBlank { clean.substringAfterLast('/') }
+                if (initial != null && finalName == initial.name && clean == initial.url) {
+                    return@launchUi
+                }
+                if (Graph.streams.nameTaken(finalName, initial?.id ?: 0L)) {
+                    nameMissing = true
+                    Notice.error("已存在同名串流")
+                    return@launchUi
+                }
+                onSave(finalName, clean)
+            }
         }
         Unit
     }
@@ -457,11 +475,17 @@ private fun StreamEditorDialog(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 // AlertDialog 是独立窗口，会盖住根部的 NoticeOverlay；
                 // 在面板内再挂一个共用同一条消息的宿主，提示仍是那张顶部圆角卡片。
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) { NoticeHost() }
+                Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(tween(180, easing = FastOutSlowInEasing)),
+                        contentAlignment = Alignment.TopCenter,
+                    ) { NoticeHost(priority = 1) }
                 GlassTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it; nameMissing = false },
                     label = "名称",
+                    isError = nameMissing,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(10.dp))
@@ -493,7 +517,13 @@ private fun StreamEditorDialog(
             }
         },
         confirmButton = {
-            GlassDialogButton(onClick = { submit() }, tone = GlassButtonTone.Accent) {
+            GlassDialogButton(
+                onClick = { submit() },
+                enabled = initial == null ||
+                    name.trim().ifBlank { url.trim().substringAfterLast('/') } != initial.name ||
+                    url.trim() != initial.url,
+                tone = GlassButtonTone.Accent,
+            ) {
                 // 新建与编辑都只保存，不自动播放（逻辑在 onSave 里），文案必须与行为一致。
                 Text("保存")
             }
